@@ -86,9 +86,15 @@ impl State {
                 let name = CHARACTERS[i];
                 name[..1].to_uppercase() + &name[1..]
             }
-            Skin::Custom => "Imported Skin".into(),
+            Skin::Custom => text("Imported Skin"),
         }
     }
+}
+
+/// This screen's text in the game's language. Keyed by its English: Incari's lang files
+/// (`assets/incari/lang/`) hold it; without them, or untranslated, it reads as written.
+fn text(english: &str) -> String {
+    crate::lang::get(english)
 }
 
 /// Where the controls start: a column right of the preview.
@@ -109,28 +115,29 @@ pub(super) fn buttons(state: &State, w: f32, h: f32) -> Vec<Button> {
         trailing: None,
         action: None,
     };
-    let arms = if state.profile.slim {
+    let arms = text(if state.profile.slim {
         "Arms: Slim"
     } else {
         "Arms: Classic"
-    };
-    let cape = if state.profile.cape {
+    });
+    let cape = text(if state.profile.cape {
         "Remove Cape"
     } else {
         "Import Cape..."
-    };
+    });
     let valid = crate::offline_name::is_valid(&state.profile.name);
     let (h, cx) = (h.ceil(), (w.ceil() / 2.0).floor());
     let mut buttons = vec![
         b(x, 92.0, 20.0, "<", true, PREVIOUS),
         b(x + 22.0, 92.0, 156.0, &state.skin_label(), true, SKIN),
         b(x + 180.0, 92.0, 20.0, ">", true, NEXT),
-        b(x, 116.0, 200.0, arms, true, ARMS),
-        b(x, 140.0, 98.0, "Import Skin...", true, IMPORT_SKIN),
-        b(x + 102.0, 140.0, 98.0, cape, true, CAPE),
+        b(x, 116.0, 200.0, &arms, true, ARMS),
+        b(x, 140.0, 98.0, &text("Import Skin..."), true, IMPORT_SKIN),
+        b(x + 102.0, 140.0, 98.0, &cape, true, CAPE),
     ];
     if state.first {
-        buttons.push(b(cx - 100.0, h - 28.0, 200.0, "Done", valid, DONE));
+        let done = crate::lang::get_or("gui.done", "Done");
+        buttons.push(b(cx - 100.0, h - 28.0, 200.0, &done, valid, DONE));
     } else {
         let done = crate::lang::get_or("gui.done", "Done");
         let cancel = crate::lang::get_or("gui.cancel", "Cancel");
@@ -176,10 +183,10 @@ pub(super) fn draw(
 ) {
     let (w, h) = (batch.width.ceil(), batch.height.ceil());
     crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
-    centered(atlas, batch, "Edit Profile", 15.0, u32::MAX);
+    centered(atlas, batch, &text("Edit Profile"), 15.0, u32::MAX);
     let x = column(w);
     let gray = rgba(160, 160, 160, 255);
-    batch.text(atlas, "Username", x, 40.0, gray, true);
+    batch.text(atlas, &text("Username"), x, 40.0, gray, true);
     let field = name_rect(w);
     title.caret.borrow_mut().draw(
         batch,
@@ -189,7 +196,7 @@ pub(super) fn draw(
         state.focused,
         title.started,
     );
-    batch.text(atlas, "Skin", x, 80.0, gray, true);
+    batch.text(atlas, &text("Skin"), x, 80.0, gray, true);
     if let Some(message) = &state.message {
         for (i, line) in super::wrapped(atlas, message, 200.0).iter().enumerate() {
             batch.text(atlas, line, x, 166.0 + i as f32 * 10.0, gray, true);
@@ -271,7 +278,7 @@ fn pick(kind: &str, state: &mut State) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = kind;
-        state.message = Some("Pictures are imported in the browser build.".into());
+        state.message = Some(text("Pictures are imported in the browser build."));
     }
 }
 
@@ -307,7 +314,7 @@ impl Title {
         }
         let dir = dir();
         if let Err(e) = profile::save(&dir, &state.profile) {
-            state.message = Some(format!("Could not save the profile: {e}"));
+            state.message = Some(crate::lang::tr("Could not save the profile: %s", &[&e]));
             return;
         }
         profile::apply(&dir, &self.resources, &state.profile);
