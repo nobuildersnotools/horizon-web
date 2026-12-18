@@ -1,0 +1,10 @@
+:8080 {
+    root * /srv
+    file_server
+    encode zstd gzip
+
+    header {
+        Cross-Origin-Opener-Policy "same-origin"
+        Cross-Origin-Embedder-Policy "require-corp"
+    }
+}
