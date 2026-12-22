@@ -5140,7 +5140,7 @@ fn typed_chat_is_sent_as_the_client_chat_event_leaves_it() {
 #[test]
 #[ignore = "daily"]
 fn block_alias_survival_consumption_and_client_prediction() {
-    use crate::game::{Audio, Game, Options, Progress, Settings, World, load_resources};
+    use crate::game::World;
     use horizon_client::{
         chunk::Chunk,
         items::ItemStack,
@@ -5185,35 +5185,12 @@ fn block_alias_survival_consumption_and_client_prediction() {
             .name
             .clone()
     }));
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
+    let mut resources = None;
+    let mut game = crate::game::game_tests::tests::loaded_game(
+        &mut resources,
+        root.clone(),
         crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-    let mut game = Game::new(
-        &loaded.resources,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-            root.clone(),
-        )),
-        None,
-    )
-    .unwrap();
+    );
     game.world = World::new(game.res.facts().air, 1);
     for x in -1..=1 {
         for z in -1..=1 {
@@ -5503,42 +5480,17 @@ fn mod_open_chat_fills_the_box_only_over_the_world() {
 #[test]
 #[ignore = "daily"]
 fn plugin_player_stack_follows_network_moves_and_local_carriers() {
-    use super::super::{
-        Audio, Game, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
-    };
+    use super::super::Game;
     use horizon_client::{motion::PlayerMotion, sprint::Keys};
     use horizon_core::geometry::Vec3;
     use horizon_protocol::packets::play::{self, Clientbound as C};
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        ExecutionRole::Client,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = ExecutionRole::Client;
-    let mut game = Game::new(
-        &loaded.resources,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-            root.clone(),
-        )),
-        None,
-    )
-    .unwrap();
+    let mut resources = None;
+    let mut game = crate::game::game_tests::tests::loaded_game(
+        &mut resources,
+        root,
+        crate::game::execution_role::ExecutionRole::Client,
+    );
     let (client, _server) = horizon_protocol::connection::Pipe::pair();
     game.connect_local(client, "SeatTest").unwrap();
     game.remote.as_mut().unwrap().entity_id = 7;
@@ -6817,13 +6769,7 @@ fn a_predicted_throw_from_a_slot_swings_the_hand() {
         item_names: None,
     };
     let mut menu = Menu::new(Kind::Inventory);
-    let cobblestone = ItemStack {
-        stack_id: horizon_core::provenance::StackId::NONE,
-        item: "minecraft:cobblestone".into(),
-        count: 16,
-        damage: 0,
-        extra: None,
-    };
+    let cobblestone = ItemStack::new("minecraft:cobblestone", 16);
     // The first hotbar slot of InventoryMenu.
     menu.set_slot(&env, 36, Some(cobblestone));
     let (sent, threw) = super::predict_clicks(&mut menu, &env, &[(36, 0, Input::Throw)]).unwrap();
@@ -8072,6 +8018,55 @@ fn a_remote_minecart_wobbles_from_its_synched_hurt_counters() {
         game.tick_remote_objects(|_, at| at, |_, yaw| yaw, |_| false);
         let b = &game.boats[0];
         assert_eq!((b.hurt_time, b.damage), (9, 219.0));
+    });
+}
+/// The listed players' skins at the Remote level: a resolved skin reads the model
+/// `update_remote_skins` kept (`skin_slim`), the launcher's offline skin included,
+/// a skin still downloading reads the profile's default with the model the
+/// default's path names, and hat visibility follows each tab entry, defaulting
+/// shown where a listed UUID has none yet.
+#[test]
+#[ignore = "daily"]
+fn listed_player_skins_read_the_resolved_and_default_models() {
+    super::super::native_entity_refs::tests::with_client_game(|game| {
+        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        game.connect_local(client, "listed-skins-test").unwrap();
+        let remote = game.remote.as_mut().unwrap();
+        // Resolved skins: 1 slim, 2 wide, 3 the launcher's offline skin, slim,
+        // which `skin_textures` never holds, so its model lives only in
+        // `skin_slim`. 4 and 9 are still downloading: their defaults are slim
+        // and wide. 5 has a resolved skin but is not listed, so it is not read.
+        remote.listed = [1, 2, 3, 4, 9].into_iter().collect();
+        remote.skins = [
+            (1, "skins/abc123".to_owned()),
+            (2, "skins/def456".to_owned()),
+            (3, "horizon/offline_skin".to_owned()),
+            (5, "skins/unlisted".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        remote.skin_slim = [1, 3].into_iter().collect();
+        remote.skin_textures.clear();
+        // Hat visibility is the tab entry's own state: 1 and 4 hide theirs, 2
+        // shows its, and 3 and 9 have no tab entry yet, so they read shown.
+        remote.tab_players.clear();
+        for (uuid, show_hat) in [(1, false), (2, true), (4, false)] {
+            let mut player = horizon_client::tab_list::TabPlayer::new(uuid, "listed");
+            player.show_hat = show_hat;
+            remote.tab_players.insert(uuid, player);
+        }
+        let mut skins = remote.listed_player_skins();
+        skins.sort_by_key(|(uuid, _, _, _)| *uuid);
+        assert_eq!(
+            skins,
+            vec![
+                (1, "skins/abc123".to_owned(), true, false),
+                (2, "skins/def456".to_owned(), false, true),
+                (3, "horizon/offline_skin".to_owned(), true, true),
+                (4, "entity/player/slim/makena".to_owned(), true, false),
+                (9, "entity/player/wide/alex".to_owned(), false, true),
+            ]
+        );
     });
 }
 

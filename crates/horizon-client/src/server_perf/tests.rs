@@ -2,6 +2,7 @@ use super::*;
 use horizon_os::fs;
 use horizon_perf_format::v1::{Capture, Kind as K, Side as S, StopReason as R};
 
+mod region_capture;
 mod timeline_capture;
 
 struct Scratch(PathBuf);

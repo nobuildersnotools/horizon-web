@@ -96,7 +96,7 @@ fn client_root_reserved(base: &horizon_client::command::Dispatcher, name: &str) 
     base.find(name).is_some() || name == "studio"
 }
 
-/// Add Studio's local command grammar to the suggestion tree. Commands are
+/// Add the platform's `/studio record|replay` grammar to the suggestion tree. Commands are
 /// still dispatched by `studio_command`; this tree supplies coloring,
 /// completion, and Tab acceptance in chat.
 fn with_studio_commands(base: &Dispatcher) -> Dispatcher {
@@ -148,36 +148,6 @@ fn with_studio_commands(base: &Dispatcher) -> Dispatcher {
     );
     literal(&mut d, replay, "status");
     literal(&mut d, replay, "close");
-
-    let freecam = literal(&mut d, root, "freecam");
-    argument(
-        &mut d,
-        freecam,
-        "state",
-        ArgType::StrEnum(&["on", "off"], "argument.enum.invalid"),
-    );
-
-    let keyframe = literal(&mut d, root, "keyframe");
-    literal(&mut d, keyframe, "add");
-    let remove = literal(&mut d, keyframe, "remove");
-    argument(
-        &mut d,
-        remove,
-        "index",
-        ArgType::Integer {
-            min: 0,
-            max: i32::MAX,
-        },
-    );
-    literal(&mut d, keyframe, "clear");
-
-    let path = literal(&mut d, root, "path");
-    argument(
-        &mut d,
-        path,
-        "state",
-        ArgType::StrEnum(&["lock", "unlock"], "argument.enum.invalid"),
-    );
     d
 }
 
@@ -3545,10 +3515,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(
-            suggestions("studio "),
-            ["freecam", "keyframe", "path", "record", "replay"]
-        );
+        assert_eq!(suggestions("studio "), ["record", "replay"]);
         assert_eq!(suggestions("studio record "), ["start", "status", "stop"]);
         assert_eq!(
             suggestions("studio replay "),
@@ -3556,9 +3523,6 @@ mod tests {
                 "close", "open", "pause", "resume", "seek", "speed", "status"
             ]
         );
-        assert_eq!(suggestions("studio freecam "), ["off", "on"]);
-        assert_eq!(suggestions("studio keyframe "), ["add", "clear", "remove"]);
-        assert_eq!(suggestions("studio path "), ["lock", "unlock"]);
         assert_eq!(
             tree.parse("studio replay open some-recording.mcpr", &reg)
                 .executable()
@@ -3785,42 +3749,18 @@ mod tests {
 #[cfg(test)]
 mod enchantment_snapshot_tests {
     use super::{OVERWORLD_CLOCK, WorldClock, collect_hub_clocks};
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
     use std::collections::BTreeMap;
 
     #[test]
     #[ignore = "daily"]
     fn synchronized_definitions_refresh_existing_enchantment_views() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            horizon_os::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root,
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
 
         let dir = horizon_os::env::temp_dir()
@@ -4030,43 +3970,18 @@ mod enchantment_snapshot_tests {
 
 #[cfg(test)]
 mod damage_type_registry_tests {
-    use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
-
     /// A world pack's damage type is a `/damage` type once the world opens,
     /// beside vanilla's, and the registry keeps vanilla's tags.
     #[test]
     #[ignore = "daily"]
     fn a_world_packs_damage_type_parses_in_damage() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            horizon_os::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root.clone(),
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
 
         let dir = std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap())
             .join("damage-type-ids");
@@ -4120,7 +4035,6 @@ mod damage_type_registry_tests {
 
 #[cfg(test)]
 mod pack_recipe_registry_tests {
-    use crate::game::{Audio, Game, Options, Settings, load_resources};
     use std::sync::Arc;
 
     /// A world pack's recipe parses in `/recipe` after the registries are
@@ -4131,35 +4045,12 @@ mod pack_recipe_registry_tests {
     #[ignore = "daily"]
     fn a_world_packs_recipe_parses_after_a_registry_rebuild() {
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            &mut resources,
+            root.clone(),
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &crate::game::Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
 
         let dir = std::path::PathBuf::from(std::env::var_os("HORIZON_HOME").unwrap())
             .join("pack-recipe-ids");

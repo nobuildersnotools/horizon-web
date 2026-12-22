@@ -885,7 +885,6 @@ impl Game<'_> {
         }
         let native = (dev_pack().is_none() && selected.starts_with("horizon:"))
             || horizon_shader_api::package::is_pack(&path);
-        let name = selected.clone();
         let dimension = match self.dim {
             Dim::Overworld | Dim::Extra(_) => 0,
             Dim::Nether => -1,
@@ -898,7 +897,7 @@ impl Game<'_> {
             && renderer.shader_pack_dimension() != Some(dimension)
             && !refused(&path, fingerprint(&path))
         {
-            let name = name.as_str();
+            let name = selected.as_str();
             let started = horizon_os::time::Instant::now();
             // A pack is not the game's own code: one that makes the shader compiler (or our
             // translation of it) panic is turned off instead of crashing every world load (#3525).

@@ -276,8 +276,12 @@ enum InstanceCmd {
     /// Rename an instance (its folder stays)
     Rename { instance: String, name: String },
     /// Delete an instance: its folder (worlds, options, packs) goes to the Trash, where you can
-    /// get it back. Horizon's own instance stays
+    /// get it back. Horizon's own instance is only taken off the list, once you have another:
+    /// its worlds stay on disk, and `instance restore` brings it back
     Delete { instance: String },
+    /// Put Horizon's own instance back on the list after it was removed, with its worlds,
+    /// version, name and launch options
+    Restore,
     /// Set an instance's icon: a block or item name from your prepared files (grass_block),
     /// a colour (#3fa7d6), or none
     Icon { instance: String, icon: String },
@@ -889,7 +893,8 @@ enum Cmd {
     /// on|off, prune-old-versions on|off (delete old versions after an install, keeping the
     /// ones instances use and the newest few), keep-versions N (how many of the
     /// newest to keep; "default" is 2), proxy http://host:port|socks5://host:port
-    /// ("default" removes it), while-playing stay|minimize|hide (what the window does while the game runs), language
+    /// ("default" removes it), custom-cert-path PATH|default (a PEM or DER certificate;
+    /// "default" removes it), while-playing stay|minimize|hide (what the window does while the game runs), language
     /// system|en|fr|ru|de|zh|es|uk|pl (the window's language; system follows the computer's), accent
     /// violet|blue|teal|green|amber|red|pink|#rrggbb|DEGREES (a named accent, any colour, or any
     /// hue), background PATH (a picture behind Home; "default"
@@ -1063,7 +1068,7 @@ pub fn command() -> clap::Command {
 pub const AI_COMMANDS: [&str; 2] = ["mcp", "agent-config"];
 
 /// The keys `settings` sets.
-const SETTING_KEYS: [&str; 13] = [
+const SETTING_KEYS: [&str; 14] = [
     "selected-version",
     "minecraft-dir",
     "server-dir",
@@ -1072,6 +1077,7 @@ const SETTING_KEYS: [&str; 13] = [
     "keep-versions",
     "game-architecture",
     "proxy",
+    "custom-cert-path",
     "while-playing",
     "language",
     "accent",
@@ -1178,6 +1184,14 @@ fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> Result<(), 
                 return Err(why);
             } else {
                 s.proxy = Some(value.trim().to_string());
+            }
+        }
+        "custom-cert-path" => {
+            if value == "default" || value.is_empty() {
+                s.custom_cert_path = None;
+            } else {
+                horizon_launcher::proxy::validate_cert_file(value)?;
+                s.custom_cert_path = Some(value.to_string());
             }
         }
         _ => return Err(format!("No setting {key}.")),
@@ -1291,8 +1305,10 @@ fn attached_with_recheck(cmd: Command, recheck: Option<String>) -> Result<i32, S
     if let Some(warning) = runtime.warning.take() {
         eprintln!("warning: {warning}");
     }
-    let mut child = backend::spawn_attached(&mut cmd)
-        .map_err(|e| format!("Could not start {:?}: {e}", cmd.get_program()))?;
+    let mut child = backend::starting(&mut cmd, |cmd| {
+        backend::spawn_attached(cmd)
+            .map_err(|e| format!("Could not start {:?}: {e}", cmd.get_program()))
+    })?;
     let recheck_thread = recheck.map(|uuid| {
         std::thread::spawn(move || {
             let _ = account::session::recheck_with_progress(&uuid, &|_| {});
@@ -1510,7 +1526,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             };
             let target = match profile {
                 Some(profile) => {
-                    instances::edit(&target.id, |meta| meta.native_profile = Some(profile))?
+                    instances::edit_id(&target.id, |meta| meta.native_profile = Some(profile))?
                 }
                 None => target,
             };
@@ -1841,7 +1857,10 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
                 } else {
                     set_setting(&mut settings, &key, &value)?;
                     settings.save()?;
-                    horizon_launcher::proxy::announce(settings.proxy.clone());
+                    horizon_launcher::proxy::announce(
+                        settings.proxy.clone(),
+                        settings.custom_cert_path.clone(),
+                    );
                 }
             }
             let all = settings_json(&settings);
@@ -2783,7 +2802,12 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
                 }
             }
         }
-        ModsCmd::Update { project, check, .. } => {
+        ModsCmd::Update {
+            project,
+            check,
+            instance,
+        } => {
+            let there = instance.map_or_else(String::new, |i| format!(" --instance \"{i}\""));
             let list = installed::Installed::load(&home)?.entries;
             let chosen: Vec<_> = list
                 .iter()
@@ -2799,17 +2823,32 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
                     None => "Nothing installed from the browser yet.".into(),
                 });
             }
-            for e in chosen {
+            let update = |e: &installed::Entry| -> Result<(), String> {
                 let Some(source) = horizon_launcher::browser::source(e.source) else {
                     println!("{}: {} isn't available here.", e.title, e.source.label());
-                    continue;
+                    return Ok(());
                 };
                 let newer = match &java {
-                    Some(target) => java_instance::update_for(&*source, target, e)?,
-                    None => installed::update_for(&*source, e)?,
+                    Some(target) => java_instance::update_for(&*source, target, &home, e)?,
+                    None => installed::update_for(&*source, &home, e)?,
                 };
                 match newer {
+                    None if e.source == SourceId::Horizon && horizon::newer_listed(&home, e) => {
+                        println!(
+                            "{}",
+                            trf(
+                                "{mod} {version}: the newest version for this build is installed.",
+                                &[("mod", &e.title), ("version", &e.number)],
+                            )
+                        )
+                    }
                     None => println!("{} {}: up to date.", e.title, e.number),
+                    // Going back is for the player to ask for, by its own command.
+                    Some(v) if installed::Offer::new(e, &v).back => println!(
+                        "{} {}: no newer version works here. To go back to {}: \
+                         horizon-launcher mods install {} --source horizon{there}",
+                        e.title, e.number, v.number, e.project
+                    ),
                     Some(v) if check => {
                         println!("{} {}: {} is available.", e.title, e.number, v.number)
                     }
@@ -2819,13 +2858,19 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
                             Some(target) => {
                                 java_instance::install(&*source, target, &p, &home, &line)?
                             }
-                            None => installed::install(&*source, &p, true, &home, &line)?,
+                            None => installed::update(&*source, &p, &home, &line)?,
                         };
                         for done in done {
                             println!("{} {}: {}", done.title, done.number, done.file);
                         }
                     }
                 }
+                Ok(())
+            };
+            // One mod that can't be updated doesn't hold up the others.
+            let failed: Vec<_> = chosen.into_iter().filter_map(|e| update(e).err()).collect();
+            if !failed.is_empty() {
+                return Err(failed.join("\n"));
             }
         }
         ModsCmd::AddGithub {
@@ -3040,7 +3085,10 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
             copy,
             minecraft: None,
             ..
-        } => changed(instances::create(&name, copy.as_deref())?),
+        } => {
+            let copy = copy.as_deref().map(instances::find).transpose()?;
+            changed(instances::create(&name, copy.as_ref())?)
+        }
         InstanceCmd::Create {
             name,
             minecraft: Some(version),
@@ -3056,8 +3104,8 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
                 .transpose()?;
             let made = instances::create_java(&name, id)?;
             match loader {
-                Some(loader) => changed(instances::edit(&made.id, |m| {
-                    m.java.get_or_insert_with(Default::default).loader = Some(loader)
+                Some(loader) => changed(instances::edit_id(&made.id, |m| {
+                    m.java.get_or_insert_default().loader = Some(loader)
                 })?),
                 None => changed(made),
             }
@@ -3090,7 +3138,7 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
                 kind => Some(loaders::choose(kind, &java.minecraft, version.as_deref())?),
             };
             changed(instances::edit(&instance, |m| {
-                m.java.get_or_insert_with(Default::default).loader = loader
+                m.java.get_or_insert_default().loader = loader
             })?)
         }
         InstanceCmd::Versions { snapshots, old } => {
@@ -3120,7 +3168,7 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
                 ));
             }
             changed(instances::edit(&instance, |m| {
-                let java = m.java.get_or_insert_with(Default::default);
+                let java = m.java.get_or_insert_default();
                 if auto {
                     java.home = None;
                 }
@@ -3136,11 +3184,25 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
         }
         InstanceCmd::Delete { instance } => {
             let gone = instances::delete(&instance)?;
+            let trashed = (gone.kind != instances::Kind::Default).then_some(&gone.work);
             match as_json {
-                true => json(serde_json::json!({"deleted": gone.id, "trashed": gone.work})),
+                true => json(serde_json::json!({"deleted": gone.id, "trashed": trashed})),
+                false if gone.kind == instances::Kind::Default => {
+                    println!(
+                        "{}",
+                        trf(
+                            "{name} was removed from the launcher. Its worlds stay on disk; bring it back with {command}.",
+                            &[
+                                ("name", &gone.name),
+                                ("command", "horizon-launcher instance restore"),
+                            ],
+                        )
+                    );
+                }
                 false => println!("{} is in the Trash.", gone.name),
             }
         }
+        InstanceCmd::Restore => changed(instances::restore_default()?),
         InstanceCmd::Rename { instance, name } => {
             changed(instances::edit(&instance, |m| m.name = Some(name))?)
         }
@@ -3846,7 +3908,7 @@ fn modpack(action: ModpackCmd, as_json: bool) -> Result<i32, String> {
             .map_err(|error| error.to_string())?;
             return attached_with_recheck(cmd, recheck);
         }
-        ModpackCmd::Remove { pack } => modpacks::remove(&work(&pack)?)?,
+        ModpackCmd::Remove { pack } => instances::remove_pack(&work(&pack)?)?,
     }
     Ok(0)
 }
@@ -4079,26 +4141,29 @@ mod tests {
         assert_eq!(settings.install_new_versions, Some(true));
     }
 
+    fn run_play_case(test: &str, marker: &str) {
+        let root = tempfile::tempdir().unwrap();
+        assert!(Command::new(std::env::current_exe().unwrap())
+            .args(["--include-ignored", "--exact", test])
+            .env(marker, "1")
+            .env("HORIZON_LAUNCHER_HOME", root.path().join("launcher"))
+            .env("HORIZON_HOME", root.path().join("game"))
+            .env(
+                "HORIZON_LAUNCHER_LOCATION_FILE",
+                root.path().join("location.json")
+            )
+            .status()
+            .unwrap()
+            .success());
+    }
+
     #[test]
     fn play_refuses_unreadable_instance_metadata_after_migration() {
         if std::env::var_os("HORIZON_TEST_PLAY_STORE").is_none() {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "cli::tests::play_refuses_unreadable_instance_metadata_after_migration"
-                ])
-                .env("HORIZON_TEST_PLAY_STORE", "1")
-                .env("HORIZON_LAUNCHER_HOME", root.path().join("launcher"))
-                .env("HORIZON_HOME", root.path().join("game"))
-                .env(
-                    "HORIZON_LAUNCHER_LOCATION_FILE",
-                    root.path().join("location.json")
-                )
-                .status()
-                .unwrap()
-                .success());
+            run_play_case(
+                "cli::tests::play_refuses_unreadable_instance_metadata_after_migration",
+                "HORIZON_TEST_PLAY_STORE",
+            );
             return;
         }
         backend::Settings {
@@ -4152,23 +4217,10 @@ mod tests {
     #[test]
     fn plain_play_refuses_a_saved_pack_that_is_no_longer_discoverable() {
         if std::env::var_os("HORIZON_TEST_PLAY_SELECTED_PACK").is_none() {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "cli::tests::plain_play_refuses_a_saved_pack_that_is_no_longer_discoverable"
-                ])
-                .env("HORIZON_TEST_PLAY_SELECTED_PACK", "1")
-                .env("HORIZON_LAUNCHER_HOME", root.path().join("launcher"))
-                .env("HORIZON_HOME", root.path().join("game"))
-                .env(
-                    "HORIZON_LAUNCHER_LOCATION_FILE",
-                    root.path().join("location.json")
-                )
-                .status()
-                .unwrap()
-                .success());
+            run_play_case(
+                "cli::tests::plain_play_refuses_a_saved_pack_that_is_no_longer_discoverable",
+                "HORIZON_TEST_PLAY_SELECTED_PACK",
+            );
             return;
         }
         let game = backend::game_home();

@@ -14,6 +14,7 @@ mod launcher_render;
 mod launcher_setup;
 mod widgets;
 pub(crate) use widgets::*;
+mod a11y;
 mod agents_page;
 mod blocks;
 mod build_mode;
@@ -109,6 +110,7 @@ mod while_playing;
 mod window_root;
 mod worlds_page;
 
+use glass_ui::CutStraight as _;
 use gpui::{
     actions, div, ease_out_quint, prelude::*, px, relative, size, Animation, AnimationExt,
     AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla,
@@ -277,6 +279,8 @@ struct Launcher {
     /// How many times the page changed, for the page transition.
     switches: usize,
     content_scroll: Scrollbar,
+    /// The page's elastic edge past its top and end (`glide::Rubber`).
+    rubber: glide::Rubber,
     /// The instance sheet's body.
     sheet_scroll: Scrollbar,
     /// The top bar's page tabs, including their horizontal overflow controls.
@@ -532,6 +536,8 @@ struct Launcher {
     /// The window's own focus, so Tab reaches the controls when nothing else has the keyboard.
     /// The palette (⌘K), while open (`glass_palette`).
     palette: Option<glass_palette::Palette>,
+    /// The palette just closed, drawn on while it eases out.
+    palette_leaving: Option<glass_palette::Palette>,
     /// The toast last drawn (`glass_toast`), by its number.
     toast_seen: Option<u64>,
     root_focus: FocusHandle,
@@ -597,6 +603,10 @@ struct Launcher {
     proxy_input: line_edit::LineEdit,
     proxy_focused: bool,
     proxy_focus: FocusHandle,
+    cert_input: line_edit::LineEdit,
+    cert_focused: bool,
+    cert_error: Option<String>,
+    cert_focus: FocusHandle,
     /// Opt-in data collection: the player's answer and Settings' section (`collection`).
     collection: collection::Collection,
     /// Settings' "Connect an AI agent" (`agents_page`).
@@ -691,6 +701,9 @@ struct Launcher {
     shader_answers: u64,
     /// `native_status::answers` when last drawn: native mod files a worker found changed.
     native_answers: u64,
+    /// Whether the sign-ins were read again after the keychain answered late
+    /// ([`Self::read_after_late_keychain`]).
+    late_keychain_read: bool,
     world_packs: datapacks_page::WorldPacks,
     export: Option<export_page::ExportPanel>,
     launch: Option<launch_page::LaunchPanel>,

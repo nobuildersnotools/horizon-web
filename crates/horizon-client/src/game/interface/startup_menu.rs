@@ -189,6 +189,7 @@ impl StartupMenu {
             }
             None => game.title = None,
         }
+        game.show_graphics_api_notice();
         game.pending_entry = self.pending.take();
         game.perf = std::mem::take(&mut self.perf);
         game.mod_jobs = std::mem::take(&mut self.mod_jobs);
@@ -840,16 +841,6 @@ impl Loading {
                 | Event::ListMusicTracks
                 | Event::PlayMusicTrack(..)
                 | Event::Volume(..) => {}
-                Event::OpenStudioFolder => {
-                    let dir = std::path::PathBuf::from("recordings");
-                    let _ = horizon_os::fs::create_dir_all(&dir);
-                    packs::open_folder(&dir);
-                }
-                Event::OpenStudioReplay(path) => {
-                    self.menu.options_open = false;
-                    self.menu.dragging = false;
-                    self.menu.pending = Some(PendingWorldEntry::StudioReplay(path));
-                }
             }
         }
     }
@@ -1542,6 +1533,9 @@ impl Loading {
                 .renderer
                 .as_ref()
                 .map_or(Default::default(), |r| r.output());
+            self.menu.options.nav_focus = self.menu.key_focus.map(|t| t.rect);
+            self.menu.options.mouse_input = self.menu.narration.input_type()
+                == horizon_client::screen_narrator::InputType::Mouse;
             self.menu
                 .options
                 .draw_background(&self.settings, output, batch, &gui.atlas);
@@ -1669,6 +1663,7 @@ pub(super) fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::native_entity_refs::tests::with_client_game;
 
     #[test]
     #[ignore = "daily"]
@@ -1726,7 +1721,7 @@ mod tests {
             mod_platform::testing::with_mods(
                 vec![ModEntry::new("splash_replacement", Box::new(replacement))].into(),
                 || {
-                    crate::game::native_entity_refs::tests::with_client_game(|game| {
+                    with_client_game(|game| {
                         use horizon_client::{options_file::V, title::Mode};
 
                         let draw = |game: &mut Game<'_>, expected: Option<&str>| {
@@ -2047,11 +2042,9 @@ mod tests {
         }
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new("example", Box::new(Mod))].into();
         mod_platform::testing::with_mods(mods, || {
-            super::super::native_entity_refs::tests::with_client_game(|game| {
-                let saves = horizon_os::env::temp_dir().join(format!(
-                    "horizon-startup-rules-{}",
-                    horizon_os::process::id()
-                ));
+            with_client_game(|game| {
+                let saves = horizon_os::env::temp_dir()
+                    .join(format!("horizon-startup-rules-{}", horizon_os::process::id()));
                 let _ = horizon_os::fs::remove_dir_all(&saves);
                 let mut title = game.new_title(saves);
                 title.enter_singleplayer();
@@ -2217,7 +2210,7 @@ mod tests {
         );
         assert!(loading.settings.resource_packs.is_empty());
 
-        super::super::native_entity_refs::tests::with_client_game(|game| {
+        with_client_game(|game| {
             game.title = Some(game.new_title(PathBuf::from("saves")));
             game.open_options_at(true, Page::Packs);
             // `MouseHandler.onDrop` logs the input with the framerate tracker,

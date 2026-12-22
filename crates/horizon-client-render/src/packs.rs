@@ -12,6 +12,8 @@ use crate::text::Text;
 pub use horizon_client_core::pattern;
 use horizon_os::fs;
 use horizon_os::fs::PathExt;
+#[cfg(windows)]
+use horizon_threads::junction;
 pub use import::{DropOutcome, import_dropped};
 pub use leaf_overrides::packs_override_leaves;
 use pattern::Pattern;
@@ -1062,12 +1064,6 @@ fn link(target: &Path, at: &Path) -> io::Result<()> {
         // filesystem without hardlinks) still copies.
         fs::hard_link(target, at).or_else(|_| fs::copy(target, at).map(|_| ()))
     }
-}
-/// A directory junction (`horizon_threads::junction`); the mirror falls back to copying the
-/// tree when it fails.
-#[cfg(windows)]
-fn junction(target: &Path, at: &Path) -> io::Result<()> {
-    horizon_threads::junction(target, at)
 }
 #[cfg(not(windows))]
 fn junction(_: &Path, _: &Path) -> io::Result<()> {

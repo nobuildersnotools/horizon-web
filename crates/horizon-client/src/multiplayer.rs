@@ -2783,6 +2783,23 @@ pub fn wrap(text: &str, width: f32, atlas: &HudAtlas) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn disconnected(reason: Text, back: DisconnectBack) -> Screen {
+        Screen::Disconnected {
+            rejoin: Default::default(),
+            title: DisconnectTitle::Lost,
+            reason,
+            retry: None,
+            lines: std::cell::Cell::new(1),
+            back,
+            report: None,
+            bug_report: None,
+        }
+    }
+
+    fn lost(back: DisconnectBack) -> Screen {
+        disconnected(Text::literal("Disconnected"), back)
+    }
+
     /// `Screen::click` as the title applies it: an `Open` replaces the screen.
     fn click(
         screen: &mut Screen,
@@ -3030,16 +3047,7 @@ mod tests {
             focus: 0,
         };
         assert_eq!(at(&friend, 427.0, 253.0), [(113.0, 177.0), (113.0, 201.0)]);
-        let mut lost = Screen::Disconnected {
-            title: DisconnectTitle::Lost,
-            reason: Text::empty(),
-            retry: None,
-            rejoin: Rejoin::default(),
-            lines: std::cell::Cell::new(1),
-            back: DisconnectBack::ServerList,
-            report: None,
-            bug_report: None,
-        };
+        let mut lost = disconnected(Text::empty(), DisconnectBack::ServerList);
         assert_eq!(at(&lost, 427.0, 253.0), [(113.0, 145.0)]);
         // Reconnect and Auto Reconnect: two more rows, the block still centred.
         if let Screen::Disconnected { rejoin, .. } = &mut lost {
@@ -3667,16 +3675,6 @@ mod tests {
             "horizon-mp-disconnect-back-{}",
             horizon_os::process::id()
         ));
-        let lost = |back| Screen::Disconnected {
-            rejoin: Default::default(),
-            title: DisconnectTitle::Lost,
-            reason: Text::literal("Disconnected"),
-            retry: None,
-            lines: std::cell::Cell::new(1),
-            back,
-            report: None,
-            bug_report: None,
-        };
         let size = (427.0, 240.0);
         assert!(matches!(
             lost(DisconnectBack::SinglePlayer).click(Some(54), 0.0, 0.0, size, &saves),
@@ -3761,16 +3759,7 @@ mod tests {
         let Screen::Disconnected { reason, .. } = lost else {
             unreachable!()
         };
-        let plain = Screen::Disconnected {
-            rejoin: Default::default(),
-            title: DisconnectTitle::Lost,
-            reason,
-            retry: None,
-            lines: std::cell::Cell::new(1),
-            back: DisconnectBack::ServerList,
-            report: None,
-            bug_report: None,
-        };
+        let plain = disconnected(reason, DisconnectBack::ServerList);
         assert_eq!(plain.buttons(427.0, 253.0).len(), 1);
     }
 
@@ -3792,16 +3781,6 @@ mod tests {
                 ("gui.toTitle".into(), "Back to Title Screen".into()),
             ],
         );
-        let lost = |back| Screen::Disconnected {
-            rejoin: Default::default(),
-            title: DisconnectTitle::Lost,
-            reason: Text::literal("Disconnected"),
-            retry: None,
-            lines: std::cell::Cell::new(1),
-            back,
-            report: None,
-            bug_report: None,
-        };
         let label = |screen: &Screen| {
             let buttons = screen.buttons(427.0, 240.0);
             buttons.iter().find(|b| b.5 == 54).unwrap().3.clone()
@@ -3842,30 +3821,15 @@ mod tests {
             ],
         );
         let ((), _missed) = crate::lang::scoped(language, || {
-            let translated = Screen::Disconnected {
-                rejoin: Default::default(),
-                title: DisconnectTitle::Lost,
-                reason: Text::translate("mymod.kicked", &[]),
-                retry: None,
-                lines: std::cell::Cell::new(1),
-                back: DisconnectBack::ServerList,
-                report: None,
-                bug_report: None,
-            };
+            let translated = disconnected(
+                Text::translate("mymod.kicked", &[]),
+                DisconnectBack::ServerList,
+            );
             assert_eq!(
                 translated.narration().title,
                 "Connexion perdue. Expulsé par le mod"
             );
-            let plain = Screen::Disconnected {
-                rejoin: Default::default(),
-                title: DisconnectTitle::Lost,
-                reason: Text::literal("You were kicked"),
-                retry: None,
-                lines: std::cell::Cell::new(1),
-                back: DisconnectBack::ServerList,
-                report: None,
-                bug_report: None,
-            };
+            let plain = disconnected(Text::literal("You were kicked"), DisconnectBack::ServerList);
             assert_eq!(plain.narration().title, "Connexion perdue. You were kicked");
         });
     }
@@ -3962,16 +3926,7 @@ mod tests {
         let (screen, _missed) = crate::lang::scoped(french, || {
             let reason = Text::translate("mymod.kicked", &[]);
             assert_eq!(reason.plain(), "Expulsé par le mod");
-            Screen::Disconnected {
-                rejoin: Default::default(),
-                title: DisconnectTitle::Lost,
-                reason,
-                retry: None,
-                lines: std::cell::Cell::new(1),
-                back: DisconnectBack::ServerList,
-                report: None,
-                bug_report: None,
-            }
+            disconnected(reason, DisconnectBack::ServerList)
         });
         let ((), _missed) = crate::lang::scoped(english, || {
             let Screen::Disconnected { reason, .. } = &screen else {

@@ -31,9 +31,7 @@ impl<T: Clone> Kept<T> {
     /// The object kept under `key`, else `make`'s, kept. The lock is not
     /// held while `make` compiles.
     fn get(&self, key: String, generation: u32, make: impl FnOnce() -> T) -> T {
-        if let Some((object, used)) = self
-            .map
-            .lock()
+        if let Some((object, used)) = horizon_os::sync::lock(&self.map)
             .unwrap_or_else(PoisonError::into_inner)
             .get_mut(&key)
         {
@@ -41,21 +39,18 @@ impl<T: Clone> Kept<T> {
             return object.clone();
         }
         let object = make();
-        self.map
-            .lock()
+        horizon_os::sync::lock(&self.map)
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, (object.clone(), generation));
         object
     }
     fn keep_only(&self, generation: u32) {
-        self.map
-            .lock()
+        horizon_os::sync::lock(&self.map)
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|_, (_, used)| *used == generation);
     }
     fn len(&self) -> usize {
-        self.map
-            .lock()
+        horizon_os::sync::lock(&self.map)
             .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
@@ -152,6 +147,63 @@ impl On<'_> {
         })
     }
 }
+
+/// A pipeline [`together!`] is building.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) enum Job<'scope, T> {
+    Done(T),
+    Running(horizon_os::thread::ScopedJoinHandle<'scope, T>),
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl<'scope, T: Send + 'scope> Job<'scope, T> {
+    /// `make`, on its own thread when `parallel` and the system gives one, else here and now.
+    pub(super) fn start<'env>(
+        scope: &'scope horizon_os::thread::Scope<'scope, 'env>,
+        parallel: bool,
+        make: impl FnOnce() -> T + Copy + Send + 'scope,
+    ) -> Self {
+        if !parallel {
+            return Self::Done(make());
+        }
+        horizon_os::thread::Builder::new()
+            .name("horizon-worker-pipeline".into())
+            // Drivers' shader compilers expect a main thread's stack.
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, make)
+            .map_or_else(|_| Self::Done(make()), Self::Running)
+    }
+    pub(super) fn finish(self) -> T {
+        match self {
+            Self::Done(value) => value,
+            Self::Running(thread) => thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        }
+    }
+}
+
+/// `let` bindings that don't read each other, each built on its own thread when `parallel`:
+/// a driver compiles independent pipelines side by side, and the device takes calls from
+/// any thread.
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! together {
+    ($parallel:expr; $(let $name:ident = $make:expr;)+) => {
+        let ($($name,)+) = horizon_os::thread::scope(|scope| {
+            $(let $name = $crate::gfx::reuse::Job::start(scope, $parallel, || $make);)+
+            ($($name.finish(),)+)
+        });
+    };
+}
+/// The browser's device takes calls from the page alone, and compiles pipelines on its own
+/// threads: one after the other here.
+#[cfg(target_arch = "wasm32")]
+macro_rules! together {
+    ($parallel:expr; $(let $name:ident = $make:expr;)+) => {
+        let _ = $parallel;
+        $(let $name = $make;)+
+    };
+}
+pub(super) use together;
 
 #[cfg(test)]
 mod tests {
