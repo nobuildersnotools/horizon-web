@@ -3,9 +3,12 @@
 //! the closure it was handed. Workers always start from the page: a worker's
 //! own JS stays busy running its thread, so it asks the page to start one.
 //!
+//! Where the page can't share its memory ([`shares_memory`]), a thread is a
+//! green thread on the page's own or fails to start (fibers.rs).
+//!
 //! The page's thread itself may never wait (browsers trap
-//! `memory.atomic.wait32` there): `sleep` returns at once, and `join` on the
-//! page spins instead of parking.
+//! `memory.atomic.wait32` there): `sleep` returns at once, `join` on the page
+//! spins instead of parking, and so do std's own locks (`horizon_page_spins`).
 
 use std::{
     cell::Cell,
@@ -13,7 +16,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 use wasm_bindgen::prelude::*;
@@ -42,6 +45,9 @@ export function horizon_spawn_worker(module, memory, ptr, name, stack) {
         start(ptr, name, stack);
     }
 }
+export function horizon_private() {
+    return !!globalThis.horizonPrivate;
+}
 export function horizon_hardware_concurrency() {
     return navigator.hardwareConcurrency || 1;
 }
@@ -56,6 +62,7 @@ extern "C" {
         stack: u32,
     ) -> std::result::Result<(), JsValue>;
     fn horizon_hardware_concurrency() -> u32;
+    fn horizon_private() -> bool;
 }
 
 thread_local! {
@@ -65,6 +72,44 @@ thread_local! {
 /// Whether this code runs on a worker (true) or on the page's own thread.
 pub fn in_worker() -> bool {
     IN_WORKER.with(Cell::get)
+}
+
+/// Whether the page shares its memory with its workers. False on a page that
+/// isn't cross-origin isolated (`globalThis.horizonPrivate`, set by the page's
+/// loader before the module loads): there each worker has a memory of its own
+/// ([`crate::helpers`]) and no thread runs beside the page's.
+pub fn shares_memory() -> bool {
+    static PRIVATE: OnceLock<bool> = OnceLock::new();
+    !*PRIVATE.get_or_init(horizon_private)
+}
+
+/// Whether this code may wait through horizon-os: on a worker or a green
+/// thread, not on the page's own thread.
+pub fn can_wait() -> bool {
+    in_worker() || crate::fibers::in_fiber()
+}
+
+/// Whether a wait inside std must spin: on the page's thread, which may not
+/// wait, while the lock's holder runs beside it on a worker. `web/patch_std.py`
+/// has std ask before it waits. A page without shared memory has no such holder
+/// (a green thread can't go on while the page spins), so the trap stays there.
+#[unsafe(no_mangle)]
+extern "C" fn horizon_page_spins() -> bool {
+    // Not `shares_memory`: its `OnceLock` may be what waits.
+    static SHARES: AtomicU8 = AtomicU8::new(0);
+    if in_worker() {
+        return false;
+    }
+    if SHARES.load(Ordering::Relaxed) == 0 {
+        SHARES.store(1 + u8::from(!horizon_private()), Ordering::Relaxed);
+    }
+    SHARES.load(Ordering::Relaxed) == 2
+}
+
+/// Marks this worker, which has a memory of its own, as one that may wait.
+pub(crate) fn enter_helper() {
+    IN_WORKER.with(|w| w.set(true));
+    crate::alloc::this_thread_may_wait();
 }
 
 type Main = Box<dyn FnOnce() + Send>;
@@ -150,6 +195,13 @@ impl<T> JoinHandle<T> {
             {
                 return Ok(r);
             }
+            if crate::fibers::in_fiber() {
+                crate::fibers::pause(1.0);
+            } else if !shares_memory() {
+                // It runs only once the page is back in the browser.
+                crate::web::console(1, "Horizon: the page can't wait for a green thread");
+                return Err(Box::new("still running"));
+            }
             std::hint::spin_loop();
         }
     }
@@ -218,16 +270,25 @@ impl Builder {
             *theirs.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             theirs.done.notify_all();
         });
-        let ptr = Box::into_raw(Box::new(main));
         // std's default for a spawned thread.
-        let stack = self.stack_size.unwrap_or(2 << 20) as u32;
+        let stack = self.stack_size.unwrap_or(2 << 20);
         let name = self.name.as_deref().unwrap_or("thread");
+        if !shares_memory() {
+            if in_worker() {
+                return Err(io::Error::other(format!(
+                    "a helper starts no thread ({name})"
+                )));
+            }
+            crate::fibers::spawn(name, stack, main)?;
+            return Ok(JoinHandle { packet });
+        }
+        let ptr = Box::into_raw(Box::new(main));
         if let Err(e) = horizon_spawn_worker(
             wasm_bindgen::module(),
             wasm_bindgen::memory(),
             ptr as u32,
             name,
-            stack,
+            stack as u32,
         ) {
             // SAFETY: the worker never started, so the box is still ours.
             drop(unsafe { Box::from_raw(ptr) });
@@ -245,14 +306,26 @@ where
     Builder::new().spawn(f).expect("failed to spawn thread")
 }
 
-/// std's on a worker; at once on the page, whose thread may not wait.
+/// std's on a worker, the page's timer on a green thread; at once on the page,
+/// whose thread may not wait.
 pub fn sleep(dur: std::time::Duration) {
     if in_worker() {
         std::thread::sleep(dur);
+    } else if crate::fibers::in_fiber() {
+        crate::fibers::sleep(dur);
     }
 }
 
-/// The browser's `navigator.hardwareConcurrency` (std has no answer on the web).
+/// The processor's cores as the browser tells them, whether or not threads can use them.
+pub(crate) fn cores() -> usize {
+    horizon_hardware_concurrency() as usize
+}
+
+/// The browser's `navigator.hardwareConcurrency` (std has no answer on the web),
+/// or 1 where no thread runs beside the page's.
 pub fn available_parallelism() -> io::Result<NonZeroUsize> {
+    if !shares_memory() {
+        return Ok(NonZeroUsize::MIN);
+    }
     Ok(NonZeroUsize::new(horizon_hardware_concurrency() as usize).unwrap_or(NonZeroUsize::MIN))
 }

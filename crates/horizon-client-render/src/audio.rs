@@ -658,8 +658,15 @@ impl StreamPcm {
                 return None;
             }
             let wait = (deadline - now).min(horizon_os::time::Duration::from_millis(5));
-            let (guard, _) = self.budget.trimmed.wait_timeout(state, wait).ok()?;
-            state = guard;
+            // Once: until a trim says so, or for `wait`.
+            let mut waited = false;
+            (state, _) = horizon_os::sync::wait_timeout_while(
+                &self.budget.samples,
+                &self.budget.trimmed,
+                state,
+                wait,
+                |_| !std::mem::replace(&mut waited, true),
+            );
         }
     }
 
@@ -1346,7 +1353,7 @@ impl Backend for MixerBackend {
             if horizon_os::thread::Builder::new()
                 .name("sound decoder".into())
                 .spawn(move || {
-                    for job in receive {
+                    while let Ok(job) = horizon_os::sync::recv(&receive) {
                         if !lock(&mixer).is_ok_and(|m| {
                             m.channels
                                 .get(&job.channel)

@@ -302,7 +302,8 @@ fn hash_file(hasher: &mut Sha256, root: &Path, path: &Path) -> io::Result<()> {
             .collect::<Vec<_>>()
             .join("/"),
     );
-    let bytes = fs::read(path)?;
+    // The browser's as they are stored: unpacking tens of megabytes to hash them took longer.
+    let bytes = fs::read_stored(path)?;
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(hash_contents(&bytes));
     Ok(())

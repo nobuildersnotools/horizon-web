@@ -53,6 +53,7 @@ cross-origin isolated page.
 ```sh
 web/package.py              # web/out/horizon-web/: upload to any static host (builds first)
 web/package.py --no-build   # package what web/dist holds
+web/package.py offline      # web/out/horizon.html: one file, opened from the disk
 ```
 
 `horizon-web/` works on any static host (GitHub Pages, Netlify, a plain web
@@ -61,8 +62,66 @@ worker, which reloads the page once on the first visit; a browser without
 service workers can't run it there. Files the game reads later are fetched from
 `fs/res/` when read. `PROFILE=fast` passes through to the build.
 
-There is no offline single-file package any more: it needed a build without
-threads, which ran single player on green threads and didn't hold up.
+### One file, opened from the disk
+
+`horizon.html` has the game and its resources inside it (about 170 MB, 64 MB
+with `--sounds none`) and fetches nothing. A page opened from the disk is never
+cross-origin isolated, so it can't share memory with workers. It runs like this
+instead:
+
+- **The game runs on the page.** Threads that mostly wait (the connection, the
+  resource loader, sound decoding, skin downloads, server pings, a mod's own
+  connection named `mod-net…`) are green threads there, by JSPI
+  (`horizon-os`'s `fibers.rs`). Any other thread fails to start and the game
+  does without it, or does the work in the frame.
+- **Terrain is meshed in two helpers** (`helpers.rs`, `web/helper.js`): workers
+  that run the same module in a memory of their own. The page sends a section
+  and what surrounds it as bytes and gets its mesh back as bytes
+  (`streaming/mesh_wire.rs`). They get new work once a frame, so each is kept
+  as far ahead as it needs not to run dry before the next, and a frame's jobs
+  go to it in one message (`streaming/mesh_page.rs`).
+- **The resources stay in JavaScript's memory**, each deflated alone, and the
+  module unpacks a file when it reads it: WebAssembly memory never shrinks, so
+  what counts there is the most the game ever used at once.
+
+It joins servers through WebSockets, as the hosted page does. **Single player
+isn't supported there yet:** its server needs a worker of its own. It needs
+Chrome or Edge 137 or later, or a browser built on them, and has English only.
+
+A page that opens this one in its own place can add files to those it holds:
+`globalThis.horizonExtraFiles`, a map from their paths to `{ bytes, size }`.
+
+`?private` on a served page runs the same way without packing.
+
+Measured with `?bench=mesh` in a 12-chunk view of a 26.3 server (12,800
+sections; software WebGPU with drawing left out, desktop CPU):
+
+| | View meshed again | Longest frame |
+|---|---|---|
+| CPU as it is | 0.8 s | 22 ms |
+| CPU slowed four times | 2.3 s | 42 ms |
+
+When helpers had at most 32 jobs each, sent one by one, both took 6.7 s (24 ms):
+they idled nine tenths of the time. A third helper would only cost its memory.
+
+Memory: 500 MB of WebAssembly for the page, 120 MB for each helper, and 98 MB
+of packed files. The hosted page's WebAssembly uses 745 MB in the same place.
+
+### Measuring frames
+
+Animation frames come at the display's rate, so a page's FPS stops there. With
+**VSync off and Max Framerate at Unlimited** the page draws as fast as it can
+instead, at most two frames ahead of the GPU (`horizon_uncap` in `horizon-os`'s
+`web.rs`). The screen still shows only what the display can.
+
+**`?bench`** on either page (or `horizon.horizon_bench()` in its console)
+measures the world of the server you join, whatever the VSync setting: once it
+has loaded, one turn at your eyes and one 40 blocks above, 12 s each, then the
+time to mesh the whole view again at the display's rate. Only the view moves;
+the server is asked for nothing. The result shows over the game, and is in
+`horizonBenchResult`. Compare runs from the same place, window size and render
+distance, with the tab in front (`runtime/web_bench.rs`). **`?bench=mesh`**
+only meshes the view again, which takes seconds.
 
 ### Browsers
 
@@ -135,13 +194,14 @@ world `Test` in creative mode at start.
 - **WebAssembly SIMD** (`+simd128` in `web/build.sh`): every browser with
   WebGPU runs it. It measured neutral on chunk loading; it stays for glam's
   vector maths.
-- **Locks the page shares with workers**: std's `Mutex` waits once it has spun
-  briefly, which traps on the page (`Atomics.wait cannot be called in this
-  context`; winit swallows it and the frame loop stops). Those locks go through
-  `horizon_os::sync::lock` and `write`, which spin on the page instead: the
-  chunk queue, the virtual filesystem, and the single-player connection's
-  in-memory pipe and writer (the page's packets and the network thread's
-  keep-alives).
+- **Locks the page shares with workers**: std's `Mutex`, `RwLock`, `OnceLock`
+  and `LazyLock` wait once they have spun briefly, which traps on the page
+  (`Atomics.wait cannot be called in this context`; winit swallows it and the
+  frame loop stops). So `web/build.sh` builds std from a copy
+  (`web/patch_std.py`) whose one waiting function returns on the page's thread,
+  and the lock looks again until it is free. `horizon_os::sync` is still needed
+  where a green thread takes the lock (a page without shared memory) and for
+  waits with a timeout.
 - **Single player** runs as on native: the server thread, its local connection
   and the client's network thread are Web Workers. The window's calls into its
   server (`Integrated::call`) spin on the page for the reply
@@ -280,9 +340,6 @@ world `Test` in creative mode at start.
 
 ## What's missing
 
-- **Other page-side locks.** Only the locks seen trapping use
-  `horizon_os::sync::lock`; any other lock the page shares with a worker can
-  still stop the game.
 - **Screenshots and world icons**: reading a frame back needs the page to wait
   for the GPU. They report an error on the web; the world list shows no icon.
 - **Moving worlds in and out**: no export or import of a world folder (a

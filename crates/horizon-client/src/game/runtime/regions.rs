@@ -379,6 +379,7 @@ pub(super) struct RegionState {
     /// The saves the server asked of its regions, and a region's own part in them (region_saves.rs).
     pub(super) saves: super::region_saves::SaveRounds,
     /// The resources as a region game holds them, made once and kept for the server's life.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     static_res: Option<&'static Arc<Resources>>,
     /// The end of the block of entity ids this game hands out (a region game's, [`Game::refill_entity_ids`]).
     pub entity_id_end: u32,
@@ -1278,6 +1279,7 @@ impl Game<'_> {
     }
 
     /// The resources as a region game holds them: its own handle, made once and kept for the server's life.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn static_resources(&mut self) -> &'static Arc<Resources> {
         match self.regions.static_res {
             Some(r) => r,

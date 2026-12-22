@@ -416,6 +416,38 @@ impl NibbleRows {
         self.words.as_ptr()
     }
 
+    /// Its form as it is kept, for [`NibbleRows::from_words`]: another program's copy.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn words(&self) -> (u8, &[u64]) {
+        (self.bits, &self.words)
+    }
+
+    /// What [`NibbleRows::words`] gave; `None` for a form no layer has.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn from_words(bits: u8, words: Vec<u64>) -> Option<Self> {
+        let index = 4 * usize::from(bits);
+        let rows = match bits {
+            RAW => {
+                return (words.len() == ROWS).then(|| Self {
+                    bits,
+                    words: words.into(),
+                });
+            }
+            0 | 1 | 2 | 4 | 8 => words.len().checked_sub(index).filter(|&n| n > 0)?,
+            _ => return None,
+        };
+        let b = usize::from(bits);
+        let fits = bits == 0
+            || (0..ROWS).all(|r| {
+                let at = r * b;
+                ((words[at >> 6] >> (at & 63)) & ((1 << b) - 1)) < rows as u64
+            });
+        fits.then(|| Self {
+            bits,
+            words: words.into(),
+        })
+    }
+
     /// Heap bytes it holds.
     #[inline]
     pub fn heap_bytes(&self) -> usize {

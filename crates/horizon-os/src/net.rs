@@ -349,6 +349,20 @@ export function horizon_http_get(url) {
         return null;
     }
 }
+// The same without blocking, for a green thread on the page: `null` until it is
+// answered, then the body, or `false`.
+const gets = new Map();
+export function horizon_http_get_begin(id, url) {
+    if (location.protocol === "https:") url = url.replace(/^http:/, "https:");
+    gets.set(id, null);
+    fetch(url).then((r) => (r.ok ? r.arrayBuffer() : Promise.reject()))
+        .then((b) => gets.set(id, new Uint8Array(b)), () => gets.set(id, false));
+}
+export function horizon_http_get_take(id) {
+    const body = gets.get(id);
+    if (body !== null) gets.delete(id);
+    return body;
+}
 export function horizon_socket_ask(data) {
     if (typeof window === "undefined") self.postMessage(data);
     else onPage(data);
@@ -358,6 +372,8 @@ extern "C" {
     fn horizon_socket_install(events: &JsValue, take: &JsValue, listening: &JsValue);
     fn horizon_socket_ask(data: &JsValue);
     fn horizon_http_get(url: &str) -> JsValue;
+    fn horizon_http_get_begin(id: u32, url: &str);
+    fn horizon_http_get_take(id: u32) -> JsValue;
 }
 
 /// One WebSocket message.
@@ -454,6 +470,7 @@ pub(crate) fn install() {
             }
             drop(state);
             shared.ready.notify_all();
+            crate::fibers::wake();
         },
     );
     let take = Closure::<dyn FnMut(u32) -> JsValue>::new(|id: u32| {
@@ -569,7 +586,7 @@ impl WebSocket {
     }
 
     fn open(target: Target<'_>, timeout: Duration) -> io::Result<Self> {
-        if !crate::workers::in_worker() {
+        if !crate::workers::can_wait() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "the page's thread can't wait for a connection",
@@ -656,12 +673,13 @@ impl WebSocket {
     fn wait(&self) -> io::Result<std::sync::MutexGuard<'_, State>> {
         let shared = &self.handle.shared;
         let mut state = crate::sync::lock(&shared.state).unwrap_or_else(|e| e.into_inner());
-        if crate::workers::in_worker() {
+        if crate::workers::can_wait() {
             let pending = |s: &mut State| s.incoming.is_empty() && s.closed.is_none();
             match *self.timeout.lock().unwrap_or_else(|e| e.into_inner()) {
                 None => {
                     while pending(&mut state) {
-                        state = shared.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                        state = crate::sync::wait(&shared.state, &shared.ready, state)
+                            .unwrap_or_else(|e| e.into_inner());
                     }
                 }
                 Some(timeout) => {
@@ -724,8 +742,20 @@ impl Write for WebSocket {
 
 /// A GET over HTTP(S) through the browser (the server must allow the page's
 /// origin, as textures.minecraft.net does): the body of a 2xx answer. Only
-/// on a worker, which may wait for it; `None` on the page.
+/// on a worker or a green thread, which may wait for it; `None` on the page.
 pub fn http_get(url: &str) -> Option<Vec<u8>> {
+    if crate::fibers::in_fiber() {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        horizon_http_get_begin(id, url);
+        loop {
+            let body = horizon_http_get_take(id);
+            if !body.is_null() {
+                return body.dyn_ref::<js_sys::Uint8Array>().map(|b| b.to_vec());
+            }
+            crate::fibers::pause(20.0);
+        }
+    }
     if !crate::workers::in_worker() {
         return None;
     }

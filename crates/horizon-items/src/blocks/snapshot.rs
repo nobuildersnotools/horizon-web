@@ -466,6 +466,19 @@ fn capture(registry: &BlockRegistry, facts: &BlockFacts) -> io::Result<Snapshot>
     Ok(Snapshot::capture(facts))
 }
 
+impl BlockFacts {
+    /// The facts as bytes, for a worker of this same program whose memory is its own.
+    pub fn to_bytes(&self, registry: &BlockRegistry) -> io::Result<Vec<u8>> {
+        postcard::to_allocvec(&capture(registry, self)?).map_err(|e| invalid(&e.to_string()))
+    }
+    /// What [`BlockFacts::to_bytes`] wrote, over the same registry.
+    pub fn from_bytes(bytes: &[u8], registry: &BlockRegistry) -> io::Result<Self> {
+        postcard::from_bytes::<Snapshot>(bytes)
+            .map_err(|e| invalid(&e.to_string()))?
+            .restore(registry)
+    }
+}
+
 fn write(dir: &Path, fingerprint: &[u8; 32], snapshot: &Snapshot) -> io::Result<()> {
     let serialized = postcard::to_allocvec(snapshot).map_err(|e| invalid(&e.to_string()))?;
     snapshots::write(dir, FILE_NAME, MAGIC, VERSION, fingerprint, &serialized)

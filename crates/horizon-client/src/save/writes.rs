@@ -178,7 +178,7 @@ impl SaveDir {
             return Err(WriteFenced.into());
         }
         barrier()?;
-        let errors = result.recv().map_err(|_| "the region writer stopped")?;
+        let errors = horizon_os::sync::recv(&result).map_err(|_| "the region writer stopped")?;
         if errors.is_empty() {
             Ok(())
         } else {
@@ -207,7 +207,8 @@ impl SaveDir {
     ) -> Result<Submission> {
         let mut batch = Vec::with_capacity(records.len());
         {
-            let mut pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
+            let mut pending =
+                horizon_os::sync::lock(&self.pending).map_err(|_| "pending writes poisoned")?;
             if fence.is_some_and(|abandoned| abandoned.load(Ordering::Acquire)) {
                 return Err(WriteFenced.into());
             }
@@ -215,12 +216,11 @@ impl SaveDir {
             // A neighbouring streamer can still hold a proto from before this
             // column finished, even after the writer removed the pending entry.
             let mut finished = (folder == Folder::Region)
-                .then(|| self.finished_columns.lock())
+                .then(|| horizon_os::sync::lock(&self.finished_columns))
                 .transpose()
                 .map_err(|_| "finished columns poisoned")?;
             let mut entity_records = (folder == Folder::Entities).then(|| {
-                self.entity_records
-                    .lock()
+                horizon_os::sync::lock(&self.entity_records)
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             });
             for (key, record, on_persisted) in records {
@@ -284,17 +284,14 @@ impl SaveDir {
         // the batch is sent (so the writer cannot drain it first): this drain
         // still owes its final stats line, and no poll can mistake the gap
         // between the two for an already-reported drain.
-        let mut count = self
-            .outstanding
-            .count
-            .lock()
-            .map_err(|_| "writer poisoned")?;
+        let mut count =
+            horizon_os::sync::lock(&self.outstanding.count).map_err(|_| "writer poisoned")?;
         *count += 1;
         self.outstanding
             .final_reported
             .store(false, Ordering::Relaxed);
         drop(count);
-        let mut writer = self.writer.lock().map_err(|_| "writer poisoned")?;
+        let mut writer = horizon_os::sync::lock(&self.writer).map_err(|_| "writer poisoned")?;
         let writer = writer.get_or_insert_with(|| self.start_writer());
         let (kind, batch) = &submission.batch;
         let chunks = if *kind == Folder::Region {
@@ -305,16 +302,9 @@ impl SaveDir {
         self.outstanding.chunks.fetch_add(chunks, Ordering::Release);
         if writer.send.send(submission).is_err() {
             self.outstanding.chunks.fetch_sub(chunks, Ordering::Release);
-            *self
-                .outstanding
-                .error
-                .lock()
-                .map_err(|_| "writer poisoned")? = Some("the region writer stopped".into());
-            *self
-                .outstanding
-                .count
-                .lock()
-                .map_err(|_| "writer poisoned")? -= 1;
+            *horizon_os::sync::lock(&self.outstanding.error).map_err(|_| "writer poisoned")? =
+                Some("the region writer stopped".into());
+            *horizon_os::sync::lock(&self.outstanding.count).map_err(|_| "writer poisoned")? -= 1;
             self.outstanding.done.notify_all();
             return Err("the region writer stopped".into());
         }
@@ -391,7 +381,8 @@ impl SaveDir {
                     let mut claims = Vec::with_capacity(poi.len());
                     let mut current_seqs = std::collections::HashSet::with_capacity(batch.len());
                     {
-                        let pending = pending.lock().map_err(|_| "pending writes poisoned")?;
+                        let pending = horizon_os::sync::lock(&pending)
+                            .map_err(|_| "pending writes poisoned")?;
                         for (index, &(key, ref record, seq, _)) in batch.iter().enumerate() {
                             // Producers can submit out of registration order. A missing entry
                             // means a newer write already finished, including a deletion.
@@ -501,20 +492,19 @@ impl SaveDir {
                         if !storage_failed {
                             log::warn!("Horizon: {message}");
                         }
-                        *outstanding.error.lock().unwrap() = Some(message);
+                        *horizon_os::sync::lock(&outstanding.error).unwrap() = Some(message);
                     }
                     if !storage_failed {
                         for (&(x, z), error) in &outcome.records {
                             crate::chunk_io::report_save_failure(&root, x, z, error);
                         }
                     }
-                    if let Ok(mut pending) = pending.lock() {
+                    if let Ok(mut pending) = horizon_os::sync::lock(&pending) {
                         let mut entity_records = (folder == Folder::Entities).then(|| {
-                            entity_records
-                                .lock()
+                            horizon_os::sync::lock(&entity_records)
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                         });
-                        let mut rejected = outstanding.rejected.lock().unwrap();
+                        let mut rejected = horizon_os::sync::lock(&outstanding.rejected).unwrap();
                         for (k, record, seq, _) in &batch {
                             if reply.is_some()
                                 && let Some(error) = outcome.records.get(k)
@@ -553,7 +543,7 @@ impl SaveDir {
                 if kind == Folder::Region {
                     outstanding.chunks.fetch_sub(batch.len(), Ordering::Release);
                 }
-                if let Ok(mut count) = outstanding.count.lock() {
+                if let Ok(mut count) = horizon_os::sync::lock(&outstanding.count) {
                     *count -= batch_count;
                     outstanding.done.notify_all();
                 }
@@ -566,9 +556,7 @@ impl SaveDir {
     /// Terrain and POI snapshots still needing a save. Entity saves are
     /// selected independently of the level's dirty terrain.
     pub fn failed_chunk_writes(&self) -> HashSet<(i32, i32)> {
-        self.outstanding
-            .rejected
-            .lock()
+        horizon_os::sync::lock(&self.outstanding.rejected)
             .unwrap()
             .keys()
             .filter_map(|&(folder, x, z)| (folder != Folder::Entities).then_some((x, z)))
@@ -579,7 +567,7 @@ impl SaveDir {
     /// outstanding snapshots, including entities and unloaded chunks. Unlike
     /// a failed store, a rejected record stops blocking once replaced.
     pub fn ensure_durable(&self) -> Result<()> {
-        let rejected = self.outstanding.rejected.lock().unwrap();
+        let rejected = horizon_os::sync::lock(&self.outstanding.rejected).unwrap();
         if rejected.is_empty() {
             return Ok(());
         }
@@ -598,15 +586,13 @@ impl SaveDir {
     /// provenance census. A replacement keeps its column pending. As with `flush`,
     /// the caller handles individual rejections through `failed_chunk_writes`.
     pub fn flush_columns(&self, columns: &[(i32, i32)]) -> Result<()> {
-        let mut count = self
-            .outstanding
-            .count
-            .lock()
-            .map_err(|_| "writer poisoned")?;
+        let mut count =
+            horizon_os::sync::lock(&self.outstanding.count).map_err(|_| "writer poisoned")?;
         loop {
             let writing = {
-                let pending = self.pending.lock().map_err(|_| "pending writes poisoned")?;
-                let rejected = self.outstanding.rejected.lock().unwrap();
+                let pending =
+                    horizon_os::sync::lock(&self.pending).map_err(|_| "pending writes poisoned")?;
+                let rejected = horizon_os::sync::lock(&self.outstanding.rejected).unwrap();
                 columns.iter().any(|&(x, z)| {
                     [Folder::Region, Folder::Entities, Folder::Poi]
                         .into_iter()
@@ -622,10 +608,7 @@ impl SaveDir {
                 break;
             }
             self.write_result()?;
-            count = self
-                .outstanding
-                .done
-                .wait(count)
+            count = horizon_os::sync::wait(&self.outstanding.count, &self.outstanding.done, count)
                 .map_err(|_| "writer poisoned")?;
         }
         drop(count);
@@ -636,11 +619,8 @@ impl SaveDir {
     /// reported individually and stay pending; a store or sync error fails
     /// every barrier, including a later shutdown.
     pub fn flush(&self) -> Result<()> {
-        let count = self
-            .outstanding
-            .count
-            .lock()
-            .map_err(|_| "writer poisoned")?;
+        let count =
+            horizon_os::sync::lock(&self.outstanding.count).map_err(|_| "writer poisoned")?;
         drop(horizon_os::sync::wait_while(
             &self.outstanding.count,
             &self.outstanding.done,
@@ -661,7 +641,7 @@ impl SaveDir {
     /// has been queued since the drain this flush waited for: that drain
     /// still owes (and will get) its own final line.
     fn report_final_stats(&self) {
-        if let Ok(count) = self.outstanding.count.lock()
+        if let Ok(count) = horizon_os::sync::lock(&self.outstanding.count)
             && *count == 0
         {
             self.outstanding
@@ -672,11 +652,8 @@ impl SaveDir {
     }
     /// Wait until queued chunk writes drop below `limit` (or all writes finish).
     pub(super) fn wait_for_chunk_writes_below(&self, limit: usize) -> Result<()> {
-        let count = self
-            .outstanding
-            .count
-            .lock()
-            .map_err(|_| "writer poisoned")?;
+        let count =
+            horizon_os::sync::lock(&self.outstanding.count).map_err(|_| "writer poisoned")?;
         drop(horizon_os::sync::wait_while(
             &self.outstanding.count,
             &self.outstanding.done,
@@ -694,8 +671,7 @@ impl SaveDir {
     }
     /// Whether `key` currently has an in-flight (or failed) `Folder::Region` write pending.
     pub fn has_pending_region_write(&self, key: (i32, i32)) -> bool {
-        self.pending
-            .lock()
+        horizon_os::sync::lock(&self.pending)
             .ok()
             .is_some_and(|pending| pending.contains_key(&(Folder::Region, key.0, key.1)))
     }
@@ -705,11 +681,8 @@ impl SaveDir {
     /// (once per drain), as [`Self::flush`] does: a save awaited only by
     /// polling, such as a control save, still ends with its counters complete.
     pub fn writes_finished(&self) -> Result<bool> {
-        let count = self
-            .outstanding
-            .count
-            .lock()
-            .map_err(|_| "writer poisoned")?;
+        let count =
+            horizon_os::sync::lock(&self.outstanding.count).map_err(|_| "writer poisoned")?;
         self.write_result()?;
         if *count == 0
             && !self
@@ -723,12 +696,7 @@ impl SaveDir {
     }
     fn write_result(&self) -> Result<()> {
         self.check_storage()?;
-        match &*self
-            .outstanding
-            .error
-            .lock()
-            .map_err(|_| "writer poisoned")?
-        {
+        match &*horizon_os::sync::lock(&self.outstanding.error).map_err(|_| "writer poisoned")? {
             Some(error) => Err(error.clone().into()),
             None => self.backend.as_ref().map_or(Ok(()), |b| b.write_status()),
         }

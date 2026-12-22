@@ -13,6 +13,13 @@
 #[cfg(not(horizon_browser))]
 pub use std::fs::*;
 
+/// A file's bytes to tell its content by, not to use: in the browser those of
+/// a held file may still be packed.
+#[cfg(not(horizon_browser))]
+pub fn read_stored(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>> {
+    read(path)
+}
+
 #[cfg(not(horizon_browser))]
 pub fn exists(path: impl AsRef<std::path::Path>) -> bool {
     path.as_ref().exists()
@@ -85,6 +92,17 @@ mod web {
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen(inline_js = r#"
+// The files the page (or a helper) holds outside the module's memory: a map
+// from paths to { bytes, size }, deflated where `size`, the file's, is another
+// than the bytes'.
+export function horizon_held_list() {
+    const list = [];
+    for (const [path, { size }] of globalThis.horizonHeld ?? []) list.push(path, size);
+    return list;
+}
+export function horizon_held_file(path) {
+    return globalThis.horizonHeld?.get(path)?.bytes;
+}
 export function horizon_fetch_sync(url) {
     const xhr = new XMLHttpRequest();
     xhr.open("GET", url, false);
@@ -101,7 +119,12 @@ export function horizon_fetch_sync(url) {
 "#)]
     extern "C" {
         fn horizon_fetch_sync(url: &str) -> Option<Vec<u8>>;
+        fn horizon_held_list() -> js_sys::Array;
+        fn horizon_held_file(path: &str) -> Option<Vec<u8>>;
     }
+
+    /// The folder the page's held files are under ([`install_held`]).
+    static HELD: Mutex<String> = Mutex::new(String::new());
 
     /// Where files listed by the manifest are fetched from: the folder they
     /// were listed under, and the URL prefix their path below it goes after.
@@ -119,6 +142,11 @@ export function horizon_fetch_sync(url) {
         Remote {
             len: u64,
             pack: Option<Arc<str>>,
+        },
+        /// Held outside the module's memory, whose size never shrinks: read
+        /// from there each time, and kept here only once it is opened.
+        Held {
+            len: u64,
         },
     }
 
@@ -158,6 +186,86 @@ export function horizon_fetch_sync(url) {
     /// The packs asked for: a second reader of one waits for the first fetch
     /// instead of fetching it again; `true` once that fetch failed.
     static PACKS: Mutex<BTreeMap<String, Arc<Mutex<bool>>>> = Mutex::new(BTreeMap::new());
+
+    /// The bytes of a held file, as the page holds them.
+    fn held_stored(key: &str) -> io::Result<Vec<u8>> {
+        let root = crate::sync::lock(&HELD).unwrap_or_else(|e| e.into_inner());
+        let rel = key.strip_prefix(&**root).unwrap_or(key);
+        let rel = if root.is_empty() {
+            rel
+        } else {
+            rel.trim_start_matches('/')
+        };
+        horizon_held_file(rel).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("{key}: no longer held"))
+        })
+    }
+
+    /// The bytes of a held file, `len` long.
+    fn held(key: &str, len: u64) -> io::Result<Vec<u8>> {
+        let bytes = held_stored(key)?;
+        if bytes.len() as u64 == len {
+            return Ok(bytes);
+        }
+        let mut data = Vec::with_capacity(len as usize);
+        flate2::Decompress::new(false)
+            .decompress_vec(&bytes, &mut data, flate2::FlushDecompress::Finish)
+            .map_err(io::Error::from)?;
+        if data.len() as u64 != len {
+            let why = format!("{key}: {} bytes of {len}", data.len());
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
+        Ok(data)
+    }
+
+    /// Lists the held files under `root` (each by its path below it; `/` when
+    /// the paths are whole). Files already present are kept.
+    pub fn install_held(root: &str) -> usize {
+        let root = key(Path::new(root));
+        *crate::sync::lock(&HELD).unwrap_or_else(|e| e.into_inner()) = if root == "/" {
+            String::new()
+        } else {
+            root.clone()
+        };
+        let list = horizon_held_list();
+        let mut vfs = vfs();
+        for i in (0..list.length()).step_by(2) {
+            let path = list.get(i).as_string().unwrap_or_default();
+            let len = list.get(i + 1).as_f64().unwrap_or(0.0) as u64;
+            let k = key(&Path::new(&root).join(path));
+            if !vfs.nodes.contains_key(&k) {
+                vfs.put(k, Node::Held { len });
+            }
+        }
+        list.length() as usize / 2
+    }
+
+    /// The folder the held files are listed under, without a `/` after it.
+    pub(crate) fn held_root() -> String {
+        crate::sync::lock(&HELD)
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Forgets every file a helper was given: it has read them.
+    pub fn drop_held() {
+        *vfs() = Vfs::default();
+    }
+
+    /// The player's and the game's own files under `root` (whole paths), for a
+    /// helper: not the held ones, which the page hands over itself.
+    pub fn files_under(root: impl AsRef<Path>) -> Vec<(String, Vec<u8>)> {
+        let prefix = format!("{}/", key(root.as_ref()));
+        vfs()
+            .nodes
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter_map(|(k, node)| match node {
+                Node::File { data, .. } => Some((k.clone(), data.clone())),
+                _ => None,
+            })
+            .collect()
+    }
 
     /// Fetches a manifest file before it is read, without holding the
     /// filesystem's lock: another thread's reads go on during the request.
@@ -323,6 +431,12 @@ export function horizon_fetch_sync(url) {
                         },
                     );
                 }
+                Some(&Node::Held { len }) => {
+                    let data = held(key, len)?;
+                    let modified = SystemTime::UNIX_EPOCH;
+                    self.nodes
+                        .insert(key.to_owned(), Node::File { data, modified });
+                }
                 Some(Node::File { .. }) => {}
             }
             match self.nodes.get_mut(key) {
@@ -466,7 +580,7 @@ export function horizon_fetch_sync(url) {
                 let change = match vfs.nodes.get(&key) {
                     Some(Node::File { data, .. }) => Change::File(data.clone()),
                     Some(Node::Dir) => Change::Dir { clear },
-                    Some(Node::Remote { .. }) | None => Change::Gone,
+                    Some(Node::Remote { .. } | Node::Held { .. }) | None => Change::Gone,
                 };
                 (key, change)
             })
@@ -484,7 +598,7 @@ export function horizon_fetch_sync(url) {
     pub fn is_file(path: impl AsRef<Path>) -> bool {
         matches!(
             vfs().nodes.get(&key(path.as_ref())),
-            Some(Node::File { .. } | Node::Remote { .. })
+            Some(Node::File { .. } | Node::Remote { .. } | Node::Held { .. })
         )
     }
 
@@ -492,7 +606,17 @@ export function horizon_fetch_sync(url) {
         let path = path.as_ref();
         let k = key(path);
         prefetch(&k);
-        vfs().data(&k, path).cloned()
+        let mut vfs = vfs();
+        if let Some(&Node::Held { len }) = vfs.nodes.get(&k) {
+            return held(&k, len);
+        }
+        vfs.data(&k, path).cloned()
+    }
+
+    pub fn read_stored(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+        let k = key(path.as_ref());
+        let held = matches!(vfs().nodes.get(&k), Some(Node::Held { .. }));
+        if held { held_stored(&k) } else { read(path) }
     }
 
     pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
@@ -529,7 +653,7 @@ export function horizon_fetch_sync(url) {
         let mut vfs = vfs();
         if matches!(
             vfs.nodes.get(&k),
-            Some(Node::File { .. } | Node::Remote { .. })
+            Some(Node::File { .. } | Node::Remote { .. } | Node::Held { .. })
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -566,7 +690,7 @@ export function horizon_fetch_sync(url) {
         let k = key(path);
         let mut vfs = vfs();
         match vfs.nodes.get(&k) {
-            Some(Node::File { .. } | Node::Remote { .. }) => {
+            Some(Node::File { .. } | Node::Remote { .. } | Node::Held { .. }) => {
                 vfs.nodes.remove(&k);
                 vfs.touch(&k, false);
                 Ok(())
@@ -680,7 +804,7 @@ export function horizon_fetch_sync(url) {
                 len: data.len() as u64,
                 modified: *modified,
             }),
-            Some(Node::Remote { len, .. }) => Ok(Metadata {
+            Some(Node::Remote { len, .. } | Node::Held { len }) => Ok(Metadata {
                 dir: false,
                 len: *len,
                 modified: SystemTime::UNIX_EPOCH,

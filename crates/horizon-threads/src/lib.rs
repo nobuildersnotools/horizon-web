@@ -943,7 +943,7 @@ static RELEASE_HELPERS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec:
 /// workers stay parked without a poll timeout, such as rayon's `tick-helper-*`).
 /// Duplicate function pointers are ignored.
 pub fn register_release_helper(helper: fn()) {
-    let mut helpers = RELEASE_HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut helpers = horizon_os::sync::lock(&RELEASE_HELPERS).unwrap_or_else(|e| e.into_inner());
     if !helpers
         .iter()
         .any(|&existing| std::ptr::fn_addr_eq(existing, helper))
@@ -964,8 +964,7 @@ pub const RELEASE_POLL: horizon_os::time::Duration = horizon_os::time::Duration:
 pub fn release_everywhere() {
     RELEASE_ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     release_free_memory();
-    let helpers = RELEASE_HELPERS
-        .lock()
+    let helpers = horizon_os::sync::lock(&RELEASE_HELPERS)
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     for helper in helpers {
@@ -1007,8 +1006,7 @@ struct AnswerWatched {
 impl Drop for AnswerWatched {
     fn drop(&mut self) {
         if let Some(thread) = self.thread {
-            ANSWERS
-                .lock()
+            horizon_os::sync::lock(&ANSWERS)
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|entry| entry.thread != thread);
         }
@@ -1026,7 +1024,7 @@ thread_local! {
 fn record_answer(ask: u64) {
     let current = horizon_os::thread::current();
     let thread = current.id();
-    let mut answers = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut answers = horizon_os::sync::lock(&ANSWERS).unwrap_or_else(|e| e.into_inner());
     match answers.iter_mut().find(|entry| entry.thread == thread) {
         Some(entry) => entry.answered = ask,
         None => answers.push(Answer {
@@ -1131,7 +1129,7 @@ pub fn release_summary() -> String {
 /// `name_prefix`.
 pub fn release_answered_count(name_prefix: &str) -> (usize, usize) {
     let ask = release_seen();
-    let answers = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+    let answers = horizon_os::sync::lock(&ANSWERS).unwrap_or_else(|e| e.into_inner());
     let mut total = 0;
     let mut answered = 0;
     for entry in answers.iter() {
@@ -1151,12 +1149,14 @@ pub fn release_answered_count(name_prefix: &str) -> (usize, usize) {
 /// thread that allocated them, and macOS in its zones until memory runs short.
 pub fn release_free_memory() {
     #[cfg(test)]
-    RELEASED_BY.lock().unwrap_or_else(|e| e.into_inner()).push(
-        horizon_os::thread::current()
-            .name()
-            .unwrap_or_default()
-            .to_owned(),
-    );
+    horizon_os::sync::lock(&RELEASED_BY)
+        .unwrap_or_else(|e| e.into_inner())
+        .push(
+            horizon_os::thread::current()
+                .name()
+                .unwrap_or_default()
+                .to_owned(),
+        );
     // SAFETY: frees only pages no allocation uses (this thread's heap, shared arenas).
     #[cfg(not(target_arch = "wasm32"))]
     unsafe {

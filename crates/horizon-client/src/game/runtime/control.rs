@@ -461,7 +461,7 @@ impl Game<'_> {
     }
     /// The frame summary, with the median GPU times of Horizon's own passes and of the shader
     /// pack's while they are timed.
-    fn summary_with_passes(&self) -> Value {
+    pub(super) fn summary_with_passes(&self) -> Value {
         let mut summary = self.frame_stats.summary();
         if let Some(r) = self.renderer.as_ref() {
             add_pass_times(&mut summary, r.own_pass_times(), r.shader_pass_times());
@@ -501,7 +501,7 @@ impl Game<'_> {
             summary["alloc_bytes"] = self.frame_stats.alloc_bytes().into();
         }
     }
-    fn reset_frame_stats(&mut self) {
+    pub(super) fn reset_frame_stats(&mut self) {
         self.frame_stats.reset();
         if let Some(r) = self.renderer.as_mut() {
             r.reset_pass_times();
@@ -564,6 +564,13 @@ impl Game<'_> {
         #[cfg(not(target_arch = "wasm32"))]
         self.answer_socket(event_loop);
         // Instead the page keeps a few of `status`'s figures for scripts that measure it.
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.advance_web_bench();
+            // With VSync off and no limit, the page doesn't wait for the display either.
+            let free = !self.settings.vsync && self.framerate_limit() >= 260;
+            horizon_os::web::set_uncapped(free || super::web_bench::measuring());
+        }
         #[cfg(target_arch = "wasm32")]
         if self.frames.is_multiple_of(15) {
             horizon_os::web::set_status(self.web_status().to_string());

@@ -74,6 +74,9 @@ impl Faces {
                     format!("{}: panorama faces must be equally sized squares", path).into(),
                 );
             }
+            if size == 0 {
+                texels.reserve_exact(data.len() * FACE_ORDER.len());
+            }
             size = w;
             // CubeMapTexture copies each original image with flipY=true. Keep every texel.
             for row in data.chunks_exact((w * 4) as usize).rev() {

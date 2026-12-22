@@ -11318,7 +11318,7 @@ impl Game<'_> {
                         let now_ns =
                             horizon_client::window::LimiterClock::nanos(&mut self.frame_clock);
                         let limit = self.framerate_limit();
-                        if !self.limiter.frame_due(limit, now_ns) {
+                        if !web_bench::measuring() && !self.limiter.frame_due(limit, now_ns) {
                             return Ok(());
                         }
                     }

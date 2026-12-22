@@ -9,7 +9,11 @@ static GAME_IDENTITY: [u8; horizon_mod_package::game_identity::MARK.len()] =
 fn main() {
     // The page starts the game once it has installed the game's files.
     #[cfg(target_arch = "wasm32")]
-    horizon_os::web::on_start(start);
+    {
+        horizon_os::web::on_start(start);
+        // A page that can't share its memory meshes in workers that run this same module.
+        horizon_os::helpers::on_start(horizon_client::streaming::mesh_helpers::start);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     start();
 }

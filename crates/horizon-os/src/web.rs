@@ -177,6 +177,73 @@ export function horizon_pointer_lock(want) {
     }
 }
 
+// Frames without the display's pace, for a game with VSync off. A page has only
+// animation frames, which come at the display's rate: those the game asks for
+// come from messages instead. They wait for the GPU, two frames ahead at most,
+// or its work would pile up and the figures would count frames never drawn.
+let uncapped = false;
+let queue = null;
+if (typeof document !== "undefined") {
+    if (globalThis.GPUAdapter) {
+        const request = GPUAdapter.prototype.requestDevice;
+        GPUAdapter.prototype.requestDevice = async function (...args) {
+            const device = await request.apply(this, args);
+            queue = device.queue;
+            return device;
+        };
+    }
+    const animation = globalThis.requestAnimationFrame.bind(globalThis);
+    const cancel = globalThis.cancelAnimationFrame.bind(globalThis);
+    const asked = new Map();
+    const channel = new MessageChannel();
+    let next = 0;
+    let posted = false;
+    let ahead = 0;
+    const post = () => {
+        if (posted || ahead >= 2 || !asked.size) return;
+        posted = true;
+        channel.port2.postMessage(0);
+    };
+    channel.port1.onmessage = () => {
+        posted = false;
+        const now = performance.now();
+        const frames = [...asked.values()];
+        asked.clear();
+        if (!frames.length) return;
+        if (queue) ahead += 1;
+        try {
+            for (const frame of frames) frame(now);
+        } finally {
+            if (queue) {
+                const done = () => { ahead -= 1; post(); };
+                queue.onSubmittedWorkDone().then(done, done);
+            }
+            post();
+        }
+    };
+    globalThis.requestAnimationFrame = (frame) => {
+        // A hidden page draws nothing.
+        if (!uncapped || document.hidden) return animation(frame);
+        // Below zero, so never one of the browser's.
+        const id = --next;
+        asked.set(id, frame);
+        post();
+        return id;
+    };
+    globalThis.cancelAnimationFrame = (id) => {
+        if (id < 0) asked.delete(id);
+        else cancel(id);
+    };
+}
+export function horizon_uncap(on) {
+    uncapped = on;
+}
+// The benchmark's progress (a line of text), then its result (JSON).
+export function horizon_bench_said(text, done) {
+    if (globalThis.horizonBenchSaid) globalThis.horizonBenchSaid(text, done);
+    else console.log(`Horizon: benchmark: ${text}`);
+}
+
 let picked = null;
 export function horizon_pick_file(kind, accept) {
     const input = document.createElement("input");
@@ -231,6 +298,8 @@ extern "C" {
     fn horizon_take_picked() -> JsValue;
     fn horizon_picked_kind() -> Option<String>;
     fn horizon_console(level: u32, message: &str);
+    fn horizon_uncap(on: bool);
+    fn horizon_bench_said(text: &str, done: bool);
     fn horizon_pointer_lock(want: bool);
     fn horizon_pointer_lock_lost() -> bool;
     fn horizon_pointer_locked() -> bool;
@@ -303,15 +372,40 @@ pub fn horizon_take_changes() -> js_sys::Array {
 #[wasm_bindgen]
 pub fn horizon_start(args: Vec<String>) {
     *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = args;
-    std::panic::set_hook(Box::new(|info| {
-        horizon_console(1, &format!("Horizon panicked: {info}"));
-    }));
+    report_panics();
     crate::net::install();
     let start = START.lock().unwrap_or_else(|e| e.into_inner()).take();
     match start {
         Some(start) => start(),
         None => horizon_console(1, "Horizon: no game registered to start"),
     }
+}
+
+/// Panics go to the console.
+pub(crate) fn report_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        horizon_console(1, &format!("Horizon panicked: {info}"));
+    }));
+}
+
+/// Lists under `root` the resources the page holds outside the module's memory
+/// (`globalThis.horizonHeld`, see `fs.rs`), read from there each time. A
+/// helper's paths are whole ones: its `root` is empty.
+#[wasm_bindgen]
+pub fn horizon_install_held(root: Option<String>) -> usize {
+    crate::fs::install_held(root.as_deref().unwrap_or("/"))
+}
+
+/// Forgets the held files a helper has read, and those it never will.
+#[wasm_bindgen]
+pub fn horizon_drop_held() {
+    crate::fs::drop_held();
+}
+
+/// The module's memory, for a script that measures it.
+#[wasm_bindgen]
+pub fn horizon_memory() -> JsValue {
+    wasm_bindgen::memory()
 }
 
 /// The arguments the page passed to [`horizon_start`].
@@ -454,4 +548,34 @@ pub fn set_status(status: String) {
 #[wasm_bindgen]
 pub fn horizon_status() -> String {
     STATUS.with(|s| s.borrow().clone())
+}
+
+thread_local! {
+    static UNCAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BENCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether frames come as fast as they are drawn, instead of at the display's rate.
+pub fn set_uncapped(on: bool) {
+    if UNCAPPED.with(|u| u.replace(on)) != on {
+        horizon_uncap(on);
+    }
+}
+
+/// Asks for a benchmark, from the page's console or `?bench`: it starts once
+/// the game is in a world and the world has loaded. With `mesh_only` it only
+/// meshes the view again.
+#[wasm_bindgen]
+pub fn horizon_bench(mesh_only: Option<bool>) {
+    BENCH.with(|b| b.set(Some(mesh_only.unwrap_or(false))));
+}
+
+/// The `mesh_only` [`horizon_bench`] was called with since the last time.
+pub fn take_bench() -> Option<bool> {
+    BENCH.with(std::cell::Cell::take)
+}
+
+/// Tells the page how the benchmark is going, and at the end its result.
+pub fn bench_said(text: &str, done: bool) {
+    horizon_bench_said(text, done);
 }

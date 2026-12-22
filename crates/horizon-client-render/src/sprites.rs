@@ -772,6 +772,17 @@ impl Sprites {
     pub fn finish_without_pixels(&mut self) {
         self.lay_out(false);
     }
+    /// [`Sprites::finish_without_pixels`], but which layers are animated is kept: a mesh lists
+    /// those it shows.
+    pub fn finish_for_meshing(&mut self) {
+        let mut animations = std::mem::take(&mut self.animations);
+        self.lay_out(false);
+        for animation in &mut animations {
+            animation.frames = AnimationFrames::Raw(Arc::default());
+            animation.materials = [None, None];
+        }
+        self.animations = animations;
+    }
     fn lay_out(&mut self, pixels: bool) {
         let budget = TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
         self.lay_out_with_budget(pixels, budget);

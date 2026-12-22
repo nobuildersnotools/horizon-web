@@ -375,7 +375,88 @@ pub fn mod_biome_files(prepared: &std::path::Path) -> Vec<(String, Value)> {
     out.sort_by(|a, b| identifier_order(&a.0, &b.0));
     out
 }
+/// What the mesher reads of a biome.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MeshBiome {
+    name: String,
+    climate: (f32, f32, bool, bool),
+    modifier: u8,
+    /// Grass, foliage, dry foliage, water.
+    colors: [u32; 4],
+}
 impl Biomes {
+    /// The part of this table the mesher reads, for a worker whose memory is its own.
+    pub fn mesh_bytes(&self) -> Vec<u8> {
+        let list: Vec<MeshBiome> = self
+            .list
+            .iter()
+            .map(|b| MeshBiome {
+                name: b.name.clone(),
+                climate: (b.temperature, b.downfall, b.frozen, b.precipitation),
+                modifier: match b.modifier {
+                    GrassModifier::None => 0,
+                    GrassModifier::DarkForest => 1,
+                    GrassModifier::Swamp => 2,
+                },
+                colors: [b.grass, b.foliage, b.dry_foliage, b.water],
+            })
+            .collect();
+        serde_json::to_vec(&list).unwrap_or_default()
+    }
+    /// A table that meshes as the one [`Biomes::mesh_bytes`] read; it knows nothing else of
+    /// its biomes.
+    pub fn from_mesh_bytes(bytes: &[u8]) -> Result<Self> {
+        let list: Vec<MeshBiome> = serde_json::from_slice(bytes)?;
+        let list: Vec<BiomeInfo> = list
+            .into_iter()
+            .map(|b| BiomeInfo {
+                spawns: BiomeSpawns::default(),
+                spawn_costs: HashMap::new(),
+                creature_probability: 0.0,
+                increased_fire_burnout: false,
+                name: b.name,
+                temperature: b.climate.0,
+                downfall: b.climate.1,
+                frozen: b.climate.2,
+                precipitation: b.climate.3,
+                grass: b.colors[0],
+                modifier: match b.modifier {
+                    1 => GrassModifier::DarkForest,
+                    2 => GrassModifier::Swamp,
+                    _ => GrassModifier::None,
+                },
+                foliage: b.colors[1],
+                dry_foliage: b.colors[2],
+                water: b.colors[3],
+                sky: None,
+                fog: None,
+                water_fog: 0,
+                ambient_particles: Vec::new(),
+                features: Vec::new(),
+                attributes: Default::default(),
+            })
+            .collect();
+        let index = list
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.name.clone(), i as u16))
+            .collect();
+        Ok(Self {
+            builtin: Arc::default(),
+            list,
+            index,
+            colormaps: Arc::new(Colormaps {
+                grass: Vec::new(),
+                foliage: Vec::new(),
+                dry: Vec::new(),
+            }),
+            packs: BTreeMap::new(),
+            files: Arc::default(),
+            info_noise: SimplexNoise::with_skipped_offsets(&mut LegacyRandom::new(2345), true),
+            placeholders: Default::default(),
+            exhausted: Default::default(),
+        })
+    }
     pub fn load(root: &ResourceRoot) -> Result<Self> {
         Self::load_with(root, colormap)
     }

@@ -39,6 +39,9 @@ impl Progress {
     }
     pub(super) fn set(&self, stage: u32) {
         self.value.store(stage, Ordering::Relaxed);
+        // The loader shares the page's thread when it has no other: let the screen draw.
+        #[cfg(target_arch = "wasm32")]
+        horizon_os::fibers::yield_now();
     }
     pub(super) fn fraction(&self) -> f32 {
         self.value.load(Ordering::Relaxed) as f32 / (self.lines.len() - 1) as f32

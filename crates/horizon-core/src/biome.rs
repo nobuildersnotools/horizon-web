@@ -66,6 +66,10 @@ impl BiomeZoom {
         }
         quart_biome(self.quart_at_block(block))
     }
+    /// The obfuscated seed it was made from.
+    pub const fn seed(self) -> i64 {
+        self.seed
+    }
     /// Choose the closest of eight jittered quart corners, preserving vanilla's
     /// corner order, strict tie comparison and signed coordinate wrapping.
     ///

@@ -47,6 +47,8 @@ pub use mod_tint::{
     ModTintValues, has_custom_block_tint_sources, register_block_tint_sources,
     register_color_resolvers,
 };
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) use sides::grouping_parts;
 #[cfg(test)]
 pub(crate) use sides::sort_tinted;
 pub use sides::{Part, Sides, group_parts};

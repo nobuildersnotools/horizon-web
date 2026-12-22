@@ -363,6 +363,14 @@ impl Assets {
     ) -> Result<RenderAssets> {
         RenderAssets::load_with(root, self, false)
     }
+    /// [`Assets::reload`] for a worker that only meshes: the models and the sprites' layers,
+    /// without the sprites' pixels or the item models.
+    pub fn reload_for_meshing(
+        &self,
+        root: &crate::resource_source::ResourceRoot,
+    ) -> Result<RenderAssets> {
+        RenderAssets::load_keeping(root, self, true, None, false)
+    }
 }
 /// Puts the first sprites in the block atlas: [`MATERIALS`], then the ones mods' face sprite pickers
 /// name (`pickers`), tile sheets no model names too. Each picker sprite, a material as well, keeps a
@@ -402,6 +410,16 @@ impl RenderAssets {
         draws: bool,
         parsed: Option<crate::model_library::ParsedModels>,
     ) -> Result<Self> {
+        Self::load_keeping(root, assets, draws, parsed, draws)
+    }
+    /// `pixels`: whether to keep what only the renderer and the item models read.
+    fn load_keeping(
+        root: &crate::resource_source::ResourceRoot,
+        assets: &Assets,
+        draws: bool,
+        parsed: Option<crate::model_library::ParsedModels>,
+        pixels: bool,
+    ) -> Result<Self> {
         let registry = assets.registry;
         let mut sprites = crate::sprites::Sprites::with_disk_cache(root);
         let pickers = crate::mesher::face_sprite_picker_sprites().filter(|_| draws);
@@ -439,7 +457,11 @@ impl RenderAssets {
         };
         let model_library = {
             let _step = crate::spans::startup::step("core.item_library");
-            parsed.into_item_library()
+            if draws && !pixels {
+                Err("this worker only meshes".to_owned())
+            } else {
+                parsed.into_item_library()
+            }
         };
         // Fluids are drawn by the fluid renderer, not block models; breaking
         // progress uses the destroy-stage overlays.
@@ -536,8 +558,10 @@ impl RenderAssets {
             emissive = crate::native_emissive::load_optifine(root.source(), &mut sprites);
         }
         sprites.save_disk_cache();
-        if draws {
+        if pixels {
             sprites.finish();
+        } else if draws {
+            sprites.finish_for_meshing();
         } else {
             sprites.finish_without_pixels();
         }

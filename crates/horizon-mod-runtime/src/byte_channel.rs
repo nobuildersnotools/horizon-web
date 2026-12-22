@@ -171,6 +171,19 @@ impl<T> Shared<T> {
         let state = self.state.lock();
         state.unwrap_or_else(|e| e.into_inner())
     }
+    /// Waits on `condvar`, one of this channel's; the caller looks again after.
+    fn wait<'a>(
+        &'a self,
+        condvar: &Condvar,
+        state: MutexGuard<'a, State<T>>,
+    ) -> MutexGuard<'a, State<T>> {
+        // A green thread on the page (`horizon_os::fibers`) waits without std, which the browser traps.
+        #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+        let state = horizon_os::sync::wait(&self.state, condvar, state);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+        let state = condvar.wait(state);
+        state.unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Many producers share the same connection budget.
@@ -266,7 +279,7 @@ impl<T> Sender<T> {
                 return self.take(&mut state, charge, false);
             }
             state.room_waiters += 1;
-            state = self.0.room.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self.0.wait(&self.0.room, state);
             state.room_waiters -= 1;
         }
     }
@@ -290,7 +303,7 @@ impl<T> Sender<T> {
                 return self.take(&mut state, charge, true);
             }
             state.room_waiters += 1;
-            state = self.0.room.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self.0.wait(&self.0.room, state);
             state.room_waiters -= 1;
         }
     }
@@ -445,7 +458,7 @@ impl<T> Receiver<T> {
                 return Err(RecvError);
             }
             state.ready_waiters += 1;
-            state = self.0.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self.0.wait(&self.0.ready, state);
             state.ready_waiters -= 1;
         }
     }
@@ -483,7 +496,7 @@ impl<T> Receiver<T> {
                 return Err(RecvError);
             }
             state.ready_waiters += 1;
-            state = self.0.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self.0.wait(&self.0.ready, state);
             state.ready_waiters -= 1;
         }
     }

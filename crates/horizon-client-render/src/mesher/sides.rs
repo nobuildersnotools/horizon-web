@@ -66,6 +66,12 @@ pub fn group_parts(on: bool) {
     GROUPED.store(on, Ordering::Relaxed);
 }
 
+/// What [`group_parts`] set.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn grouping_parts() -> bool {
+    GROUPED.load(Ordering::Relaxed)
+}
+
 /// The bucket and whether it holds cutout quads of the `n`th part of a
 /// mesh, in mesh order.
 fn slot(grouped: bool, n: usize) -> (usize, bool) {
@@ -91,6 +97,32 @@ pub struct Sides {
     /// Per bucket facing a positive direction, its lowest plane; facing a
     /// negative one, its highest (unused for the other bucket).
     planes: [f32; 7],
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl Sides {
+    /// The size of [`Sides::write`]'s bytes.
+    pub(crate) const BYTES: usize = 14 * 4 + 7 * 4 + 2;
+    /// As flat bytes (`streaming::mesh_wire`).
+    pub(crate) fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(bytemuck::bytes_of(&self.ends));
+        out.extend_from_slice(bytemuck::bytes_of(&self.planes));
+        out.extend_from_slice(&[u8::from(self.grouped), u8::from(self.split)]);
+    }
+    /// What [`Sides::write`] wrote.
+    pub(crate) fn read(bytes: &[u8]) -> Option<Self> {
+        let (ends, rest) = bytes.split_at_checked(14 * 4)?;
+        let (planes, flags) = rest.split_at_checked(7 * 4)?;
+        let &[grouped, split] = flags else {
+            return None;
+        };
+        Some(Self {
+            ends: bytemuck::pod_read_unaligned(ends),
+            grouped: grouped != 0,
+            split: split != 0,
+            planes: bytemuck::pod_read_unaligned(planes),
+        })
+    }
 }
 
 impl Sides {

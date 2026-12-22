@@ -120,7 +120,7 @@ pub struct HudAtlas {
     pub pixels: Vec<u8>,
     /// `pixels` compressed (lz4) on a thread of its own once the renderer
     /// has uploaded them: only rebuilding a renderer reads them again.
-    packed: Option<Arc<OnceLock<Vec<u8>>>>,
+    packed: Option<Arc<OnceLock<Vec<Vec<u8>>>>>,
     /// The width each Standard Galactic letter uses in `font/ascii_sga`'s
     /// cell, by ASCII code (the enchanting table's text), read when built.
     pub galactic_widths: [u16; 128],
@@ -1133,6 +1133,29 @@ fn is_companion_map(root: &ResourceSource, name: &str, read_maps: bool) -> bool 
             })
 }
 
+/// How much of the atlas is compressed at once. The compressor sets aside a little more than what
+/// it is given, whatever comes out: for the whole atlas, more memory than the game used otherwise,
+/// which the browser's module could never give back.
+const PIECE: usize = 1 << 20;
+
+fn pack_pieces(raw: &[u8]) -> Vec<Vec<u8>> {
+    raw.chunks(PIECE)
+        .map(|piece| {
+            let mut packed = lz4_flex::compress_prepend_size(piece);
+            packed.shrink_to_fit();
+            packed
+        })
+        .collect()
+}
+/// What [`pack_pieces`] packed, if it is `size` long.
+fn unpack_pieces(pieces: &[Vec<u8>], size: usize) -> Option<Vec<u8>> {
+    let mut raw = Vec::with_capacity(size);
+    for piece in pieces {
+        raw.extend(lz4_flex::decompress_size_prepended(piece).ok()?);
+    }
+    (raw.len() == size).then_some(raw)
+}
+
 impl HudAtlas {
     /// `TextureAtlas.dumpContents` for this atlas: `dir` is `screenshots/debug`,
     /// the folder `TextureUtil.getDebugTexturePath` names.
@@ -1154,12 +1177,7 @@ impl HudAtlas {
             return std::borrow::Cow::Borrowed(&self.pixels);
         };
         let size = (self.width * self.height * 4) as usize;
-        std::borrow::Cow::Owned(
-            lz4_flex::decompress_size_prepended(packed.wait())
-                .ok()
-                .filter(|p| p.len() == size)
-                .unwrap_or_else(|| vec![0; size]),
-        )
+        std::borrow::Cow::Owned(unpack_pieces(packed.wait(), size).unwrap_or_else(|| vec![0; size]))
     }
     /// Keep the pixels compressed from now on, once a renderer has them: the
     /// window's GPU holds the atlas, and a copy as built only serves a
@@ -1176,7 +1194,7 @@ impl HudAtlas {
         // once the page returns to the browser: compressed here instead.
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = slot.set(lz4_flex::compress_prepend_size(&raw));
+            let _ = slot.set(pack_pieces(&raw));
             self.packed = Some(slot);
             return;
         }
@@ -1185,10 +1203,10 @@ impl HudAtlas {
         let spawned = horizon_os::thread::Builder::new()
             .name("Atlas packing".into())
             .spawn(move || {
-                let _ = job_slot.set(lz4_flex::compress_prepend_size(&job_raw));
+                let _ = job_slot.set(pack_pieces(&job_raw));
             });
         if spawned.is_err() {
-            let _ = slot.set(lz4_flex::compress_prepend_size(&raw));
+            let _ = slot.set(pack_pieces(&raw));
         }
         self.packed = Some(slot);
     }

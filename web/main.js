@@ -251,13 +251,162 @@ async function served() {
     return { glue, tar: new Uint8Array(await tar), manifest: await manifest, base: "fs/res/" };
 }
 
+// The files of a tar archive, by path. The bytes stay here, outside the
+// module's memory, which never shrinks: the game reads a file from here when
+// it needs it (horizon-os's fs.rs).
+function untar(tar) {
+    const files = new Map();
+    const text = new TextDecoder();
+    const field = (at, length) => {
+        const bytes = tar.subarray(at, at + length);
+        const end = bytes.indexOf(0);
+        return text.decode(end < 0 ? bytes : bytes.subarray(0, end));
+    };
+    let long = null; // a GNU long name, for the entry after it
+    for (let at = 0; at + 512 <= tar.length && tar[at]; ) {
+        const length = parseInt(field(at + 124, 12).trim() || "0", 8);
+        const kind = String.fromCharCode(tar[at + 156]);
+        const data = tar.subarray(at + 512, at + 512 + length);
+        if (kind === "L") {
+            long = field(at + 512, length);
+        } else {
+            if (kind === "0" || kind === "\0") files.set(long ?? field(at, 100), { bytes: data, size: length });
+            long = null;
+        }
+        at += 512 + Math.ceil(length / 512) * 512;
+    }
+    return files;
+}
+
+// The files the one file holds (package.py), by path: a list of their paths,
+// sizes and packed sizes, then each one's bytes, deflated where that is
+// shorter. They stay packed until the game reads them: most of 120 MB is
+// tables it reads once.
+function unpack(all) {
+    const length = new DataView(all.buffer, all.byteOffset, 4).getUint32(0, true);
+    let at = 4 + length;
+    const files = new Map();
+    for (const line of new TextDecoder().decode(all.subarray(4, at)).split("\n")) {
+        const [path, size, packed] = line.split("\t");
+        files.set(path, { bytes: all.subarray(at, at + Number(packed)), size: Number(size) });
+        at += Number(packed);
+    }
+    return files;
+}
+
+// A page opened from disk can't share memory with workers. The game then runs
+// on this page, and hands what can be cut in pieces to helpers, workers with a
+// memory of their own (horizon-os's helpers.rs, helper.js).
+// `horizonOffline` holds what the one file has inside it (package.py): the
+// module, the glue's and the helper's text, and the resources.
+async function offline(files) {
+    if (!WebAssembly.Suspending) {
+        throw new Error("this file needs a newer browser (Chrome or Edge 137, or one built on them)");
+    }
+    // Before the glue loads: its snippets ask.
+    globalThis.horizonPrivate = true;
+    const script = (text) => URL.createObjectURL(new Blob([text], { type: "text/javascript" }));
+    globalThis.horizonHelperGlue = { text: files.glue };
+    globalThis.horizonHelperScript = script(files.helper);
+    status.textContent = "Loading the game…";
+    const boot = files.boot().then((b) => new Uint8Array(b));
+    const glue = await import(script(files.glue));
+    globalThis.horizon = glue;
+    await glue.default({ module_or_path: await files.module() });
+    const held = globalThis.horizonOffline ? unpack(await boot) : untar(await boot);
+    // Made on the machine that prepared the resources, whose folder it names: never used here.
+    held.delete("horizon-data.bin");
+    // A page that opened this one in its place may have files of its own to add, as `unpack` gives them.
+    for (const [path, file] of globalThis.horizonExtraFiles ?? []) held.set(path, file);
+    globalThis.horizonExtraFiles = undefined;
+    globalThis.horizonHeld = held;
+    return { glue, install: () => glue.horizon_install_held(ROOT) };
+}
+
+// `offline`'s files from the server, to try it without packing: ?private
+async function unpacked() {
+    const get = (path) => fetch(path, { cache: "no-store" });
+    const glue = (await (await get("pkg/horizon-client.js")).text())
+        .replace(/(\bfrom\s*)(['"])\.\/snippets\//g, `$1$2${new URL("pkg/snippets/", location.href)}`);
+    return offline({
+        glue,
+        helper: await (await get("helper.js")).text(),
+        module: () => WebAssembly.compileStreaming(get("pkg/horizon-client_bg.wasm")),
+        boot: async () => new Response((await get("fs/boot.tar.gz")).body
+            .pipeThrough(new DecompressionStream("gzip"))).arrayBuffer(),
+    });
+}
+
+async function installServed() {
+    const { glue, tar, manifest, base } = await served();
+    return { glue, install: () => {
+        const installed = glue.horizon_install_tar(ROOT, tar);
+        glue.horizon_install_manifest(ROOT, base, manifest);
+        return installed;
+    } };
+}
+
+// The benchmark's progress and result (web_bench.rs), over the game.
+let benchPanel = null;
+globalThis.horizonBenchSaid = (text, done) => {
+    if (!benchPanel) {
+        benchPanel = document.createElement("pre");
+        benchPanel.style.cssText = "position:fixed;left:8px;top:8px;margin:0;padding:10px 12px;z-index:9;" +
+            "background:#000c;color:#eee;font:13px/1.5 ui-monospace,monospace;user-select:text;pointer-events:none";
+        document.body.append(benchPanel);
+    }
+    const r = done ? JSON.parse(text) : null;
+    benchPanel.replaceChildren(done ? benchReport(r) : `Benchmark: ${text}`);
+    if (!done) return;
+    globalThis.horizonBenchResult = r;
+    console.log(benchPanel.textContent);
+    const button = (label, act) => {
+        const b = document.createElement("button");
+        b.textContent = label;
+        b.style.cssText = "margin:8px 8px 0 0;font:inherit;pointer-events:auto";
+        b.onclick = act;
+        return b;
+    };
+    const report = benchPanel.textContent;
+    benchPanel.append("\n",
+        button("Copy", () => navigator.clipboard.writeText(report)),
+        button("Run again", () => globalThis.horizon.horizon_bench(!r.ground)),
+        button("Close", () => { benchPanel.remove(); benchPanel = null; }));
+    // The game holds the pointer.
+    document.exitPointerLock();
+};
+
+function benchReport(r) {
+    const n = (v, digits = 1) => (v == null ? "-" : v.toFixed(digits));
+    const row = (cells) => cells.map((c, i) => (i ? String(c).padStart(9) : c.padEnd(14))).join("");
+    const turn = (name, t) =>
+        row([name, n(t.avg_fps, 0), n(t.low_1pct_fps, 0), n(t.p50_ms), n(t.p99_ms), n(t.cpu?.avg_ms), n(t.gpu?.avg_ms)]);
+    const { size, render_distance: distance, chunks } = r.setup;
+    return [
+        `Horizon benchmark: ${globalThis.horizonPrivate ? "one page with helpers" : "shared memory"}, ` +
+            `${size?.join("x") ?? "?"}, ${distance} chunks (${chunks} loaded), ${navigator.hardwareConcurrency} threads`,
+        ...(r.loaded ? [] : ["The world was still loading: the figures are too low."]),
+        "",
+        ...(r.ground ? [
+            row(["", "FPS", "1% low", "p50 ms", "p99 ms", "CPU ms", "GPU ms"]),
+            turn("On the ground", r.ground),
+            turn("From above", r.above),
+            "",
+        ] : []),
+        `Meshing the view again: ${r.mesh.done ? "" : "over "}${n(r.mesh.mesh_seconds, 2)} s ` +
+            `(${r.mesh.sections} sections), ` +
+            `longest frame ${n(r.mesh.max_ms, 0)} ms`,
+    ].join("\n");
+}
+
 async function main() {
     if (!(await webgpu())) return;
-    const { glue, tar, manifest, base } = await served();
+    const asked = new URLSearchParams(location.search).has("private");
+    const { glue, install } = globalThis.horizonOffline ? await offline(globalThis.horizonOffline)
+        : asked ? await unpacked() : await installServed();
     status.textContent = "Installing resources…";
     const t0 = performance.now();
-    const installed = glue.horizon_install_tar(ROOT, tar);
-    glue.horizon_install_manifest(ROOT, base, manifest);
+    const installed = install();
     console.log(`Horizon: ${installed} files installed in ${Math.round(performance.now() - t0)} ms`);
 
     const root = await savedRoot();
@@ -278,6 +427,8 @@ async function main() {
     status.textContent = "";
     // The game's command-line arguments, from the address: ?args=--world%20T
     const args = (new URLSearchParams(location.search).get("args") ?? "").split(" ").filter(Boolean);
+    const bench = new URLSearchParams(location.search).get("bench");
+    if (bench !== null) glue.horizon_bench(bench === "mesh");
     try {
         glue.horizon_start(args);
     } catch (e) {
@@ -290,7 +441,7 @@ main().catch((e) => {
     console.error(e);
     // The game's workers share memory, which browsers allow only on a
     // cross-origin isolated page.
-    const isolation = window.crossOriginIsolated ? "" :
+    const isolation = window.crossOriginIsolated || globalThis.horizonPrivate ? "" :
         "\n\nThe page isn't cross-origin isolated: its server must send " +
         "Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp.";
     status.textContent = `Horizon could not start:\n${e}${isolation}`;

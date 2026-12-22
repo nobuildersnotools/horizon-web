@@ -9,7 +9,11 @@
 #[cfg(horizon_browser)]
 pub mod alloc;
 pub mod env;
+#[cfg(horizon_browser)]
+pub mod fibers;
 pub mod fs;
+#[cfg(horizon_browser)]
+pub mod helpers;
 #[cfg(horizon_browser)]
 pub mod net;
 mod size_classes;
@@ -71,7 +75,9 @@ pub mod time {
 
 /// std's threads. On the page, scoped threads run one after another on the
 /// caller's and sleeping on the page's thread returns at once (it may not
-/// block). Other threads start as Web Workers ([`crate::workers`]).
+/// block). Other threads start as Web Workers ([`crate::workers`]), or, on a
+/// page that can't share its memory, as green threads or not at all
+/// ([`crate::fibers`]).
 pub mod thread {
     pub use std::thread::*;
 
@@ -144,12 +150,12 @@ pub mod sync {
     /// page shares with workers, which hold them only briefly.
     pub fn lock<T: ?Sized>(mutex: &Mutex<T>) -> LockResult<MutexGuard<'_, T>> {
         #[cfg(horizon_browser)]
-        if !can_wait() {
+        if !crate::workers::in_worker() {
             loop {
                 match mutex.try_lock() {
                     Ok(guard) => return Ok(guard),
                     Err(std::sync::TryLockError::Poisoned(e)) => return Err(e),
-                    Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+                    Err(std::sync::TryLockError::WouldBlock) => held(),
                 }
             }
         }
@@ -159,12 +165,12 @@ pub mod sync {
     /// `lock.write()`, spinning on the page's thread as [`lock`] does.
     pub fn write<T: ?Sized>(lock: &RwLock<T>) -> LockResult<RwLockWriteGuard<'_, T>> {
         #[cfg(horizon_browser)]
-        if !can_wait() {
+        if !crate::workers::in_worker() {
             loop {
                 match lock.try_write() {
                     Ok(guard) => return Ok(guard),
                     Err(std::sync::TryLockError::Poisoned(e)) => return Err(e),
-                    Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+                    Err(std::sync::TryLockError::WouldBlock) => held(),
                 }
             }
         }
@@ -174,21 +180,62 @@ pub mod sync {
     /// `lock.read()`, spinning on the page's thread as [`lock`] does.
     pub fn read<T: ?Sized>(lock: &RwLock<T>) -> LockResult<RwLockReadGuard<'_, T>> {
         #[cfg(horizon_browser)]
-        if !can_wait() {
+        if !crate::workers::in_worker() {
             loop {
                 match lock.try_read() {
                     Ok(guard) => return Ok(guard),
                     Err(std::sync::TryLockError::Poisoned(e)) => return Err(e),
-                    Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+                    Err(std::sync::TryLockError::WouldBlock) => held(),
                 }
             }
         }
         lock.read()
     }
 
+    /// A lock is held elsewhere, and this thread is the page's or a green
+    /// thread's: let its holder go on.
+    #[cfg(horizon_browser)]
+    fn held() {
+        if crate::fibers::in_fiber() {
+            crate::fibers::pause(1.0);
+        } else if crate::workers::shares_memory() {
+            std::hint::spin_loop();
+        } else {
+            // Its holder is a green thread, which runs only once the page is
+            // back in the browser: spinning would hold the page forever.
+            panic!("a green thread waits while it holds a lock the page needs");
+        }
+    }
+
     /// `rx.recv()`.
     pub fn recv<T>(rx: &Receiver<T>) -> Result<T, RecvError> {
+        #[cfg(horizon_browser)]
+        while crate::fibers::in_fiber() {
+            use std::sync::mpsc::TryRecvError;
+            match rx.try_recv() {
+                Ok(v) => return Ok(v),
+                Err(TryRecvError::Disconnected) => return Err(RecvError),
+                Err(TryRecvError::Empty) => crate::fibers::pause(4.0),
+            }
+        }
         rx.recv()
+    }
+
+    /// `condvar.wait(guard)` on `mutex`'s guard. It may return with nothing
+    /// changed (as std's may): call it in a loop that looks.
+    pub fn wait<'a, T>(
+        mutex: &'a Mutex<T>,
+        condvar: &Condvar,
+        guard: MutexGuard<'a, T>,
+    ) -> LockResult<MutexGuard<'a, T>> {
+        #[cfg(horizon_browser)]
+        if crate::fibers::in_fiber() {
+            drop(guard);
+            crate::fibers::pause(4.0);
+            return lock(mutex);
+        }
+        let _ = mutex;
+        condvar.wait(guard)
     }
 
     /// `rx.recv_timeout(timeout)`.
@@ -211,7 +258,11 @@ pub mod sync {
                     return Err(RecvTimeoutError::Timeout);
                 }
                 // A channel can't be waited on with a deadline here: look again shortly.
-                crate::thread::sleep(Duration::from_millis(1));
+                if crate::fibers::in_fiber() {
+                    crate::fibers::pause(1.0);
+                } else {
+                    crate::thread::sleep(Duration::from_millis(1));
+                }
             }
         }
     }
@@ -226,7 +277,8 @@ pub mod sync {
         }
         #[cfg(horizon_browser)]
         {
-            if can_wait() {
+            // Without threads, whoever replies runs only once the page is back in the browser.
+            if can_wait() || !crate::workers::shares_memory() {
                 return recv_timeout(rx, timeout);
             }
             use std::sync::mpsc::TryRecvError;
@@ -255,12 +307,18 @@ pub mod sync {
     where
         F: FnMut(&mut T) -> bool,
     {
-        {
-            let _ = mutex;
-            condvar
-                .wait_while(guard, condition)
-                .unwrap_or_else(|e| e.into_inner())
+        #[cfg(horizon_browser)]
+        if crate::fibers::in_fiber() {
+            let (mut guard, mut condition) = (guard, condition);
+            while condition(&mut *guard) {
+                guard = wait(mutex, condvar, guard).unwrap_or_else(|e| e.into_inner());
+            }
+            return guard;
         }
+        let _ = mutex;
+        condvar
+            .wait_while(guard, condition)
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// `condvar.wait_timeout_while(guard, timeout, condition)` on `mutex`'s
@@ -292,7 +350,12 @@ pub mod sync {
                 if !can_wait() || left.is_zero() {
                     return (guard, true);
                 }
-                let _ = mutex;
+                if crate::fibers::in_fiber() {
+                    drop(guard);
+                    crate::fibers::pause((left.as_secs_f64() * 1000.0).clamp(1.0, 4.0));
+                    guard = lock(mutex).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
                 // std's plain timed wait needs no clock.
                 guard = condvar
                     .wait_timeout(guard, left)
@@ -305,7 +368,7 @@ pub mod sync {
 
     #[cfg(horizon_browser)]
     fn can_wait() -> bool {
-        crate::workers::in_worker()
+        crate::workers::can_wait()
     }
 }
 

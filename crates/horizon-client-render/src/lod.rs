@@ -3638,9 +3638,20 @@ impl Lod {
             ("reduced", self.reduced.len()),
             ("saved_order", self.saved_order.len()),
             ("detail_backlog", self.detail_backlog.len()),
-            ("observed", self.shared.observed.lock().unwrap().len()),
-            ("jobs", self.shared.jobs.lock().unwrap().len()),
-            ("mesh_jobs", self.shared.mesh_jobs.lock().unwrap().len()),
+            (
+                "observed",
+                horizon_os::sync::lock(&self.shared.observed).unwrap().len(),
+            ),
+            (
+                "jobs",
+                horizon_os::sync::lock(&self.shared.jobs).unwrap().len(),
+            ),
+            (
+                "mesh_jobs",
+                horizon_os::sync::lock(&self.shared.mesh_jobs)
+                    .unwrap()
+                    .len(),
+            ),
             ("outstanding_meshes", self.outstanding_meshes),
             ("plan_nodes", self.plan.nodes.len()),
         ]

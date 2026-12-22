@@ -1048,7 +1048,7 @@ impl Mailbox {
         self.try_lock()?.pop_front()
     }
     fn has_pending(&self) -> bool {
-        !self.done.lock().unwrap().is_empty()
+        !horizon_os::sync::lock(&self.done).unwrap().is_empty()
     }
     fn recv_timeout(&self, timeout: horizon_os::time::Duration) -> Option<Done> {
         let done = horizon_os::sync::lock(&self.done).unwrap();
@@ -1743,8 +1743,7 @@ impl<W> GeneratorWorkers<W> {
     }
     /// `f` with pool worker `worker`'s generator worker, made by `init` the first time.
     fn with<R>(&self, worker: usize, init: impl FnOnce() -> W, f: impl FnOnce(&mut W) -> R) -> R {
-        let mut slot = self.slots[worker % self.slots.len()]
-            .lock()
+        let mut slot = horizon_os::sync::lock(&self.slots[worker % self.slots.len()])
             .unwrap_or_else(PoisonError::into_inner);
         let (state, used) = slot.get_or_insert_with(|| (init(), Instant::now()));
         let done = f(state);
@@ -2050,7 +2049,13 @@ pub use queue_census::QueueCensus;
 mod forced_cover;
 mod forced_ring;
 pub mod immediate_mesh;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub mod mesh_helpers;
 mod mesh_job;
+#[cfg(target_arch = "wasm32")]
+pub mod mesh_page;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod mesh_wire;
 mod regenerate;
 mod relight_now;
 mod viewed_meshing;
@@ -2544,7 +2549,7 @@ impl Streaming {
             std::mem::take(&mut *guard)
         };
         rank_again(&mut queue, |x, z| self.distance(x, z));
-        let mut guard = self.shared.queue.lock().unwrap();
+        let mut guard = horizon_os::sync::lock(&self.shared.queue).unwrap();
         queue.append(&mut *guard);
         *guard = queue;
         let wake_workers = !guard.is_empty();
@@ -2999,6 +3004,21 @@ impl Streaming {
         }
     }
 
+    /// Hands the mesh helpers what waits for them, and takes what they finished.
+    #[cfg(target_arch = "wasm32")]
+    fn exchange_meshes(&self) {
+        self.hold_meshes(mesh_page::exchange(&self.shared));
+    }
+    /// Queues again the jobs the helpers have no room for.
+    #[cfg(target_arch = "wasm32")]
+    fn hold_meshes(&self, held: Vec<Queued>) {
+        if !held.is_empty() {
+            horizon_os::sync::lock(&self.shared.queue)
+                .unwrap()
+                .extend(held);
+        }
+    }
+
     /// Start planning, yielding before any late-generated column is saved.
     pub fn begin_plan_update(&mut self, world: &mut World) -> PlanStep {
         let mut hz_laps = crate::spans::laps();
@@ -3049,9 +3069,11 @@ impl Streaming {
         let mut received = std::mem::take(&mut self.received_scratch);
         #[cfg(target_arch = "wasm32")]
         if !horizon_threads::jobs::pool().has_workers() {
+            let held = mesh_page::exchange(&self.shared);
             horizon_threads::jobs::pool().pump(
                 horizon_os::time::Instant::now() + horizon_os::time::Duration::from_millis(12),
             );
+            self.hold_meshes(held);
         }
         self.shared.done.take_into(&mut received);
         self.resume_plan_update(
@@ -3643,7 +3665,11 @@ impl Streaming {
         // Meshes waiting for upload count too: when uploads fall behind (a
         // low frame rate at a wide distance), meshing on held gigabytes of
         // them until the system swapped.
-        let room = (self.workers * 32).saturating_sub(self.meshing.len() + self.upload_backlog);
+        #[cfg(target_arch = "wasm32")]
+        let ahead = (self.workers * 32).max(mesh_page::room());
+        #[cfg(not(target_arch = "wasm32"))]
+        let ahead = self.workers * 32;
+        let room = ahead.saturating_sub(self.meshing.len() + self.upload_backlog);
         // Column by column: skip scanning dirty columns entirely when no mesh
         // room is available or nothing is dirty.
         if room > 0 && !world.dirty_sections.is_empty() {
@@ -3764,6 +3790,11 @@ impl Streaming {
                 self.jobs.notify_all();
             } else if submitted == 1 {
                 self.jobs.notify();
+            }
+            // The helpers start on them now, not at the next frame.
+            #[cfg(target_arch = "wasm32")]
+            if submitted > 0 && !horizon_threads::jobs::pool().has_workers() {
+                self.exchange_meshes();
             }
         }
         self.cover_current = false;
@@ -5659,7 +5690,12 @@ fn submit_mesh_candidates(
                 leftover.insert(sy as usize);
                 continue;
             }
-            if !mesh_admission_fits(in_flight + submitted, job_stats::ewma_nanos(5), workers) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let estimate = job_stats::ewma_nanos(5);
+            // The mesh helpers' own queues say how much they take (`mesh_page::room`).
+            #[cfg(target_arch = "wasm32")]
+            let estimate = job_stats::ewma_nanos(5).filter(|_| mesh_page::room() == 0);
+            if !mesh_admission_fits(in_flight + submitted, estimate, workers) {
                 gated = true;
                 leftover.insert(sy as usize);
                 continue;

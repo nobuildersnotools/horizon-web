@@ -38,9 +38,20 @@ flags=(
     -C link-arg=-zstack-size=8388608
     -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size
     -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base
+    # A page that can't share its memory switches stacks itself (horizon-os's fibers).
+    -C link-arg=--export=__stack_pointer
 )
 export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${flags[*]}"
 cargo=(cargo "+$nightly" -Z build-std=std,panic_abort)
+
+# std's locks, `OnceLock`s and the like wait in one function, and a browser
+# traps that wait on the page's thread: the page would die whenever a worker
+# held one of them. So std is built from a copy where the page looks again
+# instead (horizon-os's `horizon_page_spins`). Cargo has no public setting for
+# std's source; this one is what its own tests use, and the nightly is pinned.
+__CARGO_TESTS_ONLY_SRC_ROOT="$(python3 web/patch_std.py "$(rustc "+$nightly" --print sysroot)" \
+    "${CARGO_TARGET_DIR:-target}/web-std/$nightly")"
+export __CARGO_TESTS_ONLY_SRC_ROOT
 "${cargo[@]}" build --target wasm32-unknown-unknown --profile "$profile" \
     -p horizon-game --bin horizon-client --no-default-features --features audio,controllers
 
@@ -76,7 +87,7 @@ if [ "$profile" = release ] && [ "${WASM_OPT:-1}" != 0 ]; then
         echo "wasm-opt not found: the module is left as rustc made it (install binaryen)" >&2
     fi
 fi
-cp web/index.html web/main.js web/audio.js web/worker.js web/sw.js "$dist/"
+cp web/index.html web/main.js web/audio.js web/worker.js web/helper.js web/sw.js "$dist/"
 
 [ "${BUNDLE:-1}" = 0 ] && { ls -l "$dist/pkg"/*.wasm; exit 0; }
 if [ ! -f "$dist/fs/boot.tar.gz" ] || [ "$resources/horizon-resources.json" -nt "$dist/fs/boot.tar.gz" ] \

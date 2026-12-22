@@ -415,7 +415,7 @@ impl Connection {
                     Err(_) => continue,
                 }
             } else {
-                recv.recv().expect("a sender is held here")
+                horizon_os::sync::recv(&recv).expect("a sender is held here")
             };
             pending -= 1;
             match reply {

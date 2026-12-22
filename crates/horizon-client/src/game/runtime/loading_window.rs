@@ -463,6 +463,8 @@ pub(super) fn start_game<'a>(
     // A dedicated server has no client and returned above; a splitscreen guest's `run` is
     // another local player of the same process.
     game.publish_initial_client_models()?;
+    #[cfg(target_arch = "wasm32")]
+    game.open_mesh_helpers();
     // Finish Setup -> Config -> World before any screen, connection, input or tick hooks.
     game.native_configs_client_start();
     game.refresh_creative_catalog();

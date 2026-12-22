@@ -219,6 +219,16 @@ impl Game<'_> {
         let additional = self.discover_mod_packs(mod_api::PackType::ClientResources);
         pack_infos(&self.vanilla_root(), &self.server_packs.active, &additional)
     }
+    /// Starts the workers that mesh for a page that can't share its memory, for the packs in use.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn open_mesh_helpers(&self) {
+        horizon_client::streaming::mesh_page::open(
+            &self.worker_context(),
+            self.res.facts(),
+            &self.vanilla_root().to_string_lossy(),
+            &self.settings.resource_packs,
+        );
+    }
     pub(super) fn vanilla_root(&self) -> PathBuf {
         if self.ui.vanilla_root.as_os_str().is_empty() {
             self.options.resources.clone()
@@ -687,6 +697,8 @@ impl Game<'_> {
         self.streaming.leaf_culling = self.effective_leaf_culling();
         let context = self.worker_context();
         self.streaming.reload_resources(&mut self.world, context);
+        #[cfg(target_arch = "wasm32")]
+        self.open_mesh_helpers();
         self.pending_uploads.clear();
         // New GPU textures: a renderer built from the reloaded resources; the
         // sections are uploaded again as they are meshed.

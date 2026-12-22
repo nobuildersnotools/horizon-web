@@ -154,7 +154,9 @@ static HARDWARE: OnceLock<horizon_bench::Hardware> = OnceLock::new();
 
 /// Describes the hardware on a thread of its own: the probes run commands, which the tick must not wait for.
 pub fn warm_hardware() {
-    horizon_os::thread::spawn(|| {
+    // Without a thread (a page that can't share its memory) reports go without it.
+    let probe = horizon_os::thread::Builder::new().name("hardware".into());
+    let _ = probe.spawn(|| {
         HARDWARE.get_or_init(horizon_bench::Hardware::detect);
     });
 }

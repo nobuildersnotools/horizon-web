@@ -612,6 +612,11 @@ pub(super) fn preload_world_data(
     registry: &'static horizon_world::registry::BlockRegistry,
     item_data: &Arc<ItemData>,
 ) {
+    // A page that can't share its memory has no thread to read them on.
+    #[cfg(target_arch = "wasm32")]
+    if !horizon_os::workers::shares_memory() {
+        return;
+    }
     let mut preload = PRELOAD.lock().unwrap_or_else(|e| e.into_inner());
     match &mut *preload {
         Preload::Used => {}
