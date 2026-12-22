@@ -208,7 +208,7 @@ fn register_big(ptr: usize, size: usize) {
         .name()
         .map(str::to_owned)
         .unwrap_or_else(|| "unnamed".to_string());
-    if let Ok(mut allocs) = BIG_ALLOCS.lock() {
+    if let Ok(mut allocs) = horizon_os::sync::lock(&BIG_ALLOCS) {
         allocs.insert(ptr, (size, name));
     }
 }
@@ -219,7 +219,7 @@ fn unregister_big(ptr: usize, size: usize) {
     if size < BIG_AREA {
         return;
     }
-    if let Ok(mut allocs) = BIG_ALLOCS.lock() {
+    if let Ok(mut allocs) = horizon_os::sync::lock(&BIG_ALLOCS) {
         allocs.remove(&ptr);
     }
 }
@@ -227,7 +227,7 @@ fn unregister_big(ptr: usize, size: usize) {
 /// Move a big allocation's registry entry after a successful `realloc` keeps its maker.
 fn move_big(old_ptr: usize, new_ptr: usize, new_size: usize) {
     let mut moved = None;
-    if let Ok(mut allocs) = BIG_ALLOCS.lock() {
+    if let Ok(mut allocs) = horizon_os::sync::lock(&BIG_ALLOCS) {
         moved = allocs.remove(&old_ptr).map(|(_, name)| name);
         if let Some(name) = &moved
             && new_size >= BIG_AREA
@@ -311,7 +311,7 @@ fn publish() {
         .name()
         .map(str::to_owned)
         .unwrap_or_else(|| "unnamed".to_string());
-    if let Ok(mut named) = NAMED.lock()
+    if let Ok(mut named) = horizon_os::sync::lock(&NAMED)
         && !named.iter().any(|(_, nid)| *nid == id)
     {
         named.push((name, id));
@@ -342,14 +342,14 @@ pub fn publish_self() {
 /// themselves.
 pub fn report() -> Report {
     // Snapshot the names first: the visitor must not lock or allocate while mimalloc walks.
-    let named_snapshot: Vec<(String, usize)> =
-        NAMED.lock().map(|named| named.clone()).unwrap_or_default();
+    let named_snapshot: Vec<(String, usize)> = horizon_os::sync::lock(&NAMED)
+        .map(|named| named.clone())
+        .unwrap_or_default();
     let names: HashMap<usize, String> = named_snapshot
         .iter()
         .map(|(name, id)| (*id, name.clone()))
         .collect();
-    let big_snapshot: HashMap<usize, (usize, String)> = BIG_ALLOCS
-        .lock()
+    let big_snapshot: HashMap<usize, (usize, String)> = horizon_os::sync::lock(&BIG_ALLOCS)
         .map(|allocs| allocs.clone())
         .unwrap_or_default();
     let mut walk = HeapWalk::new();

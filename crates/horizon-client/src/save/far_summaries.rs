@@ -120,7 +120,8 @@ impl FarSummaries {
     /// `timestamp`.
     pub(super) fn read(&self, x: i32, z: i32, timestamp: u32) -> Summary {
         let record = {
-            let mut regions = self.regions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut regions =
+                horizon_os::sync::lock(&self.regions).unwrap_or_else(|e| e.into_inner());
             self.region(&mut regions, (x >> 5, z >> 5), false)
                 .and_then(|region| region.read(ChunkPos::new(x, z)).ok().flatten())
         };
@@ -169,7 +170,7 @@ impl FarSummaries {
         else {
             return;
         };
-        let mut regions = self.regions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut regions = horizon_os::sync::lock(&self.regions).unwrap_or_else(|e| e.into_inner());
         let written = self
             .region(&mut regions, (x >> 5, z >> 5), true)
             .map(|region| region.write(ChunkPos::new(x, z), &record));

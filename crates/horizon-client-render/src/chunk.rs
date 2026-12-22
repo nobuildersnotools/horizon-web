@@ -841,7 +841,7 @@ impl Heights {
         self.pending.get_mut().unwrap_or_else(|e| e.into_inner())
     }
     fn pending_lock(&self) -> MutexGuard<'_, Vec<(u16, i32, u32)>> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+        horizon_os::sync::lock(&self.pending).unwrap_or_else(|e| e.into_inner())
     }
 }
 impl Clone for Heights {

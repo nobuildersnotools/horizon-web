@@ -2386,7 +2386,7 @@ fn build_pass(
         storage_formats_of(&mut m, &entries);
         device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
-            source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(m)),
+            source: super::naga_source(m),
         })
     };
     let mut fragment = program.fragment;

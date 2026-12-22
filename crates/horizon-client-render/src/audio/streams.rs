@@ -162,7 +162,7 @@ impl StreamRing {
     }
 
     fn push(&self, samples: &[i16]) -> u32 {
-        let _guard = self.push_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = horizon_os::sync::lock(&self.push_lock).unwrap_or_else(|e| e.into_inner());
         let input_frames = samples.len() / self.channels;
         if input_frames == 0 {
             return 0;
@@ -276,10 +276,8 @@ impl StreamCore {
             return;
         }
         let (generation, entity, range) = {
-            let req = self
-                .placement_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let req =
+                horizon_os::sync::lock(&self.placement_lock).unwrap_or_else(|e| e.into_inner());
             if req.level_unplaced {
                 return;
             }
@@ -294,10 +292,7 @@ impl StreamCore {
             }
             _ => ResolvedPlacement::Unplaced,
         };
-        let req = self
-            .placement_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let req = horizon_os::sync::lock(&self.placement_lock).unwrap_or_else(|e| e.into_inner());
         if req.generation == generation && !req.level_unplaced {
             self.snapshot.write_locked(resolved);
         }
@@ -308,10 +303,8 @@ impl StreamCore {
         if self.is_stopped() {
             return;
         }
-        let mut req = self
-            .placement_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut req =
+            horizon_os::sync::lock(&self.placement_lock).unwrap_or_else(|e| e.into_inner());
         if !matches!(req.placement, StreamPlacement::Flat) {
             req.generation += 1;
             req.level_unplaced = true;
@@ -348,11 +341,8 @@ impl AudioStreamSource for StreamHandle {
         if self.core.is_stopped() || placement.validate().is_err() {
             return false;
         }
-        let mut req = self
-            .core
-            .placement_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut req =
+            horizon_os::sync::lock(&self.core.placement_lock).unwrap_or_else(|e| e.into_inner());
         if self.core.is_stopped() {
             return false;
         }
@@ -664,7 +654,7 @@ impl StreamPool {
             last_placement: initial,
         };
 
-        let Ok(mut m) = mixer.lock() else {
+        let Ok(mut m) = horizon_os::sync::lock(mixer) else {
             return Err(AudioRefusal::NoOutput);
         };
         m.mod_streams.push(voice);
@@ -685,7 +675,7 @@ impl StreamPool {
             return;
         }
         self.entries.retain(|e| !e.core.is_stopped());
-        if let Ok(mut m) = mixer.lock() {
+        if let Ok(mut m) = horizon_os::sync::lock(mixer) {
             m.mod_streams.retain(|v| !v.is_stopped());
         }
     }
@@ -719,7 +709,7 @@ impl StreamPool {
         for entry in self.entries.drain(..) {
             entry.core.stop();
         }
-        if let Ok(mut m) = mixer.lock() {
+        if let Ok(mut m) = horizon_os::sync::lock(mixer) {
             m.mod_streams.clear();
         }
     }

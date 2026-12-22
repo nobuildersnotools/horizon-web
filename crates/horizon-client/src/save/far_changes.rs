@@ -36,7 +36,7 @@ impl Log {
 
 impl FarChanges {
     fn log(&self) -> std::sync::MutexGuard<'_, Log> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        horizon_os::sync::lock(&self.0).unwrap_or_else(PoisonError::into_inner)
     }
     pub(super) fn push(&self, chunks: impl IntoIterator<Item = (i32, i32)>) {
         let mut log = self.log();

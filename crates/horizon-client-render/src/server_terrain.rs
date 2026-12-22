@@ -267,7 +267,7 @@ impl ServerTerrain {
     /// How many of the `side` × `side` chunks from `(x, z)` are stored here
     /// or in Bobby's cache, and the one nearest their middle (`nearest`).
     fn kept(&self, x: i32, z: i32, side: i32) -> (usize, Option<(i32, i32)>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = horizon_os::sync::lock(&self.state).unwrap();
         let middle = (x * 2 + side, z * 2 + side);
         let mut count = 0;
         let mut best: Option<(i64, (i32, i32))> = None;
@@ -307,11 +307,15 @@ impl ServerTerrain {
         if self.invalidated() || self.validation_pending.load(Ordering::Acquire) {
             return None;
         }
-        if let Some(known) = self.state.lock().unwrap().chunks.get(&(x, z)) {
+        if let Some(known) = horizon_os::sync::lock(&self.state)
+            .unwrap()
+            .chunks
+            .get(&(x, z))
+        {
             return known.clone();
         }
         let columns = self.stored(x, z).or_else(|| self.bobby_chunk(x, z));
-        let mut state = self.state.lock().unwrap();
+        let mut state = horizon_os::sync::lock(&self.state).unwrap();
         if self.invalidated() {
             return None;
         }
@@ -328,7 +332,7 @@ impl ServerTerrain {
     /// version or layout is none.
     fn stored(&self, x: i32, z: i32) -> Option<Columns> {
         let record = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = horizon_os::sync::lock(&self.state).unwrap();
             if self.invalidated() {
                 return None;
             }
@@ -349,7 +353,7 @@ impl ServerTerrain {
     fn bobby_chunk(&self, x: i32, z: i32) -> Option<Columns> {
         let bobby = self.bobby.as_ref()?;
         let (record, kept) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = horizon_os::sync::lock(&self.state).unwrap();
             if self.invalidated() {
                 return None;
             }
@@ -390,14 +394,18 @@ impl ServerTerrain {
         if self.invalidated() {
             return Ok(());
         }
-        let known = self.state.lock().unwrap().chunks.get(&key).cloned();
+        let known = horizon_os::sync::lock(&self.state)
+            .unwrap()
+            .chunks
+            .get(&key)
+            .cloned();
         let old = known.unwrap_or_else(|| {
             let old = self.stored(key.0, key.1).or_else(|| {
                 self.validate_cache
                     .then(|| self.bobby_chunk(key.0, key.1))
                     .flatten()
             });
-            let mut state = self.state.lock().unwrap();
+            let mut state = horizon_os::sync::lock(&self.state).unwrap();
             if !state.chunks.contains_key(&key) {
                 remember(&mut state, key, old.clone());
             }
@@ -412,7 +420,7 @@ impl ServerTerrain {
                 return self.buffer(key, columns);
             };
             let decision = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = horizon_os::sync::lock(&self.state).unwrap();
                 state.evidence.entry(key).or_insert(matches);
                 (
                     state.evidence.len(),
@@ -441,7 +449,7 @@ impl ServerTerrain {
     }
 
     fn buffer(&self, key: (i32, i32), columns: &Columns) -> std::io::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = horizon_os::sync::lock(&self.state).unwrap();
         if !self.invalidated() && self.validation_pending.load(Ordering::Acquire) {
             state.pending.insert(key, columns.clone());
         }
@@ -450,7 +458,7 @@ impl ServerTerrain {
 
     fn flush_pending(&self) -> std::io::Result<()> {
         let pending = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = horizon_os::sync::lock(&self.state).unwrap();
             if self.invalidated() || self.validation_pending.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -463,7 +471,7 @@ impl ServerTerrain {
     }
 
     fn invalidate_cache(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = horizon_os::sync::lock(&self.state).unwrap();
         if self.invalidated() {
             return;
         }
@@ -494,7 +502,7 @@ impl ServerTerrain {
             tag: encode(x, z, columns),
         };
         let record = ChunkRecord::from_nbt(&root, Compression::Zlib, now(), Limits::default())?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = horizon_os::sync::lock(&self.state).unwrap();
         if self.invalidated() {
             return Ok(());
         }

@@ -443,7 +443,7 @@ static TAP_LOCKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 fn lock_tap() -> std::sync::MutexGuard<'static, TapState> {
     #[cfg(test)]
     TAP_LOCKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TAP.lock().unwrap_or_else(|e| e.into_inner())
+    horizon_os::sync::lock(&TAP).unwrap_or_else(|e| e.into_inner())
 }
 
 thread_local! {
@@ -538,7 +538,8 @@ impl log::Log for Logger {
             None => "unnamed",
         };
         let gate = if record.level() <= log::Level::Warn {
-            let mut floods = self.floods.lock().unwrap_or_else(|e| e.into_inner());
+            let mut floods =
+                horizon_os::sync::lock(&self.floods).unwrap_or_else(|e| e.into_inner());
             floods.gate(
                 record.file().unwrap_or(record.target()),
                 record.line().unwrap_or(0),
@@ -600,7 +601,8 @@ impl Logger {
             })
             .collect();
         {
-            let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+            let mut recent =
+                horizon_os::sync::lock(&self.recent).unwrap_or_else(|e| e.into_inner());
             for line in &lines {
                 if recent.len() == RECENT {
                     recent.pop_front();
@@ -762,8 +764,7 @@ pub fn write_as(thread: &str, level: log::Level, message: &str) {
 /// The last lines written, oldest first (for crash reports).
 pub fn recent_lines() -> Vec<String> {
     LOGGER.get().map_or_else(Vec::new, |l| {
-        l.recent
-            .lock()
+        horizon_os::sync::lock(&l.recent)
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .cloned()

@@ -571,15 +571,11 @@ impl ModPipelines {
                 BuiltShader::Glsl(program) => {
                     let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("Mod GLSL pipeline (vertex)"),
-                        source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(
-                            program.vertex.clone(),
-                        )),
+                        source: super::naga_source(program.vertex.clone()),
                     });
                     let fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("Mod GLSL pipeline (fragment)"),
-                        source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(
-                            program.fragment.clone(),
-                        )),
+                        source: super::naga_source(program.fragment.clone()),
                     });
                     let layout = if built.texture.is_some() {
                         &self.core_textured_layout

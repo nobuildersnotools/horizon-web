@@ -59,7 +59,7 @@ impl DiskCache {
 
     pub fn get(&self, x: i32, z: i32) -> Option<Columns> {
         let lock = self.region_lock(x, z)?;
-        let mut guard = lock.lock().ok()?;
+        let mut guard = horizon_os::sync::lock(&lock).ok()?;
         if guard.is_none() {
             *guard = Some(self.open((x >> 5, z >> 5), false));
         }
@@ -76,7 +76,7 @@ impl DiskCache {
         let Some(lock) = self.region_lock(x, z) else {
             return false;
         };
-        let Ok(mut guard) = lock.lock() else {
+        let Ok(mut guard) = horizon_os::sync::lock(&lock) else {
             return false;
         };
         if guard.is_none() {
@@ -100,7 +100,7 @@ impl DiskCache {
         let Some(lock) = self.region_lock(x, z) else {
             return;
         };
-        let Ok(mut guard) = lock.lock() else {
+        let Ok(mut guard) = horizon_os::sync::lock(&lock) else {
             return;
         };
         if matches!(*guard, None | Some(None)) {

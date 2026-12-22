@@ -2934,7 +2934,7 @@ fn cached_region(
     path: &Path,
     create: bool,
 ) -> Result<Option<Arc<Mutex<RegionFile>>>> {
-    let mut cache = cache.lock().map_err(|_| "region cache poisoned")?;
+    let mut cache = horizon_os::sync::lock(cache).map_err(|_| "region cache poisoned")?;
     cache.clock += 1;
     let now = cache.clock;
     if let Some((cached, used)) = cache.regions.get_mut(&key)
@@ -3081,7 +3081,7 @@ fn write_region_batch(
         .duration_since(horizon_os::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32);
     #[cfg(test)]
-    let timestamp = (cache.lock().ok())
+    let timestamp = (horizon_os::sync::lock(cache).ok())
         .and_then(|cache| cache.second)
         .unwrap_or(timestamp);
     let compressed = compress_records(records, timestamp);
@@ -3112,7 +3112,7 @@ fn write_region_batch(
                 continue;
             }
         };
-        let Ok(mut region) = region.lock() else {
+        let Ok(mut region) = horizon_os::sync::lock(&region) else {
             failures.fail(
                 keys(),
                 format!("{folder} region {rx},{rz}: region file poisoned"),
@@ -3623,8 +3623,7 @@ fn read_anvil_record(
     position: ChunkPos,
     decode: impl FnOnce(ChunkRecord) -> std::io::Result<NamedTag>,
 ) -> Result<Option<NamedTag>> {
-    let record = region
-        .lock()
+    let record = horizon_os::sync::lock(region)
         .map_err(|_| "region file poisoned")?
         .read(position)?;
     Ok(record.map(decode).transpose()?)
@@ -4409,9 +4408,7 @@ impl SaveDir {
         x: i32,
         z: i32,
     ) -> std::result::Result<Option<NamedTag>, ()> {
-        let pending = self
-            .pending
-            .lock()
+        let pending = horizon_os::sync::lock(&self.pending)
             .map_err(|_| ())?
             .get(&(Folder::of(folder), x, z))
             .map(|(_, r)| r.clone());
@@ -4645,9 +4642,7 @@ impl SaveDir {
         biomes: &Biomes,
         far: bool,
     ) -> Result<Option<BackendChunk>> {
-        let pending = self
-            .pending
-            .lock()
+        let pending = horizon_os::sync::lock(&self.pending)
             .map_err(|_| "pending writes poisoned")?
             .get(&(Folder::Region, x, z))
             .map(|(_, record)| record.clone());
@@ -4716,7 +4711,7 @@ impl SaveDir {
     }
     /// Chunks queued for the writer thread and not yet in their region files.
     pub fn pending_writes(&self) -> usize {
-        self.pending.lock().map_or(0, |p| p.len())
+        horizon_os::sync::lock(&self.pending).map_or(0, |p| p.len())
     }
     /// The storage backend replacing region files for this dimension, if any.
     pub(crate) fn backend(&self) -> Option<&dyn Backend> {
@@ -4832,13 +4827,9 @@ impl SaveDir {
     /// What the chunk's entity record holds, as [`Self::load_entities`] read it: an empty
     /// record is no record for saving.
     fn note_entity_record(&self, x: i32, z: i32, present: bool) {
-        let pending = self
-            .pending
-            .lock()
+        let pending = horizon_os::sync::lock(&self.pending)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut records = self
-            .entity_records
-            .lock()
+        let mut records = horizon_os::sync::lock(&self.entity_records)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if present {
             records.insert((x, z));
@@ -4847,14 +4838,12 @@ impl SaveDir {
         }
     }
     fn note_entity_read_failure(&self, x: i32, z: i32) {
-        self.failed_entity_reads
-            .lock()
+        horizon_os::sync::lock(&self.failed_entity_reads)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert((x, z));
     }
     fn forget_entity_read_failure(&self, x: i32, z: i32) {
-        self.failed_entity_reads
-            .lock()
+        horizon_os::sync::lock(&self.failed_entity_reads)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&(x, z));
     }
@@ -4863,8 +4852,7 @@ impl SaveDir {
     /// level's final save. A level that opens again gets its own `SaveDir`,
     /// and reads the record afresh there.
     pub fn clear_failed_entity_reads(&self) {
-        self.failed_entity_reads
-            .lock()
+        horizon_os::sync::lock(&self.failed_entity_reads)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
@@ -5010,7 +4998,8 @@ impl SaveDir {
                         let gate = Arc::clone(gate);
                         Box::new(move || {
                             let callback = {
-                                let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut state = horizon_os::sync::lock(&gate)
+                                    .unwrap_or_else(|e| e.into_inner());
                                 state.0 = state.0.saturating_sub(1);
                                 if state.0 == 0 { state.1.take() } else { None }
                             };
@@ -5046,8 +5035,7 @@ impl SaveDir {
     pub fn delete_chunks(&self, chunks: &[(i32, i32)]) -> Result<()> {
         // An erase asked for on purpose is not held back by a failed entity
         // read: the records go, and with them any read failure marked for them.
-        self.failed_entity_reads
-            .lock()
+        horizon_os::sync::lock(&self.failed_entity_reads)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|key| !chunks.contains(key));
         for folder in ["region", "entities", "poi"] {
@@ -5060,9 +5048,7 @@ impl SaveDir {
     /// epoch, from the region header. A write waiting for the writer reads as now, an erase waiting
     /// for it as no chunk; `None` for a chunk the file does not hold.
     pub fn saved_chunk_modified(&self, x: i32, z: i32) -> Option<i64> {
-        let pending = self
-            .pending
-            .lock()
+        let pending = horizon_os::sync::lock(&self.pending)
             .ok()?
             .get(&(Folder::Region, x, z))
             .map(|(_, record)| !matches!(record, Record::Delete));
@@ -5078,15 +5064,13 @@ impl SaveDir {
         let key = (x >> 5, z >> 5);
         let path = self.region_path("region", key.0, key.1);
         let region = cached_region(&self.regions, key, &path, false).ok()??;
-        let region = region.lock().ok()?;
+        let region = horizon_os::sync::lock(&region).ok()?;
         region.timestamp(ChunkPos::new(x, z)).map(i64::from)
     }
     /// Whether the save holds the chunk `x, z` as a finished chunk (`Status` full), not one still
     /// being built. Reads the one record, so it is not free: for a single chunk on a request.
     pub fn saved_chunk_is_full(&self, x: i32, z: i32) -> bool {
-        let pending = self
-            .pending
-            .lock()
+        let pending = horizon_os::sync::lock(&self.pending)
             .ok()
             .and_then(|p| p.get(&(Folder::Region, x, z)).map(|(_, r)| r.clone()));
         match pending {
@@ -5199,13 +5183,9 @@ impl SaveDir {
             }
             let mut queued = Vec::with_capacity(chunks.len());
             {
-                let failed = self
-                    .failed_entity_reads
-                    .lock()
+                let failed = horizon_os::sync::lock(&self.failed_entity_reads)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let present = self
-                    .entity_records
-                    .lock()
+                let present = horizon_os::sync::lock(&self.entity_records)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for ((x, z), entities) in chunks {
                     if failed.contains(&(x, z)) {
@@ -6387,9 +6367,8 @@ static KNOWN_PLAYERS: Mutex<Vec<(String, u128)>> = Mutex::new(Vec::new());
 /// cache keeps it, until this process ends.
 pub fn note_known_player(name: &str, uuid: u128) {
     let key = name.to_lowercase();
-    let mut known = KNOWN_PLAYERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut known =
+        horizon_os::sync::lock(&KNOWN_PLAYERS).unwrap_or_else(std::sync::PoisonError::into_inner);
     match known.iter_mut().find(|(n, _)| *n == key) {
         Some(entry) => entry.1 = uuid,
         None => known.push((key, uuid)),
@@ -6397,8 +6376,7 @@ pub fn note_known_player(name: &str, uuid: u128) {
 }
 fn known_player_uuid(name: &str) -> Option<u128> {
     let key = name.to_lowercase();
-    KNOWN_PLAYERS
-        .lock()
+    horizon_os::sync::lock(&KNOWN_PLAYERS)
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|(n, _)| *n == key)
@@ -6426,30 +6404,26 @@ static LEGACY_OWNER_CACHE: Mutex<Option<fn(&str) -> Option<u128>>> = Mutex::new(
 
 /// `Services.create`'s integrated name-to-id cache, for legacy owner names.
 pub fn install_legacy_owner_cache(cache: fn(&str) -> Option<u128>) {
-    *LEGACY_OWNER_CACHE
-        .lock()
+    *horizon_os::sync::lock(&LEGACY_OWNER_CACHE)
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
 }
 
 /// `DedicatedServer.initServer`'s installation of the legacy-owner resolver.
 pub fn install_legacy_owner_resolver(resolver: fn(&str) -> Option<u128>) {
-    *LEGACY_OWNER_RESOLVER
-        .lock()
+    *horizon_os::sync::lock(&LEGACY_OWNER_RESOLVER)
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolver);
 }
 fn legacy_owner_uuid(name: &str) -> Option<u128> {
     // The resolver is copied out and called without the guard held: it may
     // ask the profile service, and another thread's install or read must
     // not wait out that lookup.
-    let resolver = *LEGACY_OWNER_RESOLVER
-        .lock()
+    let resolver = *horizon_os::sync::lock(&LEGACY_OWNER_RESOLVER)
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match resolver {
         Some(resolve) => resolve(name),
         None => {
             // Copied out like the resolver, for the same reason.
-            let cache = *LEGACY_OWNER_CACHE
-                .lock()
+            let cache = *horizon_os::sync::lock(&LEGACY_OWNER_CACHE)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Some(
                 known_player_uuid(name)
@@ -8459,12 +8433,15 @@ fn write_dats_durable_with(
     let staged = std::sync::Mutex::new((0..count).map(|_| None).collect::<Vec<Staged>>());
     let work = || {
         loop {
-            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let next = horizon_os::sync::lock(&queue)
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
             let Some((i, (path, tag))) = next else {
                 break;
             };
             let temporary = stage_dat(&path, tag, true).map_err(|e| e.to_string());
-            staged.lock().unwrap_or_else(|e| e.into_inner())[i] = Some((path, temporary));
+            horizon_os::sync::lock(&staged).unwrap_or_else(|e| e.into_inner())[i] =
+                Some((path, temporary));
         }
     };
     // The browser stages them on this thread: std's scoped threads don't start there.

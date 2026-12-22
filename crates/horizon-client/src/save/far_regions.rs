@@ -44,7 +44,7 @@ pub(super) struct Writing<'a>(&'a RegionCache, (i32, i32));
 /// it had: a header read under one stamp is right for as long as the stamp
 /// stays.
 fn mark_written(cache: &RegionCache, region: (i32, i32)) {
-    if let Ok(mut cache) = cache.lock() {
+    if let Ok(mut cache) = horizon_os::sync::lock(cache) {
         *cache.written.entry(region).or_default() += 1;
     }
 }
@@ -61,7 +61,7 @@ impl Drop for Writing<'_> {
 impl FarRegions {
     /// Drops all kept 8 KiB region headers and shrinks backing storage.
     pub(super) fn clear(&self) {
-        if let Ok(mut regions) = self.0.lock() {
+        if let Ok(mut regions) = horizon_os::sync::lock(&self.0) {
             regions.clear();
             regions.shrink_to_fit();
         }
@@ -88,7 +88,7 @@ impl FarRegions {
         path: impl FnOnce() -> PathBuf,
     ) -> Option<Arc<RegionHeader>> {
         {
-            let mut regions = self.0.lock().unwrap();
+            let mut regions = horizon_os::sync::lock(&self.0).unwrap();
             match regions.get(&region) {
                 Some(kept) if kept.written == written && kept.checked.elapsed() < HEADER_TTL => {
                     kept.header.clone()
@@ -116,9 +116,7 @@ impl SaveDir {
     /// version: its queued write, else its record in the region file. `None`
     /// for a chunk not saved, without opening a file where there is none.
     pub(super) fn far_record(&self, x: i32, z: i32) -> Option<NamedTag> {
-        let pending = self
-            .pending
-            .lock()
+        let pending = horizon_os::sync::lock(&self.pending)
             .ok()?
             .get(&(Folder::Region, x, z))
             .map(|(_, record)| record.clone());
@@ -135,7 +133,7 @@ impl SaveDir {
     pub(super) fn far_timestamp(&self, x: i32, z: i32) -> Option<u32> {
         let region = (x >> 5, z >> 5);
         let stamp = || {
-            let cache = self.regions.lock().ok()?;
+            let cache = horizon_os::sync::lock(&self.regions).ok()?;
             Some(cache.written.get(&region).copied().unwrap_or(0))
         };
         let before = stamp()?;
@@ -156,7 +154,7 @@ impl SaveDir {
         }
         let region = (x >> 5, z >> 5);
         let stamp = || {
-            let cache = self.regions.lock().ok()?;
+            let cache = horizon_os::sync::lock(&self.regions).ok()?;
             Some(cache.written.get(&region).copied().unwrap_or(0))
         };
         let before = stamp()?;

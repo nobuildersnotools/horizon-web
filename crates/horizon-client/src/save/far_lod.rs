@@ -281,7 +281,7 @@ impl SaveDir {
     /// queue keys left by `far_saved`, and shrinks oversized backing storage.
     /// Returns whether any entries remain.
     pub fn prune_expired_lod_decoded(&self) -> bool {
-        let mut decoded = self.lod_decoded.lock().unwrap();
+        let mut decoded = horizon_os::sync::lock(&self.lod_decoded).unwrap();
         prune_lod_decoded(&mut decoded)
     }
 
@@ -289,7 +289,7 @@ impl SaveDir {
     /// backing storage.
     pub fn clear_lod_caches(&self) {
         {
-            let mut decoded = self.lod_decoded.lock().unwrap();
+            let mut decoded = horizon_os::sync::lock(&self.lod_decoded).unwrap();
             decoded.chunks.clear();
             decoded.chunks.shrink_to_fit();
             decoded.order.clear();
@@ -308,7 +308,7 @@ impl SaveDir {
     /// a far read that sees the log can't find the old columns still kept,
     /// and one that read before the log doesn't keep what it read.
     pub(super) fn far_saved(&self, chunks: impl Iterator<Item = (i32, i32)> + Clone) {
-        let mut decoded = self.lod_decoded.lock().unwrap();
+        let mut decoded = horizon_os::sync::lock(&self.lod_decoded).unwrap();
         self.outstanding.far.push(chunks.clone());
         for key in chunks {
             decoded.chunks.remove(&key);
@@ -331,7 +331,10 @@ impl SaveDir {
         assets: &crate::assets::Assets,
         biomes: &Biomes,
     ) -> Option<SavedFar> {
-        if let Some((at, columns)) = self.lod_decoded.lock().unwrap().chunks.get(&(x, z))
+        if let Some((at, columns)) = horizon_os::sync::lock(&self.lod_decoded)
+            .unwrap()
+            .chunks
+            .get(&(x, z))
             && at.elapsed() < LOD_DECODED_TTL
             && (!full || matches!(columns, SavedFar::Columns(_)))
         {
@@ -339,7 +342,7 @@ impl SaveDir {
         }
         let before = self.far_changes().end();
         let columns = self.lod_saved(x, z, full, assets, biomes)?;
-        let mut decoded = self.lod_decoded.lock().unwrap();
+        let mut decoded = horizon_os::sync::lock(&self.lod_decoded).unwrap();
         // Queued to be saved again while it was read: what was read may be
         // the old save, not kept (`far_saved` logs the change under this
         // lock).
@@ -387,7 +390,8 @@ impl SaveDir {
         // A save queues the chunk (`pending`), then logs it: a save that
         // raced this read is in the log since `before`, or still pending.
         let before = self.far_changes().end();
-        let pending = (self.pending.lock().ok()?).contains_key(&(Folder::Region, x, z));
+        let pending =
+            (horizon_os::sync::lock(&self.pending).ok()?).contains_key(&(Folder::Region, x, z));
         let summaries = self
             .outstanding
             .summaries

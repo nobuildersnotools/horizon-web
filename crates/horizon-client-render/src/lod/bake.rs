@@ -230,7 +230,7 @@ impl LodBake {
         let fingerprint = fingerprint(dimension, shape, block_states, biomes, &world());
         // The same folder spelled two ways (a symlink, a `./`) is one folder.
         let key_dir = fs::canonicalize(dimension).unwrap_or_else(|_| dimension.to_path_buf());
-        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = horizon_os::sync::lock(&OPEN).unwrap_or_else(|e| e.into_inner());
         open.retain(|(_, bake)| bake.strong_count() > 0);
         if let Some(bake) = open
             .iter()
@@ -286,7 +286,7 @@ impl LodBake {
         if self.size.load(Ordering::Relaxed) <= limit {
             return;
         }
-        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buckets = horizon_os::sync::lock(&self.buckets).unwrap_or_else(|e| e.into_inner());
         let mut files = bucket_files(&self.dir);
         files.sort_by_key(|(modified, ..)| *modified);
         let mut size: u64 = files.iter().map(|(_, _, len)| len).sum();
@@ -327,13 +327,13 @@ impl LodBake {
     fn with_bucket<T>(&self, key: Key, f: impl FnOnce(&mut Bucket) -> Option<T>) -> Option<T> {
         let name = key.file();
         let lock = {
-            let mut buckets = self.buckets.lock().unwrap();
+            let mut buckets = horizon_os::sync::lock(&self.buckets).unwrap();
             buckets
                 .entry(name.clone())
                 .or_insert_with(|| Arc::new(Mutex::new(None)))
                 .clone()
         };
-        let mut guard = lock.lock().unwrap();
+        let mut guard = horizon_os::sync::lock(&lock).unwrap();
         let slot = guard.get_or_insert_with(|| match Bucket::open(&self.dir.join(&name)) {
             Ok(bucket) => Some(bucket),
             Err(e) => {
