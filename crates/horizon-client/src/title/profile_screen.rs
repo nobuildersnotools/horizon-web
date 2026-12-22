@@ -115,6 +115,7 @@ pub(super) fn buttons(state: &State, w: f32, h: f32) -> Vec<Button> {
         icon: None,
         trailing: None,
         action: None,
+        label_key: None,
     };
     let arms = text(if state.profile.slim {
         "Arms: Slim"

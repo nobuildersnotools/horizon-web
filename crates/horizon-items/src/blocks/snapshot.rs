@@ -3,14 +3,16 @@
 //! registry snapshots), so a later start skips parsing `gameplay-facts.json`
 //! and `block-behaviours.json`.
 //!
-//! The key holds this crate's build hash (`build.rs`), `horizon-world`'s, the
-//! block sources' digest and the registry. The fluid columns are not kept:
+//! The key holds this snapshot's format version ([`VERSION`]), the block
+//! sources' digest and the registry — no build hash (see
+//! `horizon_world::level::data::snapshots`), so loader or layout changes must
+//! bump `VERSION`. The fluid columns are not kept:
 //! they depend on the mod fluids registered at the time, and are read again
 //! from each state on restore. Any miss, mismatch or error falls back to the
 //! source loader.
 use super::{BlockFacts, Fluid, RenderShape, SignTextDefaults, Sounds, StateFacts};
 use horizon_world::{
-    level::data::snapshots,
+    level::{data::snapshots, removal::BreakExperience},
     registry::{BlockRegistry, BlockStateId},
 };
 use serde::{Deserialize, Serialize};
@@ -22,9 +24,9 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZFACTS\0";
-const VERSION: u32 = 1;
-const FILE_NAME: &str = "block-facts-v1.bin";
-const LABEL: &str = "horizon block facts 1";
+const VERSION: u32 = 3;
+const FILE_NAME: &str = "block-facts-v2.bin";
+const LABEL: &str = "horizon block facts 2";
 
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
@@ -38,6 +40,8 @@ struct Snapshot {
     air: u32,
     woods: Vec<(u32, u32)>,
     sign_texts: Vec<(u32, u8, bool)>,
+    /// (block, kind 0 uniform / 1 constant / 2 spawner, a, b).
+    experience: Vec<(u32, u8, i32, i32)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,7 +69,7 @@ struct State {
 }
 
 /// The booleans a state keeps, in bit order (fluid ones excluded).
-const BOOLS: usize = 14;
+const BOOLS: usize = 15;
 fn bools(state: &StateFacts) -> [bool; BOOLS] {
     [
         state.dynamic_light,
@@ -82,6 +86,7 @@ fn bools(state: &StateFacts) -> [bool; BOOLS] {
         state.random_offset,
         state.outline_offset,
         state.legacy_solid,
+        state.spawn_terrain_particles,
     ]
 }
 
@@ -175,6 +180,19 @@ impl Snapshot {
             .map(|(block, text)| (c.string(block), text.color, text.glowing))
             .collect();
         sign_texts.sort_unstable();
+        let mut experience: Vec<_> = facts
+            .experience
+            .iter()
+            .map(|(block, kind)| {
+                let (k, a, b) = match *kind {
+                    BreakExperience::Uniform(min, max) => (0, min, max),
+                    BreakExperience::Constant(value) => (1, value, 0),
+                    BreakExperience::Spawner => (2, 0, 0),
+                };
+                (c.string(block), k, a, b)
+            })
+            .collect();
+        experience.sort_unstable();
         Snapshot {
             strings: c.strings,
             chains: c.chains,
@@ -183,6 +201,7 @@ impl Snapshot {
             air: facts.air.0,
             woods,
             sign_texts,
+            experience,
         }
     }
 
@@ -209,7 +228,7 @@ impl Snapshot {
                 .cloned()
                 .ok_or_else(|| invalid("bad shape in block facts snapshot"))
         };
-        let mut states = Vec::with_capacity(self.states.len());
+        let mut states = super::StateTableBuilder::with_capacity(self.states.len());
         for (index, s) in self.states.into_iter().enumerate() {
             let state = registry
                 .state(BlockStateId(index as u32))
@@ -263,6 +282,7 @@ impl Snapshot {
                 random_offset: bit(11),
                 outline_offset: bit(12),
                 legacy_solid: bit(13),
+                spawn_terrain_particles: bit(14),
                 sturdy_full: s.sturdy_full,
                 classes: chains
                     .get(s.classes as usize)
@@ -286,7 +306,8 @@ impl Snapshot {
         // Fresh `Arc`s, as the source loader makes them.
         let fresh = |id: u32| string(id).map(|text| Arc::<str>::from(&*text));
         Ok(BlockFacts {
-            states,
+            states: states.finish(),
+            contacts: Default::default(),
             air: BlockStateId(self.air),
             woods: self
                 .woods
@@ -300,12 +321,27 @@ impl Snapshot {
                     Ok((fresh(block)?, SignTextDefaults { color, glowing }))
                 })
                 .collect::<io::Result<_>>()?,
+            experience: self
+                .experience
+                .into_iter()
+                .map(|(block, kind, a, b)| {
+                    let kind = match kind {
+                        0 => BreakExperience::Uniform(a, b),
+                        1 => BreakExperience::Constant(a),
+                        2 => BreakExperience::Spawner,
+                        _ => {
+                            return Err(invalid("unknown experience kind in block facts snapshot"));
+                        }
+                    };
+                    Ok((fresh(block)?, kind))
+                })
+                .collect::<io::Result<_>>()?,
         })
     }
 }
 
 fn fingerprint(registry: &BlockRegistry, root: &Path) -> io::Result<[u8; 32]> {
-    snapshots::fingerprint(LABEL, &[env!("HORIZON_ITEMS_SOURCES")], registry, root)
+    snapshots::fingerprint(LABEL, VERSION, registry, root)
 }
 
 pub(super) fn load_in(dir: &Path, root: &Path, registry: &BlockRegistry) -> Option<BlockFacts> {

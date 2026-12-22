@@ -711,6 +711,12 @@ fn work_with_threads(
     recreate: bool,
     threads: usize,
 ) {
+    if let Err(error) = crate::world_storage::require_anvil(base, "optimize world") {
+        eprintln!("{error}");
+        progress.set_status(UpgradeStatus::Failed);
+        progress.set_finished(true);
+        return;
+    }
     let started = horizon_os::time::Instant::now();
     upgrade_levels(
         base,

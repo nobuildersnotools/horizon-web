@@ -37,7 +37,7 @@ pub struct ExportFrame {
 struct Copy {
     index: u32,
     buffer: wgpu::Buffer,
-    submission: wgpu::SubmissionIndex,
+    submission: Option<wgpu::SubmissionIndex>,
     bgra: bool,
 }
 
@@ -114,7 +114,7 @@ impl Readbacks {
                     });
                     device
                         .poll(wgpu::PollType::Wait {
-                            submission_index: Some(copy.submission),
+                            submission_index: copy.submission,
                             timeout: Some(Duration::from_secs(10)),
                         })
                         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -215,7 +215,7 @@ impl Readbacks {
         Ok(())
     }
 
-    pub(super) fn submitted(&mut self, submission: wgpu::SubmissionIndex) -> Result<()> {
+    pub(super) fn submitted(&mut self, submission: Option<wgpu::SubmissionIndex>) -> Result<()> {
         let (index, buffer) = self.armed.take().expect("submitted export copy");
         self.copies.as_ref().unwrap().send(Copy {
             index,
@@ -519,10 +519,9 @@ mod tests {
     #[ignore = "daily"]
     fn a_connected_non_draining_receiver_never_blocks_arming_or_teardown() {
         let _gpu = super::super::test_gpu::lock();
-        let Some(adapter) = super::super::test_gpu::adapter() else {
+        let Some((_, device, queue)) = super::super::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) = super::super::test_gpu::device(&adapter);
         let (sender, receiver) = sync_channel(0);
         let mut readbacks = Readbacks::new(
             &device,
@@ -561,10 +560,9 @@ mod tests {
     #[ignore = "daily"]
     fn graceful_drain_times_out_on_a_connected_non_draining_receiver() {
         let _gpu = super::super::test_gpu::lock();
-        let Some(adapter) = super::super::test_gpu::adapter() else {
+        let Some((_, device, queue)) = super::super::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) = super::super::test_gpu::device(&adapter);
         let (out, receiver) = sync_channel(0);
         let mut readbacks =
             Readbacks::new(&device, [16, 16], [16, 16], out, Duration::from_millis(50)).unwrap();
@@ -587,10 +585,9 @@ mod tests {
     #[ignore = "daily"]
     fn graceful_drain_keeps_every_frame_for_a_slow_receiver() {
         let _gpu = super::super::test_gpu::lock();
-        let Some(adapter) = super::super::test_gpu::adapter() else {
+        let Some((_, device, queue)) = super::super::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) = super::super::test_gpu::device(&adapter);
         let size = [16, 16];
         let (out, frames) = sync_channel(1);
         let mut readbacks =
@@ -637,10 +634,9 @@ mod tests {
     fn settling_iterations_preserve_the_taa_sequence() {
         use glam::{DVec3, Mat4};
         let _gpu = super::super::test_gpu::lock();
-        let Some(adapter) = super::super::test_gpu::adapter() else {
+        let Some((_, device, _)) = super::super::test_gpu::optional_device() else {
             return;
         };
-        let (device, _) = super::super::test_gpu::device(&adapter);
         let (out, _frames) = sync_channel(1);
         let mut readbacks =
             Readbacks::new(&device, [16, 16], [16, 16], out, FRAME_EXPORT_STALL_TIMEOUT).unwrap();
@@ -673,10 +669,9 @@ mod tests {
     #[ignore = "daily"]
     fn portrait_readbacks_keep_frame_order_rows_and_rgb_channels() {
         let _gpu = super::super::test_gpu::lock();
-        let Some(adapter) = super::super::test_gpu::adapter() else {
+        let Some((_, device, queue)) = super::super::test_gpu::optional_device() else {
             return;
         };
-        let (device, queue) = super::super::test_gpu::device(&adapter);
         let [width, height] = [1080, 1920];
         assert_eq!(padded_row(width), 4352);
         let colors: [[u8; 3]; 7] = [
@@ -702,6 +697,7 @@ mod tests {
                 format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let (out, frames) = sync_channel(1);
             let mut readbacks = Readbacks::new(

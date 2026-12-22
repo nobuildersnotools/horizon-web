@@ -92,6 +92,7 @@ pub struct RangedAttack {
     fire: Fire,
     attack_time: i32,
     see_time: i32,
+    stop_when_in_range: bool,
 }
 impl RangedAttack {
     pub fn new(speed: f64, min: i32, max: i32, radius: f32, fire: Fire) -> Self {
@@ -103,7 +104,20 @@ impl RangedAttack {
             fire,
             attack_time: -1,
             see_time: 0,
+            stop_when_in_range: true,
         }
+    }
+    /// `RangedAttackGoal.stopWhenInRange`: true (stand still once in range and seen for 5
+    /// ticks) unless a subclass says otherwise, as the Frostbite's does.
+    pub fn stop_when_in_range(mut self, stop: bool) -> Self {
+        self.stop_when_in_range = stop;
+        self
+    }
+    /// The interval suppliers of a goal whose delays change with the difficulty
+    /// (`Frostbite.getRangedAttackIntervalMin` / `Max`).
+    pub fn set_intervals(&mut self, min: i32, max: i32) {
+        self.min = min;
+        self.max = max;
     }
 }
 impl Goal for RangedAttack {
@@ -136,7 +150,10 @@ impl Goal for RangedAttack {
         } else {
             self.see_time = 0;
         }
-        if d2 <= f64::from(self.radius * self.radius) && self.see_time >= 5 {
+        if d2 <= f64::from(self.radius * self.radius)
+            && self.see_time >= 5
+            && self.stop_when_in_range
+        {
             m.nav_stop();
         } else {
             m.nav_move_to_entity(
@@ -239,10 +256,26 @@ fn witch_attack(m: &mut Mob, who: Who, _power: f32, cx: &mut Cx) {
     // when the witch is not silent.
     witch_sound(m, cx.events, "entity.witch.throw");
 }
+/// `Witch.isDrinkingPotion`: `DATA_USING_ITEM`, her own synched entry after
+/// `Raider.IS_CELEBRATING`. The drink's countdown lives in `using_item`
+/// (`Witch.usingTime`), but a drink is never a `LivingEntity` item use, so
+/// the entry above -- not the living flags -- carries it to clients.
+pub fn is_drinking(m: &Mob) -> bool {
+    m.species() == Species::Witch && m.extra.flag
+}
+
+/// `Witch.setUsingItem`: a client's drinking flag from `DATA_USING_ITEM`.
+/// It never starts a generic item use: `using_item` stays as it was.
+pub fn set_drinking(m: &mut Mob, drinking: bool) {
+    if m.species() == Species::Witch {
+        m.extra.flag = drinking;
+    }
+}
+
 /// The movement speed of a witch with `SPEED_MODIFIER_DRINKING` (-0.25,
 /// `ADD_VALUE`) while it drinks: it stands still for the 32 ticks.
 pub fn speed(m: &Mob, base: f64) -> f64 {
-    if m.species() == Species::Witch && m.extra.flag {
+    if is_drinking(m) {
         (base - 0.25).max(0.0)
     } else {
         base
@@ -620,6 +653,7 @@ mod tests {
             mob_drops: true,
             world_seed: 0,
             raid_at: false,
+            custom_data: None,
         };
         m.extra.drop_chances = Some(Box::new([1.0; 8]));
         let (out, _) = drops::die(

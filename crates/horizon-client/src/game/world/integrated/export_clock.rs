@@ -223,7 +223,8 @@ impl Game<'_> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use std::{sync::mpsc, thread, time::Duration};
+    use horizon_os::{thread, time::Duration};
+    use std::sync::mpsc;
 
     pub(in crate::game::integrated) fn with_clock(
         test: impl FnOnce(&Integrated, &mpsc::Receiver<Task>),

@@ -2,9 +2,10 @@
 use super::*;
 use crate::Error;
 
-const FOOD: i32 = 23;
-const CONSUMABLE: i32 = 24;
-const FIRE_RESISTANT: i32 = 27;
+const FOOD: i32 = component::FOOD;
+const CONSUMABLE: i32 = component::CONSUMABLE;
+// The pinned name of the pre-1.21.2 fire_resistant component.
+const FIRE_RESISTANT: i32 = component::DAMAGE_RESISTANT;
 const OLD_FOOD: i32 = 20;
 const OLD_FIRE_RESISTANT: i32 = 21;
 
@@ -50,7 +51,9 @@ pub(super) fn read_stack(r: &mut Reader) -> Result<Option<Stack>> {
         }
         let kind = ids::component(old);
         let value = match kind {
-            16 if v1_20_5::active() => Component::Raw(v1_20_5::read_attributes(r)?),
+            component::ATTRIBUTE_MODIFIERS if v1_20_5::active() => {
+                Component::Raw(v1_20_5::read_attributes(r)?)
+            }
             component::POTION_CONTENTS => read_potion(r)?,
             component::INSTRUMENT => read_instrument(r)?,
             _ => match v1_21_4::read_added_legacy(old, r)? {
@@ -77,7 +80,11 @@ pub(super) fn read_stack(r: &mut Reader) -> Result<Option<Stack>> {
         hidden.dedup();
         stack.added.push((
             component::TOOLTIP_DISPLAY,
-            Component::TooltipDisplay { hide, hidden },
+            Component::TooltipDisplay {
+                split: true,
+                hide,
+                hidden,
+            },
         ));
     }
     for _ in 0..negative {
@@ -229,7 +236,8 @@ fn read_food(r: &mut Reader, stack: &mut Stack) -> Result<()> {
     let mut consumable = Writer::new();
     consumable.f32(seconds);
     consumable.varint(1); // ItemUseAnimation.EAT
-    consumable.varint(703); // Pinned entity.generic.eat (702), as a sound holder.
+    consumable.bool(true); // 26.4's optional sound is present.
+    consumable.varint(501); // Pinned entity.generic.eat (500), as a sound holder.
     consumable.bool(true);
     consumable.varint(n as i32);
     for _ in 0..n {
@@ -290,7 +298,7 @@ pub(super) fn write_stack(stack: Option<&Stack>, w: &mut Writer) {
         return;
     }
     let (hide, hidden) = match stack.component(component::TOOLTIP_DISPLAY) {
-        Some(Component::TooltipDisplay { hide, hidden }) => (*hide, hidden.as_slice()),
+        Some(Component::TooltipDisplay { hide, hidden, .. }) => (*hide, hidden.as_slice()),
         _ => (false, &[][..]),
     };
     let (additional_id, hide_id) = v1_21_4::tooltip_ids();
@@ -323,7 +331,7 @@ pub(super) fn write_stack(stack: Option<&Stack>, w: &mut Writer) {
                 continue;
             };
             body.bytes(&bytes);
-        } else if *kind == 16 && v1_20_5::active() {
+        } else if *kind == component::ATTRIBUTE_MODIFIERS && v1_20_5::active() {
             let Ok(bytes) = raw(value).and_then(v1_20_5::write_attributes) else {
                 continue;
             };
@@ -389,7 +397,9 @@ fn write_food(stack: &Stack, value: &Component) -> Result<Vec<u8>> {
         let mut r = Reader::new(raw(value)?);
         let seconds = r.f32()?;
         r.varint()?; // animation has no field in old FoodProperties
-        skip_sound(&mut r)?;
+        if r.bool()? {
+            skip_sound(&mut r)?; // 26.4's optional consuming sound
+        }
         r.bool()?;
         for _ in 0..r.count(65536)? {
             match r.varint()? {
@@ -504,7 +514,10 @@ mod tests {
         ] {
             let pinned = bytes(pinned);
             let mut r = Reader::new(&pinned);
-            let stack = Slot::read(&mut r).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let stack = {
+                let _up = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), Way::Up);
+                Slot::read(&mut r).unwrap_or_else(|e| panic!("{label}: {e}"))
+            };
             assert_eq!(r.remaining(), 0, "{label}");
             let mut w = Writer::new();
             {
@@ -608,8 +621,11 @@ mod tests {
                 Slot::read(&mut r).unwrap_or_else(|e| panic!("{label}: {e}"))
             };
             assert_eq!(r.remaining(), 0, "{label}");
-            let expected = Slot::read(&mut Reader::new(&pinned))
-                .unwrap_or_else(|e| panic!("{label} pinned: {e}"));
+            let expected = {
+                let _up = ids::renumbering(ServerVersion::V26_3.ids().unwrap(), Way::Up);
+                Slot::read(&mut Reader::new(&pinned))
+                    .unwrap_or_else(|e| panic!("{label} pinned: {e}"))
+            };
             assert_eq!(canonical(stack.clone()), canonical(expected), "{label}");
             let mut w = Writer::new();
             {

@@ -14,6 +14,8 @@ extern crate horizon_ureq_web as ureq;
 
 pub mod account;
 mod emote;
+mod emote_pose;
+pub mod emote_wheel;
 mod feed;
 mod fetch;
 pub mod follow;
@@ -30,6 +32,7 @@ pub use emote::{
     BODY, Ease, Emote, Key, MAX_ALL_KEYS, MAX_KEYS, MAX_LENGTH, MAX_MOVE, MAX_ROOT_MOVE,
     MAX_ROOT_TURN, MAX_TRACKS, MAX_TURN, Playing, Sample, Target, Track,
 };
+pub use emote_pose::{apply_pose, replacement};
 pub use feed::{Feed, POLL, Seen};
 pub use fetch::{BATCH, Clock, Cosmetics, Frame, Http, Local, Transport, Worn};
 pub use fx::{

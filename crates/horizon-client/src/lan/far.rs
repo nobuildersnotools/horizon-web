@@ -112,6 +112,8 @@ pub struct Far {
     missing: FxHashMap<ColumnKey, Instant>,
     jobs: mpsc::Sender<(Key, Arc<Source>, Option<View>)>,
     done: mpsc::Receiver<Done>,
+    /// How a column is read, kept to start a ring of a region's hub ([`Far::sibling`]).
+    read_one: Reader,
 }
 
 impl Far {
@@ -170,6 +172,7 @@ impl Far {
             });
         }
         Self {
+            read_one: read_one.clone(),
             max,
             brake: Reach {
                 limit: max,
@@ -186,6 +189,12 @@ impl Far {
             jobs,
             done,
         }
+    }
+
+    /// A ring of its own with the same reach and readers, for a region's hub: it reads the saves on its own
+    /// threads and keeps its own bodies.
+    pub fn sibling(&self) -> Self {
+        Self::start(self.max, self.read_one.clone())
     }
 
     /// How far the ring reaches now, the brake's: from the view distance up to `max`.

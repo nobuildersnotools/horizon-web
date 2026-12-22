@@ -614,6 +614,9 @@ impl WebSocket {
         }
     }
 
+    pub fn read_timeout(&self) -> Option<Duration> {
+        *self.timeout.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn set_read_timeout(&self, timeout: Option<Duration>) {
         *self.timeout.lock().unwrap_or_else(|e| e.into_inner()) = timeout;
     }

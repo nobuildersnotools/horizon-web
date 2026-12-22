@@ -1,9 +1,27 @@
 //! Opening and closing a local world from the client: the title screen's actions, entering a
-//! world on the server thread, and saving and leaving it on exit.
+//! world on the server thread, and saving and leaving it on exit. Also connecting again to a
+//! server when an attempt a hook planned is due (`last_server.rs`).
 use super::*;
 use horizon_client::save::level_mods;
 
 impl Game<'_> {
+    /// Connects again once a planned attempt's countdown is over. An online-mode server gets the
+    /// signed-in account again: `connect_server` takes it from `auth::current()`, held in memory
+    /// for the whole run (the launcher's session file is gone after the first read).
+    pub(in crate::game) fn reconnect_when_due(&mut self) -> Result<()> {
+        self.rejoin_clicks();
+        if let Some(retry) = self.title.as_mut().and_then(|t| t.due_retry()) {
+            self.connect_server_with_options(
+                &retry.address,
+                &retry.name,
+                None,
+                retry.lan,
+                self.last_server.realm,
+                None,
+            )?;
+        }
+        Ok(())
+    }
     /// `onAbort`: the confirm screen's Back or Escape reopens the Data
     /// Packs screen with the selection it had.
     pub(super) fn reopen_data_packs(&mut self, event_loop: &dyn EventLoopCtl) -> Result<()> {
@@ -59,12 +77,14 @@ impl Game<'_> {
                 address,
                 lan,
                 realm,
+                server_name,
             } => self.connect_server_with_options(
                 &address,
                 &self.options.player_name(),
                 None,
                 lan,
                 realm,
+                server_name.as_deref(),
             )?,
             Action::DataPacks { dir, selected } => {
                 self.keys.clear();
@@ -139,18 +159,19 @@ impl Game<'_> {
         })? {
             return Ok(());
         }
-        // A world saved with mods that are not loaded now asks first (arismoko/horizon#3856), unless the player
-        // already chose to open it anyway; the question reads the world and writes nothing.
+        // A world saved with mods that are not loaded now, or at other versions, asks first
+        // (arismoko/horizon#3856), unless the player already chose to open it anyway; the
+        // question reads the world and writes nothing.
         if create.is_none() {
             let dir = horizon_os::env::current_dir()?.join("saves").join(folder);
             if !level_mods::is_confirmed(&dir) {
-                let missing = self.ask_missing_mods(&dir);
-                if !missing.is_empty() {
+                let problems = self.ask_missing_mods(&dir);
+                if !problems.is_empty() {
                     if let Some(title) = self.title.as_mut() {
-                        title.ask_missing_mods(folder, missing);
+                        title.ask_missing_mods(folder, problems);
                         return Ok(());
                     }
-                    for m in &missing {
+                    for m in &problems {
                         log::warn!("Horizon: {}", level_mods::describe(m));
                     }
                 }
@@ -228,12 +249,18 @@ impl Game<'_> {
     }
 
     pub(super) fn save_for_exit(&mut self) -> Result<()> {
+        self.land_residents();
         // Native application termination can bypass CloseRequested. Finish any
         // save screen synchronously here, before the process can go away.
         while self.pending_save.is_some() {
             if self.pending_mod_export() {
                 self.poll_export();
             }
+            // A finished readback or PNG write completes without a drawn
+            // frame; take it here too, or a quit held for it in
+            // `poll_closing_save` would wait out its bound for work that
+            // is already done (the event loop may already have ended).
+            self.complete_screenshot_result();
             self.poll_closing_save()?;
             if self.pending_save.is_some() {
                 horizon_os::thread::sleep(Duration::from_millis(1));
@@ -268,12 +295,13 @@ impl Game<'_> {
         }
         self.lan_close(false);
         self.free_player_beds()?;
-        self.save_game()?;
+        self.save_game_for_shutdown_if_storage_healthy()?;
         self.saved_for_exit = true;
         Ok(())
     }
 
     pub(super) fn close_world(&mut self) -> Result<()> {
+        self.land_residents();
         self.interrupt_export_for_world_exit("export interrupted because the world closed");
         self.destroying.clear();
         // Pause-menu and death-screen exits use the normal world-close action.
@@ -290,6 +318,7 @@ impl Game<'_> {
         self.post_effects.clear();
         self.spectated_post_effect = None;
         self.spectated_effect_active = false;
+        self.spectated_camera_last.set(None);
         // Mod screens' living scenes go with the world their entities were copied from.
         self.live_scenes.get_mut().clear();
         if self.external_server() {

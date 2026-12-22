@@ -76,7 +76,10 @@ mod web {
         ffi::OsString,
         io::{self, Read, Seek, SeekFrom, Write},
         path::{Component, Path, PathBuf},
-        sync::{Arc, LazyLock, Mutex, MutexGuard},
+        sync::{
+            Arc, LazyLock, Mutex, MutexGuard,
+            atomic::{AtomicU64, Ordering::Relaxed},
+        },
         time::Duration,
     };
     use wasm_bindgen::prelude::*;
@@ -924,7 +927,7 @@ export function horizon_fetch_sync(url) {
             Ok(File {
                 key: k,
                 path: path.to_path_buf(),
-                pos,
+                pos: Arc::new(AtomicU64::new(pos)),
                 write: self.write || self.append,
                 append: self.append,
             })
@@ -937,7 +940,8 @@ export function horizon_fetch_sync(url) {
     pub struct File {
         key: String,
         path: PathBuf,
-        pos: u64,
+        /// Shared by its clones and references, as an operating system's file offset is.
+        pos: Arc<AtomicU64>,
         write: bool,
         append: bool,
     }
@@ -1012,34 +1016,24 @@ export function horizon_fetch_sync(url) {
             Ok(File {
                 key: self.key.clone(),
                 path: self.path.clone(),
-                pos: self.pos,
+                pos: self.pos.clone(),
                 write: self.write,
                 append: self.append,
             })
         }
     }
-    impl Read for File {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let mut vfs = vfs();
-            let data = vfs.data(&self.key, &self.path)?;
-            let start = (self.pos as usize).min(data.len());
-            let n = buf.len().min(data.len() - start);
-            buf[..n].copy_from_slice(&data[start..start + n]);
-            self.pos += n as u64;
-            Ok(n)
-        }
-    }
     impl Read for &File {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            // A shared reference has no cursor of its own: read from the start.
             let mut vfs = vfs();
             let data = vfs.data(&self.key, &self.path)?;
-            let n = buf.len().min(data.len());
-            buf[..n].copy_from_slice(&data[..n]);
+            let start = (self.pos.load(Relaxed) as usize).min(data.len());
+            let n = buf.len().min(data.len() - start);
+            buf[..n].copy_from_slice(&data[start..start + n]);
+            self.pos.fetch_add(n as u64, Relaxed);
             Ok(n)
         }
     }
-    impl Write for File {
+    impl Write for &File {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if !self.write {
                 return Err(io::Error::new(
@@ -1051,21 +1045,21 @@ export function horizon_fetch_sync(url) {
             vfs.touch(&self.key, false);
             let data = vfs.data(&self.key, &self.path)?;
             if self.append {
-                self.pos = data.len() as u64;
+                self.pos.store(data.len() as u64, Relaxed);
             }
-            let start = self.pos as usize;
+            let start = self.pos.load(Relaxed) as usize;
             if data.len() < start + buf.len() {
                 data.resize(start + buf.len(), 0);
             }
             data[start..start + buf.len()].copy_from_slice(buf);
-            self.pos += buf.len() as u64;
+            self.pos.fetch_add(buf.len() as u64, Relaxed);
             Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-    impl Seek for File {
+    impl Seek for &File {
         fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
             let len = {
                 let mut vfs = vfs();
@@ -1074,7 +1068,7 @@ export function horizon_fetch_sync(url) {
             let next = match pos {
                 SeekFrom::Start(p) => p as i64,
                 SeekFrom::End(d) => len + d,
-                SeekFrom::Current(d) => self.pos as i64 + d,
+                SeekFrom::Current(d) => self.pos.load(Relaxed) as i64 + d,
             };
             if next < 0 {
                 return Err(io::Error::new(
@@ -1082,8 +1076,26 @@ export function horizon_fetch_sync(url) {
                     "seek before start",
                 ));
             }
-            self.pos = next as u64;
-            Ok(self.pos)
+            self.pos.store(next as u64, Relaxed);
+            Ok(next as u64)
+        }
+    }
+    impl Read for File {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            (&*self).read(buf)
+        }
+    }
+    impl Write for File {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            (&*self).write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Seek for File {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            (&*self).seek(pos)
         }
     }
 }

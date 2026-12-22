@@ -128,6 +128,7 @@ impl Game<'_> {
                 address: address.to_owned(),
                 lan: false,
                 realm: false,
+                server_name: None,
             })
         });
         true
@@ -137,7 +138,7 @@ impl Game<'_> {
         let queued = QUEUED.with(|q| std::mem::take(&mut *q.borrow_mut()));
         for action in queued {
             if let Err(e) = self.title_action(event_loop, action) {
-                self.error = Some(e);
+                self.error = Some(e.into());
             }
         }
     }
@@ -169,7 +170,8 @@ impl Game<'_> {
                 .and_then(|p| p.file_name())?;
             return Some(format!("world/{}", folder.to_string_lossy()));
         }
-        self.server_address()
+        self.last_server
+            .address()
             .map(|a| format!("server/{}", a.to_lowercase()))
     }
     /// `native_gui_scale`.
@@ -191,7 +193,7 @@ impl Game<'_> {
         use super::native_hooks::NativeInput;
         use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
         use winit::keyboard::PhysicalKey;
-        let at = [self.cursor.0, self.cursor.1];
+        let at = self.cursor.input().into();
         let modifiers = super::glfw_modifiers(self.modifiers);
         let screen = self.ui_screen_id();
         let mut consumed = false;
@@ -249,7 +251,7 @@ impl Game<'_> {
     }
     /// The pointer moved: `native_overlay_input` hears where it is now.
     pub(super) fn overlay_pointer_moved(&mut self) {
-        let at = [self.cursor.0, self.cursor.1];
+        let at = self.cursor.input().into();
         let screen = self.ui_screen_id();
         let mut consumed = false;
         self.native_overlay_input(

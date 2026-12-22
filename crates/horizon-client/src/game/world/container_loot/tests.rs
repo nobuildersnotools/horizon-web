@@ -77,6 +77,8 @@ fn with_game(test: impl FnOnce(&mut Game<'_>)) {
             ("loot_table/test:left".into(), vec![serde_json::to_vec(&table("minecraft:diamond",1,0)).unwrap()]),
             ("loot_table/test:right".into(), vec![serde_json::to_vec(&table("minecraft:emerald",2,0)).unwrap()]),
             ("loot_table/test:entity".into(), vec![serde_json::to_vec(&serde_json::json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald","condition":{"type":"minecraft:entity_properties","entity":"this","predicate":{"minecraft:entity_type":"minecraft:player"}}}]}]})).unwrap()]),
+            ("loot_table/test:origin_chest".into(), vec![serde_json::to_vec(&serde_json::json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond","condition":{"type":"minecraft:location_check","predicate":{"block":{"blocks":"minecraft:chest"}}}}]}]})).unwrap()]),
+            ("loot_table/test:origin_log".into(), vec![serde_json::to_vec(&serde_json::json!({"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond","condition":{"type":"minecraft:location_check","predicate":{"block":{"blocks":"minecraft:oak_log"}}}}]}]})).unwrap()]),
         ];
         let loot = LootData::load(
             &game.options.resources,
@@ -207,6 +209,24 @@ fn hopper_pull_unpacks_source_once() {
             count(g, (8, 63, 8), "minecraft:diamond") + count(g, POS, "minecraft:diamond"),
             1
         );
+    });
+}
+
+/// A null-player unpack (the hopper's) rolls with the level facts at the
+/// origin: a `location_check` on the container's own block decides the pool.
+fn hopper_pull_reads_the_origin_block() {
+    with_game(|g| {
+        assert!(g.run_command("setblock 8 63 8 minecraft:hopper"));
+        place(g, POS, "test:origin_chest", 37);
+        g.hopper_try_move_items((8, 63, 8));
+        consumed(g, POS);
+        assert_eq!(count(g, (8, 63, 8), "minecraft:diamond"), 1);
+        // The same chest under a table gated on a different block pays nothing.
+        place(g, (10, 64, 8), "test:origin_log", 37);
+        assert!(g.run_command("setblock 10 63 8 minecraft:hopper"));
+        g.hopper_try_move_items((10, 63, 8));
+        consumed(g, (10, 64, 8));
+        assert_eq!(count(g, (10, 63, 8), "minecraft:diamond"), 0);
     });
 }
 
@@ -1201,6 +1221,10 @@ fn transfers_between_containers() {
             hopper_pull_unpacks_source_once as fn(),
         ),
         (
+            "hopper_pull_reads_the_origin_block",
+            hopper_pull_reads_the_origin_block as fn(),
+        ),
+        (
             "hopper_push_unpacks_destination_once",
             hopper_push_unpacks_destination_once as fn(),
         ),
@@ -1315,6 +1339,8 @@ fn commands_clone_and_structures() {
     ]);
 }
 
+mod mod_container_tests;
+
 #[test]
 #[ignore = "daily"]
 fn seeds_and_fill_listeners() {
@@ -1333,6 +1359,19 @@ fn seeds_and_fill_listeners() {
         (
             "container_fill_preserves_explicit_zero_damage_on_custom_durable_item",
             container_fill_preserves_explicit_zero_damage_on_custom_durable_item as fn(),
+        ),
+        (
+            "quiet_writes_mark_chunk_without_queueing_client_sync",
+            mod_container_tests::quiet_writes_mark_chunk_without_queueing_client_sync as fn(),
+        ),
+        (
+            "mod_container_set_loot_table_and_unpack",
+            mod_container_tests::mod_container_set_loot_table_and_unpack as fn(),
+        ),
+        (
+            "mod_container_guest_open_respects_spectator_lock_and_rolls_in_guest_turn",
+            mod_container_tests::mod_container_guest_open_respects_spectator_lock_and_rolls_in_guest_turn
+                as fn(),
         ),
     ]);
 }

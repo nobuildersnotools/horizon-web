@@ -103,6 +103,12 @@ pub use load_state::install_guest_packages;
 
 mod fluid_state;
 mod parts;
+// Native guest proxies name the callback at the crate root, not in the mod API.
+#[cfg(all(
+    feature = "wasm-guest",
+    any(not(target_arch = "wasm32"), target_feature = "atomics")
+))]
+use parts::NativeHolderSetKind as ErasedHolderSetKind;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

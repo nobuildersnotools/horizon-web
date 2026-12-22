@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "The dedicated server's anticheat: its [anticheat] settings, violation levels and the checks' rules, with no game state (docs/anticheat.md)"
 
 [dependencies]
+horizon-os = { path = "../horizon-os" }
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
 

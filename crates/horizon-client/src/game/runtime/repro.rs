@@ -568,7 +568,7 @@ impl Game<'_> {
         if include_world
             && !world_root
                 .as_ref()
-                .is_some_and(|root| root.join("level.dat").fs_is_file())
+                .is_some_and(|root| horizon_client::save::level_dat_path(root).fs_is_file())
         {
             return Err(format!(
                 "the world's save folder {} is not on disk yet",
@@ -1324,6 +1324,7 @@ impl Game<'_> {
         self.keys.clear();
         self.physical_keys.clear();
         self.physical_buttons.clear();
+        self.raw_physical_buttons.clear();
         self.left = false;
         self.right = false;
         self.modifiers = winit::keyboard::ModifiersState::empty();

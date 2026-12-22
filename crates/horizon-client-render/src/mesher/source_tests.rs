@@ -5,14 +5,44 @@ use horizon_world::registry::BlockRegistry;
 use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf};
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
 
-fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
+fn render_assets(catalog: crate::models::StateModels) -> RenderAssets {
+    RenderAssets {
+        sprite_size: 1,
+        sprite_minimum_size: 1,
+        pixels: SpritePixels::new(vec![255; 4]),
+        oversized_pixels: Default::default(),
+        texture_layers: 1,
+        model_catalog: catalog,
+        model_library: Err("unused synthetic item models".into()),
+        model_placements: vec![],
+        model_gallery: vec![],
+        animations: vec![],
+        sprite_layers: BTreeMap::new(),
+        missing_sprites: Default::default(),
+        emissive: vec![],
+        translucent_layers: vec![false],
+        sprite_mips: vec![],
+        pbr_normals: vec![],
+        pbr_specular: vec![],
+        pbr_size: 1,
+        connected: Default::default(),
+        fusion: Default::default(),
+        better_grass: None,
+        lightmaps: None,
+        mod_animations: Default::default(),
+        mod_pipelines: Default::default(),
+        generation: 1,
+    }
+}
+
+pub(crate) fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
     let path = std::env::temp_dir().join(format!(
         "terrain-source-{}-{}",
         std::process::id(),
@@ -83,30 +113,7 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         &facts,
     )
     .unwrap();
-    let render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -174,6 +181,7 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
         mod_fluids: vec![],
         mod_tints: Default::default(),
         section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
     };
     let maps = path.join("assets/minecraft/textures/colormap");
     std::fs::create_dir_all(&maps).unwrap();
@@ -244,7 +252,14 @@ fn a_dispatched_mesh_keeps_streaming_busy_until_its_result_is_adopted() {
     let mut world = World::new(BlockStateId(0), 0);
     for z in -1..=1 {
         for x in -1..=1 {
-            streaming.insert_remote(&mut world, Chunk::empty(x, z));
+            // The centre section holds a block: an all-air section resolves
+            // inline on the update thread and never dispatches a job
+            // (#17408), so it cannot keep the streamer busy this way.
+            let mut chunk = Chunk::empty(x, z);
+            if (x, z) == (0, 0) {
+                chunk.set(0, -64, 0, 1);
+            }
+            streaming.insert_remote(&mut world, chunk);
         }
     }
     world.dirty_sections.clear();
@@ -280,6 +295,7 @@ fn terrain_source_cpu_multipart_and_waterlogged_faces_keep_their_owner() {
     let mut mesher = Mesher {
         hidden_states: &[],
         part_tables: Default::default(),
+        model_data: &[],
         nether_shading: false,
         shader_pack_lighting: false,
         separate_ao: false,
@@ -537,30 +553,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         &facts,
     )
     .unwrap();
-    let render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -630,6 +623,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         mod_fluids: vec![],
         mod_tints: Default::default(),
         section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
     };
     let base_info = vec![
         air,
@@ -710,7 +704,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         let block = ((idx * 5 + 1) % 16) as u8;
         *cell = (sky << 4) | block;
     }
-    std::sync::Arc::make_mut(&mut chunk.sections[0]).light = crate::chunk::Light::Full(light);
+    std::sync::Arc::make_mut(&mut chunk.sections[0]).light = crate::chunk::Light::full(&light);
 
     let region = [
         [None, None, None],
@@ -721,6 +715,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         let mut mesher = Mesher {
             hidden_states: &[],
             part_tables: Default::default(),
+            model_data: &[],
             nether_shading: false,
             shader_pack_lighting: false,
             separate_ao,
@@ -905,30 +900,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         &facts,
     )
     .unwrap();
-    let mut render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let mut render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -1013,6 +985,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         mod_fluids: vec![],
         mod_tints: Default::default(),
         section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
     };
 
     let mut chunk = Chunk::with_layout(0, 0, crate::chunk::ColumnLayout::new(0, 16).unwrap());
@@ -1031,6 +1004,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         let mut mesher = Mesher {
             hidden_states: &[],
             part_tables: Default::default(),
+            model_data: &[],
             nether_shading: false,
             shader_pack_lighting: false,
             separate_ao: false,
@@ -1206,30 +1180,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         &facts,
     )
     .unwrap();
-    let render = RenderAssets {
-        sprite_size: 1,
-        sprite_minimum_size: 1,
-        pixels: SpritePixels::new(vec![255; 4]),
-        texture_layers: 1,
-        model_catalog: catalog,
-        model_library: Err("unused synthetic item models".into()),
-        model_placements: vec![],
-        model_gallery: vec![],
-        animations: vec![],
-        sprite_layers: BTreeMap::new(),
-        emissive: vec![],
-        translucent_layers: vec![false],
-        sprite_mips: vec![],
-        pbr_normals: vec![],
-        pbr_specular: vec![],
-        pbr_size: 1,
-        connected: Default::default(),
-        fusion: Default::default(),
-        better_grass: None,
-        mod_animations: Default::default(),
-        mod_pipelines: Default::default(),
-        generation: 1,
-    };
+    let render = render_assets(catalog);
     let assets = Assets {
         registry,
         properties: Properties::for_tests(&[
@@ -1333,6 +1284,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
         mod_fluids: vec![],
         mod_tints: Default::default(),
         section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
     };
 
     let layout = crate::chunk::ColumnLayout::new(0, 48).unwrap();
@@ -1356,6 +1308,7 @@ fn hidden_row_bypass_preserves_geometry_block_entities_and_lights() {
     let make_mesher = |hidden_states: &'static [bool], leaf_culling: LeafCullingMode| Mesher {
         hidden_states,
         part_tables: Default::default(),
+        model_data: &[],
         nether_shading: false,
         shader_pack_lighting: false,
         separate_ao: false,

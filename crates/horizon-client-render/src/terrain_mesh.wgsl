@@ -8,14 +8,14 @@
 // - y: slice_quad_count (1..=SLICE_QUADS)
 // - z: cached origin_idx (`block_slots[arena_slot >> 6u]`)
 // - w: flags (bits 0..7) | ((page & 0x3fu) << 8u)
-@group(2) @binding(0) var<storage, read> active_slices: array<vec4<u32>>;
+@group(2) @binding($MESH_BINDING_BASE) var<storage, read> active_slices: array<vec4<u32>>;
 // x: pass_kind (1 = opaque, 2 = cutout), y: page_bits,
 // z: bitcast<u32>(viewport_width), w: bitcast<u32>(viewport_height)
-@group(2) @binding(1) var<uniform> mesh_draw: vec4<u32>;
+@group(2) @binding($MESH_BINDING_BASE+1) var<uniform> mesh_draw: vec4<u32>;
 // Read-only view of pg.state:
 // [3]: opaque total_slices, [7]: cutout total_slices,
 // [8]: opaque wg_stride, [9]: cutout wg_stride, [10]: cutout slice_base
-@group(2) @binding(2) var<storage, read> draw_meta: array<u32>;
+@group(2) @binding($MESH_BINDING_BASE+2) var<storage, read> draw_meta: array<u32>;
 
 struct MeshPrimitive {
     @builtin(triangle_indices) indices: vec3<u32>,
@@ -93,6 +93,7 @@ fn emit_packed_terrain_quad(
     v_out: u32,
 ) -> array<vec4<f32>, 4> {
     let rect = (hi.z & 0x40000000u) != 0u;
+    let greedy = rect && (hi.z & 0x20000000u) != 0u;
     let orient = (hi.z >> 12u) & 0x3ffffu;
     let block = vec3<u32>(orient & 15u, (orient >> 4u) & 15u, (orient >> 8u) & 15u);
     let axis = select((orient >> 12u) & 3u, (hi.z >> 20u) & 3u, rect);
@@ -107,7 +108,10 @@ fn emit_packed_terrain_quad(
     let u_ext = ((lo.y >> 27u) & 15u) + 1u;
     let w_base = (lo.y >> 18u) & 511u;
     let w_ext = ((hi.z >> 16u) & 15u) + 1u;
-    let scale = select(1.0, 0.0625, rect);
+    let scale = select(select(1.0, 0.0625, rect), 1.0, greedy);
+    let uv_swap = greedy && (hi.z & 0x02000000u) != 0u;
+    let u_scale = select(1u, select(u_ext, w_ext, uv_swap), greedy);
+    let v_scale = select(1u, select(w_ext, u_ext, uv_swap), greedy);
 
     let sel = lo.z >> 24u;
     let u0 = lo.z & 63u;
@@ -139,8 +143,8 @@ fn emit_packed_terrain_quad(
 
         let us = (sel >> (2u * corner)) & 1u;
         let vs = (sel >> (2u * corner + 1u)) & 1u;
-        let u = select(u0, u1, us != 0u);
-        let v = select(v0, v1, vs != 0u);
+        let u = select(u0, u1 * u_scale, us != 0u);
+        let v = select(v0, v1 * v_scale, vs != 0u);
         let uv_packed = vec2<u32>(u << 10u, v << 10u);
 
         var light = hi.z;

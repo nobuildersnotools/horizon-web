@@ -25,8 +25,11 @@ struct Out {
     // projection_from_position(gl_Position): the End portal's texProj0.
     @location(2) proj: vec4<f32>,
     @location(3) glint_uv: vec2<f32>,
+    // Packed ABGR tint for CIT glint vertices (slot in color.r, intensity in
+    // color.a): flat, constant across a layer. u32::MAX is the neutral white.
+    @location(4) @interpolate(flat) cit_tint: u32,
 }
-@vertex fn vs_main(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>, @location(3) depth: f32, @location(4) glint_uv: vec2<f32>) -> Out {
+@vertex fn vs_main(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>, @location(3) depth: f32, @location(4) glint_uv: vec2<f32>, @location(5) @interpolate(flat) cit_tint: u32) -> Out {
     let pixels = pos * hud.size.z;
     var out: Out;
     out.clip = vec4(pixels.x / hud.size.x * 2.0 - 1.0, 1.0 - pixels.y / hud.size.y * 2.0, depth, 1.0);
@@ -34,6 +37,7 @@ struct Out {
     out.color = color;
     out.proj = vec4(out.clip.xy * 0.5 + 0.5, out.clip.zw);
     out.glint_uv = glint_uv;
+    out.cit_tint = cit_tint;
     return out;
 }
 @fragment fn fs_main(in: Out) -> @location(0) vec4<f32> {
@@ -55,8 +59,16 @@ struct Out {
             glint = vec4(max(glint.r, max(glint.g, glint.b)) * tint, glint.a);
         }
         let mod_tint = select(vec3(1.0), -1.0 - tint, tint.x < 0.0);
-        return vec4(glint.rgb * glint.rgb * mod_tint, mask);
+        return vec4(glint.rgb * glint.rgb * mod_tint * in.color.rgb * in.color.a, mask * in.color.a);
     }
+    let c = textureSample(atlas, atlas_sampler, in.uv) * in.color;
+    if c.a < 0.004 { discard; }
+    return c;
+}
+
+// Standalone GUI pictures (Blend::Picture): sampled without fs_main's glint
+// markers at u >= 2 so repeating pictures can wrap past 2.
+@fragment fn fs_picture(in: Out) -> @location(0) vec4<f32> {
     let c = textureSample(atlas, atlas_sampler, in.uv) * in.color;
     if c.a < 0.004 { discard; }
     return c;
@@ -97,7 +109,11 @@ struct CitSlots {
     var t = select(sharp, blurred, slot.blur.x > 0.5) * slot.rgba;
     t.a *= in.color.a;
     if t.a < 0.1 { discard; }
-    return t;
+    // The RGB tint a tinted item draw asked for (its alpha is already folded
+    // into in.color.a above); opaque white is the identity, as for every
+    // other vertex fs_cit_glint is drawn over.
+    let tint = vec3<f32>(f32(in.cit_tint & 255u), f32((in.cit_tint >> 8u) & 255u), f32((in.cit_tint >> 16u) & 255u)) / 255.0;
+    return vec4(t.rgb * tint, t.a);
 }
 @fragment fn fs_crosshair(in: Out) -> @location(0) vec4<f32> {
     let c = textureSample(atlas, atlas_sampler, in.uv) * in.color;

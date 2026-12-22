@@ -1,10 +1,8 @@
 use super::service::{Failure, Service, fetch_friends, session};
 use super::{FriendData, ResultCode, lock};
+use horizon_os::thread;
 use horizon_os::time::{Duration, Instant};
-use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    thread,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `RemoteFriendListUpdateHandler.State`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

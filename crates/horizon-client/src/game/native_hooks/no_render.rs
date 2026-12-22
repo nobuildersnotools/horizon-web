@@ -20,7 +20,27 @@ pub(crate) struct NativeNoRender {
     pub(crate) particles: horizon_client::particles::ParticleHide,
 }
 
+thread_local! {
+    static NOW: std::cell::Cell<NativeNoRender> = std::cell::Cell::default();
+}
+
+/// What this frame leaves undrawn, as `native_no_render` answered at its start.
+pub(in crate::game) fn no_render_now() -> NativeNoRender {
+    NOW.get()
+}
+/// `all`, or none of it while a mod hides it.
+pub(in crate::game) fn unless<T>(hidden: bool, all: &[T]) -> &[T] {
+    if hidden { &[] } else { all }
+}
+
 impl Game<'_> {
+    /// Asks what the mods hide, for this frame.
+    pub(in crate::game) fn ask_no_render(&self) -> NativeNoRender {
+        let mut hide = NativeNoRender::default();
+        self.native_no_render(&mut hide);
+        NOW.set(hide);
+        hide
+    }
     /// What the world leaves undrawn this frame (`NativeNoRender`): dropped
     /// items hidden or still, orbs, falling blocks, rockets and particles.
     /// Asked once a frame while a world is drawn; particles follow from the

@@ -4,7 +4,7 @@
 // keeps the large files for later visits.
 import "./audio.js"; // before the game's glue, which keeps the AudioContext it finds
 
-const ROOT = ".local/horizon-client/26.3";
+const ROOT = ".local/horizon-client/26.4.1";
 const status = document.getElementById("status");
 
 // Whether this browser can draw the game; says why not on the page.

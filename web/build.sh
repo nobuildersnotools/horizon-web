@@ -18,7 +18,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 profile="${PROFILE:-release}"
-resources="${HORIZON_RESOURCES:-.local/horizon-client/26.3}"
+resources="${HORIZON_RESOURCES:-.local/horizon-client/26.4.1}"
 dist="${DIST:-web/dist}"
 
 nightly=nightly-2026-10-14

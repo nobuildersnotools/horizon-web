@@ -45,6 +45,7 @@ pub trait Messages: Send + Sync {
     /// The next message, waiting up to the read timeout; `None` once closed.
     fn recv(&self) -> io::Result<Option<Message>>;
     fn set_read_timeout(&self, timeout: Option<Duration>);
+    fn read_timeout(&self) -> Option<Duration>;
     fn shutdown(&self);
     /// Another handle on the same socket, with its own read timeout.
     fn try_clone(&self) -> io::Result<Box<dyn Messages>>;
@@ -111,6 +112,9 @@ impl EaglerSocket {
         })
     }
 
+    pub fn read_timeout(&self) -> Option<Duration> {
+        self.socket.read_timeout()
+    }
     pub fn set_read_timeout(&self, timeout: Option<Duration>) {
         self.socket.set_read_timeout(timeout);
     }
@@ -183,6 +187,8 @@ impl EaglerSocket {
                                         properties: Vec::new(),
                                     },
                                     session: uuid,
+                                    // The proxy's own socket is neither encrypted nor compressed.
+                                    options: 0,
                                 })
                                 .encode(),
                             );
@@ -947,6 +953,9 @@ mod tests {
             Ok(self.0.replies.lock().unwrap().pop_front())
         }
         fn set_read_timeout(&self, _: Option<Duration>) {}
+        fn read_timeout(&self) -> Option<Duration> {
+            None
+        }
         fn shutdown(&self) {}
         fn try_clone(&self) -> io::Result<Box<dyn Messages>> {
             Ok(Box::new(Fake(self.0.clone())))

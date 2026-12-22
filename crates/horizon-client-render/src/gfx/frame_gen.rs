@@ -25,14 +25,11 @@ use glam::{DMat4, DVec3, Mat4};
 use horizon_os::time::Instant;
 
 use super::world_warp::{WarpedMotion, WorldWarp};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
-    time::Duration,
+use horizon_os::{thread, time::Duration};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
 };
 
 /// Frames to draw into: a pair being drawn, a pair waiting and a pair being shown.
@@ -379,6 +376,7 @@ impl FrameGen {
                         | wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 })
                 .create_view(&Default::default());
             let interpolation = interpolation::Interpolation::new(device, size);
@@ -420,7 +418,6 @@ impl FrameGen {
     /// Draw the made frame's world onto `generated`. `peak`: on the float frame, the
     /// display's peak in paper whites (`OpticalFlow::dispatch`). Returns false when there is
     /// no made frame (the first after a reset): `generated` then holds this frame's world.
-    #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
         device: &wgpu::Device,
@@ -573,6 +570,7 @@ impl super::Renderer {
             .then(|| {
                 (self.world_post).resolve_taa_staged(
                     &self.device,
+                    &self.queue,
                     &mut self.uploads,
                     encoder,
                     self.own_timing.as_mut(),
@@ -583,14 +581,26 @@ impl super::Renderer {
                 let fxaa = (native_tonemap && engine_resolve && self.world_post.antialias)
                     .then(|| self.world_post.resolved(&self.device))
                     .flatten()?;
-                self.world_post
-                    .finish(&mut self.uploads, encoder, &fxaa, self.own_timing.as_mut());
+                self.world_post.finish(
+                    &self.device,
+                    &self.queue,
+                    &mut self.uploads,
+                    encoder,
+                    &fxaa,
+                    self.own_timing.as_mut(),
+                );
                 Some(fxaa)
             });
         if !native_tonemap {
             let timing = self.own_timing.as_mut();
-            self.world_post
-                .finish(&mut self.uploads, encoder, &world, timing);
+            self.world_post.finish(
+                &self.device,
+                &self.queue,
+                &mut self.uploads,
+                encoder,
+                &world,
+                timing,
+            );
         } else {
             let native = self.external.as_mut().expect("checked above");
             native.run_output(external::WorldOutput {
@@ -687,6 +697,7 @@ fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Te
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: &config.view_formats,
+        texture_binding_view_dimension: None,
     })
 }
 

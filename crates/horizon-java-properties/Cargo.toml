@@ -9,6 +9,9 @@ description = "java.util.Properties load and store, and the JDK's date text, wit
 # No dependencies, and the test in src/lib.rs keeps it so: `horizon-server-files` and `horizon-mod-wasm` both read
 # Java-properties files, and the wasm runtime must not pull the engine's world, protocol or thread crates in for it.
 [dependencies]
+
+# The page's clock: std has none in a browser. Nothing is added to a desktop build.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 horizon-os = { path = "../horizon-os" }
 
 [lints]

@@ -386,8 +386,12 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 /// Milliseconds since the epoch, now.
 pub fn now_millis() -> i64 {
-    horizon_os::time::SystemTime::now()
-        .duration_since(horizon_os::time::UNIX_EPOCH)
+    #[cfg(target_arch = "wasm32")]
+    use horizon_os::time::{SystemTime, UNIX_EPOCH};
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -488,12 +492,17 @@ mod tests {
     fn the_crate_has_no_dependency_beyond_the_standard_library() {
         // `horizon-mod-wasm` links this crate, and its normal dependency closure must stay free of the
         // engine's world, protocol and thread crates: any entry in these tables would end that.
+        // The browser build's own table adds only `horizon-os`, for the page's clock.
         let manifest = include_str!("../Cargo.toml");
         let mut table = "";
         for line in manifest.lines().map(str::trim) {
             if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 table = name;
-            } else if table.contains("dependencies") && !line.is_empty() && !line.starts_with('#') {
+            } else if table.contains("dependencies")
+                && !table.contains("wasm32")
+                && !line.is_empty()
+                && !line.starts_with('#')
+            {
                 panic!("Cargo.toml lists a dependency in [{table}]: {line}");
             }
         }

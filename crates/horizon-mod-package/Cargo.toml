@@ -9,6 +9,7 @@ description = "Horizon's mod files: content mods, modpacks and the registry inde
 [dependencies]
 # The browser's files (OPFS) for a mod folder; std's own on native.
 horizon-os = { path = "../horizon-os" }
+horizon-mod-source = { path = "../horizon-mod-source", optional = true }
 horizon-mod-vocab = { path = "../horizon-mod-vocab" }
 horizon-mod-api-macros = { path = "../horizon-mod-api-macros" }
 horizon-core = { path = "../horizon-core" }
@@ -58,6 +59,7 @@ zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
 
 
 [features]
+scan = ["dep:horizon-mod-source"]
 runtime-process = ["dep:cap-std", "dep:cap-fs-ext", "dep:os_pipe", "dep:libc", "dep:windows-sys", "dep:getrandom", "dep:subtle", "dep:socket2", "dep:rustix"]
 prebuilt = ["dep:cap-std", "dep:tar", "dep:xz4rust"]
 # Directory junctions on Windows, for a mod content root's overlay (`junction`).

@@ -17,13 +17,13 @@ screen's Friends button).
 
 ## Build and run
 
-You need the prepared resources in `.local/horizon-client/26.3` (see the main
+You need the prepared resources in `.local/horizon-client/26.4.1` (see the main
 README's *Build from source*), and once:
 
 ```sh
 rustup target add wasm32-unknown-unknown
 rustup toolchain install nightly-2026-10-14 --component rust-src   # threads: std rebuilt with atomics
-cargo install wasm-bindgen-cli --version 0.2.129   # the version in Cargo.lock
+cargo install wasm-bindgen-cli --version 0.2.130   # the version in Cargo.lock
 # and binaryen (wasm-opt, for the release build) from your package manager: pacman -S binaryen, apt install binaryen, brew install binaryen
 ```
 
@@ -200,7 +200,7 @@ world `Test` in creative mode at start.
   `?args=--server%20host:port`.
 - **Eaglercraft servers**: an address that is a `ws://` or `wss://` URL
   (`servers::websocket_url`) is an EaglerXServer plugin in front of a proxy,
-  whose ViaVersion takes 26.3's protocol (777). The socket then goes a message
+  whose ViaVersion takes 26.4's protocol (779). The socket then goes a message
   at a time, and `horizon-protocol/src/eagler.rs` stands between it and the
   connection's byte stream. It reads the client's own handshake and login
   start, runs the plugin's login (Eagler protocol 5, which lifts the default

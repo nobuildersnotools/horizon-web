@@ -15,6 +15,9 @@ impl Options {
             o.control = o.control.map(horizon_os::env::absolute).transpose()?;
             o.resources = horizon_os::env::absolute(&o.resources)?;
             o.report = o.report.map(horizon_os::env::absolute).transpose()?;
+            if let Some(convert) = &mut o.convert {
+                convert.world = std::path::absolute(&convert.world)?;
+            }
         }
         // Refused here, before the account's file is used up or anything loads.
         if let Some(path) = &o.control {

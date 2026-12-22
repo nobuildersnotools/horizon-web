@@ -12,7 +12,7 @@ impl Game<'_> {
         &self,
     ) -> Option<std::sync::Arc<horizon_protocol::eagler::PauseMenu>> {
         self.remote.as_ref()?;
-        let address = self.server_address()?.to_ascii_lowercase();
+        let address = self.last_server.address()?.to_ascii_lowercase();
         if !address.starts_with("ws://") && !address.starts_with("wss://") {
             return None;
         }
