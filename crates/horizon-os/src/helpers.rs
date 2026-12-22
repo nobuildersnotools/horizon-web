@@ -7,14 +7,25 @@
 //! The page starts one with [`Helper::start`] and looks for its answers with
 //! [`Helper::take`]. What a helper does is registered by `main` with
 //! [`on_start`], before the page or a helper runs anything.
+//!
+//! A helper can also run a program that never ends by itself
+//! ([`Helper::start_program`], [`on_program`]): the world's server of single
+//! player. Its threads are green threads of its worker (fibers.rs), it and the
+//! page send each other messages when they like ([`post`], [`received`]), and
+//! what it writes to its files goes to the page, which keeps them.
 
-use std::{cell::RefCell, io, sync::Mutex};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    io,
+    sync::Mutex,
+};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(inline_js = r#"
 const helpers = new Map();
 let next = 1;
-export function horizon_helper_start(module, name, setup, files, root, prefixes, except) {
+export function horizon_helper_start(module, name, setup, files, root, prefixes, except, program) {
     const id = next++;
     // The page's held resources under these folders, copied: the helper reads
     // them once, and drops them. In one buffer: thousands of small ones took
@@ -22,7 +33,8 @@ export function horizon_helper_start(module, name, setup, files, root, prefixes,
     const all = files.map(([path, bytes]) => [path, bytes, bytes.length]);
     for (const [path, { bytes, size }] of globalThis.horizonHeld ?? []) {
         if (prefixes.some((p) => path.startsWith(p)) && !except.some((p) => path.startsWith(p))) {
-            all.push([`${root}/${path}`, bytes, size]);
+            // A saved file goes by its whole path, a resource by the one in its folder.
+            all.push([path.startsWith("/") ? path : `${root}/${path}`, bytes, size]);
         }
     }
     const held = new Uint8Array(all.reduce((sum, [, bytes]) => sum + bytes.length, 0));
@@ -35,12 +47,18 @@ export function horizon_helper_start(module, name, setup, files, root, prefixes,
     const inbox = [];
     const worker = new Worker(globalThis.horizonHelperScript, { name });
     worker.onmessage = ({ data }) => {
+        // Files the program wrote: the page's to keep (main.js).
+        if (data.saved) return globalThis.horizonProgramSaved?.(data.saved);
+        // What it asks of its sockets, which the page has (net.rs).
+        if (data.socket) return globalThis.horizonProgramSocket(worker, data);
         if (Array.isArray(data)) inbox.push(...data);
         else inbox.push(data);
+        globalThis.horizonFiberWake?.();
     };
     worker.onerror = (e) => inbox.push({ failed: String(e.message ?? e) });
     helpers.set(id, { worker, inbox });
-    worker.postMessage({ module, name, setup, held, index, glue: globalThis.horizonHelperGlue },
+    worker.postMessage({ module, name, setup, held, index, program, glue: globalThis.horizonHelperGlue,
+        helper: globalThis.horizonHelperText },
         [setup.buffer, held.buffer]);
     return id;
 }
@@ -53,11 +71,20 @@ export function horizon_helper_take(id) {
     return helpers.get(id).inbox.shift();
 }
 export function horizon_helper_stop(id) {
-    helpers.get(id).worker.terminate();
+    const { worker } = helpers.get(id);
+    worker.terminate();
+    globalThis.horizonProgramSocketsEnd?.(worker);
     helpers.delete(id);
 }
 export function horizon_helper_can_start() {
     return !!globalThis.horizonHelperScript;
+}
+export function horizon_program_post(bytes) {
+    const copy = bytes.slice();
+    self.postMessage([copy], [copy.buffer]);
+}
+export function horizon_program_save() {
+    globalThis.horizonProgramSave?.();
 }
 "#)]
 extern "C" {
@@ -69,11 +96,14 @@ extern "C" {
         root: &str,
         prefixes: &js_sys::Array,
         except: &js_sys::Array,
+        program: bool,
     ) -> u32;
     fn horizon_helper_send(id: u32, jobs: &[u8]);
     fn horizon_helper_take(id: u32) -> JsValue;
     fn horizon_helper_stop(id: u32);
     fn horizon_helper_can_start() -> bool;
+    fn horizon_program_post(bytes: &[u8]);
+    fn horizon_program_save();
 }
 
 /// Answers a helper's jobs.
@@ -86,6 +116,42 @@ static START: Mutex<Option<Start>> = Mutex::new(None);
 /// What a helper runs. Called from `main`, in the page and in each helper.
 pub fn on_start(start: Start) {
     *START.lock().unwrap_or_else(|e| e.into_inner()) = Some(start);
+}
+
+/// Runs the program named so with its setup, on a green thread of its helper.
+pub type Program = fn(name: &str, setup: Vec<u8>);
+
+static PROGRAM: Mutex<Option<Program>> = Mutex::new(None);
+
+/// What a helper started with [`Helper::start_program`] runs. Called from `main`.
+pub fn on_program(program: Program) {
+    *PROGRAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(program);
+}
+
+thread_local! {
+    static IS_PROGRAM: Cell<bool> = const { Cell::new(false) };
+    static RECEIVED: RefCell<VecDeque<Vec<u8>>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Whether this code runs in a program's helper: no page, no window, and green threads.
+pub fn in_program() -> bool {
+    IS_PROGRAM.with(Cell::get)
+}
+
+/// In a program: sends the page a message ([`Event::Answer`] there).
+pub fn post(bytes: &[u8]) {
+    horizon_program_post(bytes);
+}
+
+/// In a program: the next message the page sent, if one came.
+pub fn received() -> Option<Vec<u8>> {
+    RECEIVED.with(|r| r.borrow_mut().pop_front())
+}
+
+/// In a program: hands the page the files written so far now, before the next [`post`],
+/// instead of within two seconds.
+pub fn save_files() {
+    horizon_program_save();
 }
 
 /// How many cores the machine has, to tell how many helpers it can keep busy.
@@ -145,6 +211,29 @@ impl Helper {
         prefixes: &[&str],
         except: &[&str],
     ) -> io::Result<Self> {
+        Self::open(name, setup, files, prefixes, except, false)
+    }
+
+    /// Starts a helper that runs a program ([`on_program`]). Files are as for [`Helper::start`],
+    /// and a saved file the page holds goes by its whole path in `prefixes`. It keeps them all.
+    pub fn start_program(
+        name: &str,
+        setup: &[u8],
+        files: &[(String, Vec<u8>)],
+        prefixes: &[&str],
+        except: &[&str],
+    ) -> io::Result<Self> {
+        Self::open(name, setup, files, prefixes, except, true)
+    }
+
+    fn open(
+        name: &str,
+        setup: &[u8],
+        files: &[(String, Vec<u8>)],
+        prefixes: &[&str],
+        except: &[&str],
+        program: bool,
+    ) -> io::Result<Self> {
         if !available() {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -166,6 +255,7 @@ impl Helper {
             &crate::fs::held_root(),
             &strings(prefixes),
             &strings(except),
+            program,
         );
         Ok(Self { id })
     }
@@ -217,6 +307,26 @@ pub fn horizon_helper_begin(name: &str, setup: &[u8]) -> Result<(), JsValue> {
     let answer = start(name, setup).map_err(|e| JsValue::from_str(&e))?;
     ANSWER.with(|a| *a.borrow_mut() = Some(answer));
     Ok(())
+}
+
+/// Run by web/helper.js in a program's helper, once the module is up and its files are held.
+#[wasm_bindgen]
+pub fn horizon_program_begin(name: String, setup: Vec<u8>) -> Result<(), JsValue> {
+    IS_PROGRAM.with(|p| p.set(true));
+    crate::web::report_panics();
+    crate::net::install();
+    let program = *PROGRAM.lock().unwrap_or_else(|e| e.into_inner());
+    let program = program.ok_or_else(|| JsValue::from_str("this build has no such program"))?;
+    // The stack its server's nested functions may need, as the shared build gives them.
+    crate::fibers::spawn("program", 64 << 20, Box::new(move || program(&name, setup)))
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Run by web/helper.js in a program's helper for each message of the page's.
+#[wasm_bindgen]
+pub fn horizon_program_message(message: Vec<u8>) {
+    RECEIVED.with(|r| r.borrow_mut().push_back(message));
+    crate::fibers::wake();
 }
 
 /// Run by web/helper.js for each job.

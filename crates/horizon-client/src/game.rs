@@ -5375,8 +5375,6 @@ impl Game<'_> {
         if self.agent.hold_server {
             return Ok(());
         }
-        #[cfg(target_arch = "wasm32")]
-        self.poll_shared_world();
         self.abort_open_transactions();
         // A logical server has no window to lead and never follows another server.
         if !self.is_logical_server() {
@@ -12601,12 +12599,21 @@ fn hwnd(window: &Window) -> Option<isize> {
 
 pub use launch_api::{UsageError, exit_code};
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn world_server(setup: &[u8], start: fn()) {
+    integrated::page_server::program(setup, start);
+}
+
 pub(crate) fn run_with(
     options: Options,
     native: horizon_mod_package::runtime::Runtime,
     packages: horizon_mod_package::selection::StartupPackages,
 ) -> Result<()> {
     let mut options = Options::read(options)?;
+    #[cfg(target_arch = "wasm32")]
+    if horizon_os::helpers::in_program() {
+        integrated::page_server::take_options(&mut options);
+    }
     options.mods.native = Arc::new(native);
     options.mods.startup_packages = Some(Arc::new(packages));
     // `convert --server` takes the dedicated server's mod side but runs no server: no EULA or
@@ -12845,6 +12852,16 @@ pub(crate) fn run_with(
         &Progress::new(),
         &mut |_, _| {},
     )?;
+    #[cfg(target_arch = "wasm32")]
+    if horizon_os::helpers::in_program() {
+        options.resources = loaded.root.clone();
+        return integrated::page_server::run(
+            loaded.resources,
+            loaded.pack,
+            options,
+            early_settings,
+        );
+    }
     let gui = loaded.gui.ok_or("missing menu bundle")?;
     options.resources = loaded.root.clone();
     let audio = if !options.execution_role.is_client() || options.headless {

@@ -109,7 +109,7 @@ impl FightWriter {
         let thread = horizon_os::thread::Builder::new()
             .name("horizon-fight-writer".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
+                while let Ok(job) = horizon_os::sync::recv(&rx) {
                     let allow_commit = || {
                         if job
                             .fence
@@ -203,7 +203,7 @@ impl SharedLevelData {
         {
             return false;
         }
-        reply_rx.recv().unwrap_or(false)
+        horizon_os::sync::recv(&reply_rx).unwrap_or(false)
     }
 }
 

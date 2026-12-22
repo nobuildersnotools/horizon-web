@@ -15,6 +15,11 @@ impl Game<'_> {
         for _ in 0..steps {
             let started = Instant::now();
             self.poll_before_client_tick()?;
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.poll_shared_world();
+                self.poll_picked_pack()?;
+            }
             horizon_client::social::set_presence_status(self.presence_status());
             horizon_client::social::tick();
             // Minecraft.tick: every client tick, paused or not, in menus too.

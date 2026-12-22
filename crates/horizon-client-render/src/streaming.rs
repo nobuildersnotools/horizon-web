@@ -4900,6 +4900,8 @@ impl Streaming {
     fn receive(&mut self, timeout: horizon_os::time::Duration) -> Option<Done> {
         #[cfg(target_arch = "wasm32")]
         if !horizon_threads::jobs::pool().has_workers() {
+            // The world's server in a helper: its connection goes on while chunks are made.
+            horizon_os::fibers::yield_now();
             let deadline = horizon_os::time::Instant::now() + timeout;
             loop {
                 if let Some(done) = self.shared.done.try_recv() {

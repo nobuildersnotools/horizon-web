@@ -6,6 +6,16 @@ use super::Game;
 use horizon_client::text::Text;
 
 impl Game<'_> {
+    /// Adds the resource pack the player picked (Open Pack Folder).
+    pub(super) fn poll_picked_pack(&mut self) -> horizon_client::Result<()> {
+        if let Some(file) = super::packs::take_picked_pack() {
+            self.handle_option_events(vec![horizon_client::options_ui::Event::ImportPacks(vec![
+                file,
+            ])])?;
+        }
+        Ok(())
+    }
+
     /// The relay's answer to Open to LAN, in the chat.
     pub(super) fn poll_shared_world(&mut self) {
         let Some(news) = horizon_os::net::shared_world_news() else {

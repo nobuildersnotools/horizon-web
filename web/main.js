@@ -116,16 +116,26 @@ function idbOpen() {
 }
 
 // A path's record: { data, modified } for a file, { data: null } for a folder.
+// On a page without shared memory the page holds the worlds itself, outside the
+// module's memory, for the server's worker and to list them (hold).
 async function idbLoad(glue, db) {
     const files = db.transaction("files").objectStore("files");
     const [paths, records] = await Promise.all([idbRequest(files.getAllKeys()), idbRequest(files.getAll())]);
     // In key order: a folder before what it holds.
     paths.forEach((path, i) => {
         const { data, modified } = records[i];
-        if (data) glue.horizon_install_saved_file(path, data, modified);
+        if (data && holds(path)) hold(glue, path, data, modified);
+        else if (data) glue.horizon_install_saved_file(path, data, modified);
         else glue.horizon_install_saved_dir(path);
     });
     return records.filter((r) => r.data).length;
+}
+
+// Whether a saved file stays in the page's own memory: a world's.
+const holds = (path) => !!globalThis.horizonPrivate && path.startsWith("/saves/");
+function hold(glue, path, data, modified) {
+    globalThis.horizonHeld.set(path, { bytes: data, size: data.length });
+    glue.horizon_put_held(path, data.length, modified);
 }
 
 async function idbApply(db, path, kind, data) {
@@ -150,7 +160,9 @@ async function loadSaved(glue, dir, path) {
             files += await loadSaved(glue, handle, at);
         } else {
             const file = await handle.getFile();
-            glue.horizon_install_saved_file(at, new Uint8Array(await file.arrayBuffer()), file.lastModified);
+            const data = new Uint8Array(await file.arrayBuffer());
+            if (holds(at)) hold(glue, at, data, file.lastModified);
+            else glue.horizon_install_saved_file(at, data, file.lastModified);
             files += 1;
         }
     }
@@ -176,6 +188,20 @@ async function folder(root, parts, create) {
         }
     }
     return dir;
+}
+
+// The files the world's server wrote in its worker (helper.js): held here at
+// once, so the world is as it left it when it opens again, then stored.
+function programSaves(glue, root) {
+    globalThis.horizonProgramSaved = (changes) => {
+        for (const [path, kind, data] of changes) {
+            if (kind === "file") hold(glue, path, data, Date.now());
+            else glue.horizon_put_change(path, kind);
+        }
+        if (!root) return;
+        written.push(...changes);
+        saveChanges(glue, root);
+    };
 }
 
 async function apply(root, path, kind, data) {
@@ -213,9 +239,10 @@ async function apply(root, path, kind, data) {
 
 // Saves what the game changed since the last time, one batch at a time.
 let saving = null;
+const written = []; // by a program in a helper, already in place here
 function saveChanges(glue, root) {
     saving ??= (async () => {
-        for (const [path, kind, data] of glue.horizon_take_changes()) {
+        for (const [path, kind, data] of [...written.splice(0), ...glue.horizon_take_changes()]) {
             try {
                 await apply(root, path, kind, data);
             } catch (e) {
@@ -307,6 +334,7 @@ async function offline(files) {
     globalThis.horizonPrivate = true;
     const script = (text) => URL.createObjectURL(new Blob([text], { type: "text/javascript" }));
     globalThis.horizonHelperGlue = { text: files.glue };
+    globalThis.horizonHelperText = files.helper;
     globalThis.horizonHelperScript = script(files.helper);
     status.textContent = "Loading the game…";
     const boot = files.boot().then((b) => new Uint8Array(b));
@@ -410,6 +438,7 @@ async function main() {
     console.log(`Horizon: ${installed} files installed in ${Math.round(performance.now() - t0)} ms`);
 
     const root = await savedRoot();
+    programSaves(glue, root);
     if (root) {
         const t1 = performance.now();
         const saved = await loadSaved(glue, root, "");

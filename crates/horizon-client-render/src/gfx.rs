@@ -16580,7 +16580,7 @@ impl Renderer {
                     device: self.device.clone(),
                     config: self.config.clone(),
                 };
-                if request.background {
+                if request.background || cfg!(target_arch = "wasm32") {
                     if let Err(error) =
                         self.screenshot_readbacks
                             .start(reader, request, buffer, hdr_readback)

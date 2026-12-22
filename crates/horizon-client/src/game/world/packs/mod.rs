@@ -202,6 +202,27 @@ pub(super) fn save_pack_options(
     }
     packs::set_polytone_choices(all);
 }
+/// Asks for a resource pack: a page has no folder to open.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn pick_pack() {
+    horizon_os::web::pick_file("resource pack", ".zip,application/zip");
+}
+
+/// The pack the player picked since the last call, as a file.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn take_picked_pack() -> Option<PathBuf> {
+    let (name, zip) = horizon_os::web::take_picked_named("resource pack")?;
+    let dir = horizon_os::env::temp_dir();
+    let file = dir.join(name);
+    match horizon_os::fs::create_dir_all(&dir).and_then(|()| horizon_os::fs::write(&file, zip)) {
+        Ok(()) => Some(file),
+        Err(e) => {
+            log::warn!("Horizon: could not take the pack {}: {e}", file.display());
+            None
+        }
+    }
+}
+
 impl Game<'_> {
     pub(super) fn drop_pack_file(&mut self, path: &Path) {
         // `MouseHandler.onDrop` logs the input with the framerate tracker, so

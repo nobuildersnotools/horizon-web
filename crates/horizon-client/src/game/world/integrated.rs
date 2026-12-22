@@ -41,6 +41,9 @@ pub(super) mod capture;
 
 #[path = "integrated/export_clock.rs"]
 mod export_clock;
+#[cfg(target_arch = "wasm32")]
+#[path = "integrated/page_server.rs"]
+pub(super) mod page_server;
 pub(super) use export_clock::ExportLockstep;
 
 /// How long the window waits for the server thread to answer a `call`.
@@ -239,6 +242,21 @@ impl Drop for Finished {
 /// Work the window hands its server thread (`MinecraftServer.execute`).
 type Task = Box<dyn FnOnce(&mut Game<'_>) + Send>;
 
+/// Turns Horizon's `/pregen` on or off in the server's command tree.
+fn queue_pregen(tasks: &Sender<Task>, enabled: bool) {
+    let _ = tasks.send(Box::new(move |g| {
+        use horizon_client::command::vanilla;
+        if g.ui.dispatcher.0.find("pregen").is_some() != enabled {
+            vanilla::set_horizon_commands(enabled);
+            g.ui.dispatcher = super::chat::SessionDispatcher(std::sync::Arc::new(
+                vanilla::session_dispatcher(&g.level.rule_registry, &g.level.enabled_features),
+            ));
+            g.restore_native_commands();
+            g.resend_commands_filtered();
+        }
+    }));
+}
+
 type FarSource = Arc<dyn horizon_client::streaming::LodSource>;
 
 /// A single lookup for this visit to a level. A busy server may answer
@@ -295,8 +313,41 @@ pub(super) struct Integrated {
     pub world_name: String,
     pub save_folder: String,
     pub rule_registry: Arc<horizon_client::gamerules::RuleRegistry>,
+    /// The server is in a worker that shares no memory with this window (`page_server`).
+    #[cfg(target_arch = "wasm32")]
+    elsewhere: Option<page_server::Elsewhere>,
 }
 impl Integrated {
+    /// What the World Options screen shows of the server; `None` once it has stopped.
+    pub(super) fn options(&self) -> Option<ServerOptions> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(server) = &self.elsewhere {
+            return server.options();
+        }
+        self.call(|g| g.server_options())
+    }
+    /// Whether the server runs in a worker with a memory of its own (`page_server`), which
+    /// answers later.
+    pub(super) fn is_elsewhere(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return self.elsewhere.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        false
+    }
+    /// Has the server take the World Options screen's changes.
+    pub(super) fn apply_options(
+        &self,
+        before: super::lan_screen::Snapshot,
+        wanted: super::lan_screen::Snapshot,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(server) = &self.elsewhere {
+            server.ask(page_server::Ask::WorldOptions(before, wanted));
+            return;
+        }
+        self.call(move |g| g.apply_world_options(&before, &wanted));
+    }
+
     /// If the server thread bumped `lod_evict_epoch` since the last acknowledgement,
     /// returns the target epoch for the window to clear and acknowledge.
     pub(super) fn pending_lod_eviction(&self) -> Option<u64> {
@@ -344,17 +395,12 @@ impl Integrated {
     /// Queue every change, even if the currently published tree still has the requested state:
     /// an earlier update may be waiting for a busy server thread.
     fn queue_pregen_option(&self, enabled: bool) {
-        let _ = self.tasks.send(Box::new(move |g| {
-            use horizon_client::command::vanilla;
-            if g.ui.dispatcher.0.find("pregen").is_some() != enabled {
-                vanilla::set_horizon_commands(enabled);
-                g.ui.dispatcher = super::chat::SessionDispatcher(std::sync::Arc::new(
-                    vanilla::session_dispatcher(&g.level.rule_registry, &g.level.enabled_features),
-                ));
-                g.restore_native_commands();
-                g.resend_commands_filtered();
-            }
-        }));
+        #[cfg(target_arch = "wasm32")]
+        if let Some(server) = &self.elsewhere {
+            server.ask(page_server::Ask::Pregen(enabled));
+            return;
+        }
+        queue_pregen(&self.tasks, enabled);
     }
     /// The generator of the server's level in `dimension`, once it has run.
     pub fn terrain(
@@ -788,6 +834,32 @@ impl Game<'_> {
         // (game.rs, each frame).
         self.apply_pvp_legacy_rules();
         let (ready_tx, ready) = channel();
+        #[cfg(target_arch = "wasm32")]
+        if !horizon_os::workers::shares_memory() {
+            // The worker reads the settings from their files.
+            self.settings.save(&Game::options_path());
+            let (thread, elsewhere) =
+                page_server::start(&launch, &options, flags.clone(), ready_tx)?;
+            // Closures can't reach it: none is ever taken.
+            let (tasks, _) = channel();
+            self.integrated_starting = Some(Starting {
+                handle: Integrated {
+                    emergency_save: None,
+                    flags,
+                    thread: Some(thread),
+                    tasks,
+                    world_name: String::new(),
+                    save_folder: folder.to_owned(),
+                    rule_registry,
+                    elsewhere: Some(elsewhere),
+                },
+                ready,
+                player,
+                folder: folder.to_owned(),
+                new_world,
+            });
+            return Ok(());
+        }
         let (tasks, server_tasks) = channel();
         let server_flags = flags.clone();
         let run_server = move |_: &()| {
@@ -842,6 +914,8 @@ impl Game<'_> {
             world_name: String::new(),
             save_folder: folder.to_owned(),
             rule_registry,
+            #[cfg(target_arch = "wasm32")]
+            elsewhere: None,
         };
         self.integrated_starting = Some(Starting {
             handle,
@@ -918,7 +992,6 @@ impl Game<'_> {
         }
         // IntegratedServer.getWorldScreenshotFile: the client grabs the frame
         // the Select World list shows, and needs the save folder for it.
-        #[cfg(not(target_arch = "wasm32"))]
         {
             self.world_icon = Some(super::WorldIcon {
                 path: horizon_os::env::current_dir()?
@@ -1383,7 +1456,7 @@ impl Game<'_> {
 }
 
 /// What the world options screen shows of an integrated server.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ServerOptions {
     pub default_mode: i32,
     /// The owner's own game mode.

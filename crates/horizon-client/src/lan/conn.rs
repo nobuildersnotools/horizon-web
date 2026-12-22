@@ -154,11 +154,13 @@ impl ConfigurationWatch {
                         }
                         Some(at) => {
                             let left = at.saturating_duration_since(Instant::now());
-                            wake.wait_timeout(s, left)
-                                .unwrap_or_else(|e| e.into_inner())
-                                .0
+                            horizon_os::sync::wait_timeout_while(state, wake, s, left, |s| {
+                                !s.done && s.deadline == Some(at)
+                            })
+                            .0
                         }
-                        None => wake.wait(s).unwrap_or_else(|e| e.into_inner()),
+                        None => horizon_os::sync::wait(state, wake, s)
+                            .unwrap_or_else(|e| e.into_inner()),
                     };
                 }
             })
@@ -3276,23 +3278,27 @@ fn wait_alive_unbounded<T>(
         horizon_os::thread::scope(|scope| {
             let (stop, stopped) = channel::<()>();
             let keep_writer = &writer;
-            scope.spawn(move || {
-                let start = Instant::now();
-                while horizon_os::sync::recv_timeout(&stopped, KEEP_ALIVE_EVERY)
-                    == Err(RecvTimeoutError::Timeout)
-                {
-                    let id = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
-                    let keep_alive = cfg::Clientbound::KeepAlive(cfg::KeepAlive { id });
-                    if keep_writer
-                        .lock()
-                        .unwrap()
-                        .send(&keep_alive.encode())
-                        .is_err()
+            // A scope's threads run in place in the browser: this one would never end, and the
+            // page's own player needs no keep-alive.
+            if cfg!(not(target_arch = "wasm32")) {
+                scope.spawn(move || {
+                    let start = Instant::now();
+                    while horizon_os::sync::recv_timeout(&stopped, KEEP_ALIVE_EVERY)
+                        == Err(RecvTimeoutError::Timeout)
                     {
-                        break;
+                        let id = i64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+                        let keep_alive = cfg::Clientbound::KeepAlive(cfg::KeepAlive { id });
+                        if keep_writer
+                            .lock()
+                            .unwrap()
+                            .send(&keep_alive.encode())
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            });
+                });
+            }
             let result = loop {
                 let (id, payload) = match connection.reader.recv() {
                     Ok(packet) => packet,

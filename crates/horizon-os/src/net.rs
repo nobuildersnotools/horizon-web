@@ -31,7 +31,31 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(inline_js = r#"
 const sockets = new Map();
-let onEvent = null, take = null, onListen = null;
+let gameEvent = null, take = null, gameListen = null;
+// A program's sockets (helpers.rs): its worker has no WebRTC, so the page opens them and passes
+// what happens on. Each goes by an object of its own here, `{ worker, id }`, not by a number.
+const programs = new Map();
+let nextTheirs = 2 ** 31;
+const theirs = (id) => typeof id === "object";
+function theirSocket(worker, id) {
+    if (!programs.has(worker)) programs.set(worker, new Map());
+    const ids = programs.get(worker);
+    if (!ids.has(id)) ids.set(id, { worker, id, waiting: [] });
+    return ids.get(id);
+}
+function onEvent(id, kind, data, reason) {
+    if (!theirs(id)) return gameEvent(id, kind, data, reason);
+    if (kind === 2) programs.get(id.worker)?.delete(id.id);
+    id.worker.postMessage({ socketEvent: [id.id, kind, data, reason] }, data ? [data.buffer] : []);
+}
+// The socket of a player who joined (kind 1).
+function onListen(lid, kind, text) {
+    if (!theirs(lid)) return gameListen(lid, kind, text, 0);
+    const socket = kind === 1 ? theirSocket(lid.worker, nextTheirs++) : null;
+    lid.worker.postMessage({ listenEvent: [lid.id, kind, text, socket?.id ?? 0] });
+    return socket;
+}
+const unsent = (id) => (theirs(id) ? id.waiting.splice(0) : take(id));
 function open(id, url, host, port, code, relays) {
     if (code) return joinShared(id, code, relays);
     if (!url) {
@@ -68,7 +92,7 @@ function open(id, url, host, port, code, relays) {
 function flush(id) {
     const socket = sockets.get(id);
     if (socket && socket.ready()) {
-        for (const data of take(id)) socket.send(data);
+        for (const data of unsent(id)) socket.send(data);
     }
 }
 function close(id) {
@@ -328,9 +352,27 @@ function onPage(data) {
     } else close(data.id);
 }
 export function horizon_socket_install(events, taker, listening) {
-    onEvent = events;
+    gameEvent = events;
     take = taker;
-    onListen = listening;
+    gameListen = listening;
+    // In a program's worker: what the page says of its sockets (helper.js).
+    globalThis.horizonSocketEvent = ({ socketEvent, listenEvent }) => {
+        if (socketEvent) gameEvent(...socketEvent);
+        else gameListen(...listenEvent);
+    };
+    // On the page: what a program asks, and its worker's end.
+    globalThis.horizonProgramSocket = (worker, data) => {
+        const id = theirSocket(worker, data.id);
+        if (data.messages) id.waiting.push(...data.messages);
+        onPage({ ...data, id });
+        if (data.socket === "close" || data.socket === "unlisten") programs.get(worker).delete(data.id);
+    };
+    globalThis.horizonProgramSocketsEnd = (worker) => {
+        for (const id of programs.get(worker)?.values() ?? []) {
+            onPage({ socket: listeners.has(id) ? "unlisten" : "close", id });
+        }
+        programs.delete(worker);
+    };
     // What workers ask of the page arrives at the worker objects the page
     // made (workers.rs), which hand it here.
     globalThis.horizonSocket = onPage;
@@ -364,8 +406,10 @@ export function horizon_http_get_take(id) {
     return body;
 }
 export function horizon_socket_ask(data) {
-    if (typeof window === "undefined") self.postMessage(data);
-    else onPage(data);
+    if (typeof window !== "undefined") return onPage(data);
+    // The page can't look into a program's memory for what it sends.
+    if (globalThis.horizonPrivate && data.socket === "flush") data.messages = take(data.id);
+    self.postMessage(data);
 }
 "#)]
 extern "C" {
@@ -489,8 +533,8 @@ pub(crate) fn install() {
         }
         messages.into()
     });
-    let listening = Closure::<dyn FnMut(u32, u32, String) -> u32>::new(
-        |lid: u32, kind: u32, text: String| -> u32 {
+    let listening = Closure::<dyn FnMut(u32, u32, String, u32) -> u32>::new(
+        |lid: u32, kind: u32, text: String, given: u32| -> u32 {
             let Some(listener) = crate::sync::lock(listeners())
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&lid)
@@ -506,7 +550,8 @@ pub(crate) fn install() {
                 }
                 // A player's channel opened: a socket for the host to accept.
                 1 => {
-                    let id = next_id();
+                    // The page numbers a program's.
+                    let id = if given == 0 { next_id() } else { given };
                     let shared = Arc::new(Shared::default());
                     crate::sync::lock(&shared.state)
                         .unwrap_or_else(|e| e.into_inner())
@@ -515,6 +560,7 @@ pub(crate) fn install() {
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(id, shared.clone());
                     state.accepted.push_back((id, shared));
+                    crate::fibers::wake();
                     return id;
                 }
                 _ => {
@@ -786,6 +832,11 @@ pub fn shared_world_news() -> Option<Result<String, String>> {
     crate::sync::lock(&NEWS)
         .unwrap_or_else(|e| e.into_inner())
         .take()
+}
+
+/// Passes on a program's [`shared_world_news`] to the window's.
+pub fn tell_shared_world_news(news: Result<String, String>) {
+    *crate::sync::lock(&NEWS).unwrap_or_else(|e| e.into_inner()) = Some(news);
 }
 
 /// A world shared through a relay, accepting the players who join it with

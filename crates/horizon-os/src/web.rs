@@ -341,6 +341,19 @@ pub fn horizon_install_saved_dir(path: &str) {
     crate::fs::install_saved_dir(path);
 }
 
+/// A saved file whose bytes the page holds (`globalThis.horizonHeld`) by its whole path.
+#[wasm_bindgen]
+pub fn horizon_put_held(path: &str, size: f64, modified: f64) {
+    crate::fs::put_held(path, size as u64, modified);
+}
+
+/// What a program in a helper did to a saved path: `kind` as [`horizon_take_changes`] says it,
+/// other than `"file"`.
+#[wasm_bindgen]
+pub fn horizon_put_change(path: &str, kind: &str) {
+    crate::fs::put_change(path, kind != "gone", kind == "cleardir");
+}
+
 /// The player's files changed since the last call, for the page to save:
 /// `[path, "file", bytes]`, `[path, "dir" | "cleardir"]` (emptied first) or
 /// `[path, "gone"]`, parents before children.

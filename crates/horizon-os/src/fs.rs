@@ -103,6 +103,13 @@ export function horizon_held_list() {
 export function horizon_held_file(path) {
     return globalThis.horizonHeld?.get(path)?.bytes;
 }
+// A saved file the game changed or removed: what the page held of it is old.
+export function horizon_held_drop(path, folder) {
+    const held = globalThis.horizonHeld;
+    if (!held?.size) return;
+    held.delete(path);
+    if (folder) for (const key of held.keys()) if (key.startsWith(`${path}/`)) held.delete(key);
+}
 export function horizon_fetch_sync(url) {
     const xhr = new XMLHttpRequest();
     xhr.open("GET", url, false);
@@ -121,6 +128,7 @@ export function horizon_fetch_sync(url) {
         fn horizon_fetch_sync(url: &str) -> Option<Vec<u8>>;
         fn horizon_held_list() -> js_sys::Array;
         fn horizon_held_file(path: &str) -> Option<Vec<u8>>;
+        fn horizon_held_drop(path: &str, folder: bool);
     }
 
     /// The folder the page's held files are under ([`install_held`]).
@@ -147,6 +155,7 @@ export function horizon_fetch_sync(url) {
         /// from there each time, and kept here only once it is opened.
         Held {
             len: u64,
+            modified: SystemTime,
         },
     }
 
@@ -190,12 +199,12 @@ export function horizon_fetch_sync(url) {
     /// The bytes of a held file, as the page holds them.
     fn held_stored(key: &str) -> io::Result<Vec<u8>> {
         let root = crate::sync::lock(&HELD).unwrap_or_else(|e| e.into_inner());
-        let rel = key.strip_prefix(&**root).unwrap_or(key);
-        let rel = if root.is_empty() {
-            rel
-        } else {
-            rel.trim_start_matches('/')
-        };
+        // A resource by its path in their folder, a saved file by its whole path.
+        let rel = key
+            .strip_prefix(&**root)
+            .filter(|_| !root.is_empty())
+            .and_then(|rel| rel.strip_prefix('/'))
+            .unwrap_or(key);
         horizon_held_file(rel).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("{key}: no longer held"))
         })
@@ -234,7 +243,8 @@ export function horizon_fetch_sync(url) {
             let len = list.get(i + 1).as_f64().unwrap_or(0.0) as u64;
             let k = key(&Path::new(&root).join(path));
             if !vfs.nodes.contains_key(&k) {
-                vfs.put(k, Node::Held { len });
+                let modified = SystemTime::UNIX_EPOCH;
+                vfs.put(k, Node::Held { len, modified });
             }
         }
         list.length() as usize / 2
@@ -261,6 +271,7 @@ export function horizon_fetch_sync(url) {
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.starts_with(&prefix))
             .filter_map(|(k, node)| match node {
+                // What a program must see as it is here, over what the page holds.
                 Node::File { data, .. } => Some((k.clone(), data.clone())),
                 _ => None,
             })
@@ -381,6 +392,7 @@ export function horizon_fetch_sync(url) {
             if !persisted(key) {
                 return;
             }
+            horizon_held_drop(key, clear);
             match self.dirty.get_mut(key) {
                 Some(c) => *c |= clear,
                 None => {
@@ -431,9 +443,8 @@ export function horizon_fetch_sync(url) {
                         },
                     );
                 }
-                Some(&Node::Held { len }) => {
+                Some(&Node::Held { len, modified }) => {
                     let data = held(key, len)?;
-                    let modified = SystemTime::UNIX_EPOCH;
                     self.nodes
                         .insert(key.to_owned(), Node::File { data, modified });
                 }
@@ -564,6 +575,30 @@ export function horizon_fetch_sync(url) {
         vfs().put(key(Path::new(path)), Node::File { data, modified });
     }
 
+    /// A saved file whose bytes the page holds by its whole path: from its storage, or written
+    /// by a program in a helper. What was here of it goes.
+    pub fn put_held(path: &str, len: u64, modified_ms: f64) {
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_millis(modified_ms.max(0.0) as u64);
+        let k = key(Path::new(path));
+        let mut vfs = vfs();
+        vfs.dirty.remove(&k);
+        vfs.put(k, Node::Held { len, modified });
+    }
+
+    /// A saved path a program in a helper removed, or a folder it emptied (`clear`) or made.
+    pub fn put_change(path: &str, dir: bool, clear: bool) {
+        let k = key(Path::new(path));
+        let mut vfs = vfs();
+        if clear || !dir {
+            let prefix = format!("{k}/");
+            vfs.nodes.retain(|n, _| n != &k && !n.starts_with(&prefix));
+            horizon_held_drop(&k, true);
+        }
+        if dir {
+            vfs.mkdirs(&k);
+        }
+    }
+
     /// A folder the page saved in the browser's storage, back in place.
     pub fn install_saved_dir(path: &str) {
         vfs().mkdirs(&key(Path::new(path)));
@@ -576,13 +611,15 @@ export function horizon_fetch_sync(url) {
         let dirty = std::mem::take(&mut vfs.dirty);
         dirty
             .into_iter()
-            .map(|(key, clear)| {
+            .filter_map(|(key, clear)| {
                 let change = match vfs.nodes.get(&key) {
                     Some(Node::File { data, .. }) => Change::File(data.clone()),
                     Some(Node::Dir) => Change::Dir { clear },
-                    Some(Node::Remote { .. } | Node::Held { .. }) | None => Change::Gone,
+                    // The page put it there itself ([`put_held`]), and keeps it.
+                    Some(Node::Held { .. }) => return None,
+                    Some(Node::Remote { .. }) | None => Change::Gone,
                 };
-                (key, change)
+                Some((key, change))
             })
             .collect()
     }
@@ -607,7 +644,7 @@ export function horizon_fetch_sync(url) {
         let k = key(path);
         prefetch(&k);
         let mut vfs = vfs();
-        if let Some(&Node::Held { len }) = vfs.nodes.get(&k) {
+        if let Some(&Node::Held { len, .. }) = vfs.nodes.get(&k) {
             return held(&k, len);
         }
         vfs.data(&k, path).cloned()
@@ -731,6 +768,7 @@ export function horizon_fetch_sync(url) {
         let prefix = format!("{k}/");
         vfs.nodes.retain(|n, _| n != &k && !n.starts_with(&prefix));
         vfs.touch(&k, false);
+        horizon_held_drop(&k, true);
         Ok(())
     }
 
@@ -749,6 +787,18 @@ export function horizon_fetch_sync(url) {
             return Err(not_found(from));
         }
         let prefix = format!("{fk}/");
+        // What the page holds goes by its old name there.
+        let held: Vec<String> = vfs
+            .nodes
+            .iter()
+            .filter(|(k, n)| {
+                matches!(n, Node::Held { .. }) && (**k == fk || k.starts_with(&prefix))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in held {
+            vfs.data(&k, Path::new(&k))?;
+        }
         let moved: Vec<(String, Node)> = vfs
             .nodes
             .iter()
@@ -760,6 +810,7 @@ export function horizon_fetch_sync(url) {
         vfs.nodes
             .retain(|k, _| *k != tk && !k.starts_with(&tprefix));
         vfs.touch(&fk, false);
+        horizon_held_drop(&fk, true);
         vfs.touch(&tk, true);
         for (k, n) in moved {
             vfs.touch(&k, false);
@@ -804,7 +855,12 @@ export function horizon_fetch_sync(url) {
                 len: data.len() as u64,
                 modified: *modified,
             }),
-            Some(Node::Remote { len, .. } | Node::Held { len }) => Ok(Metadata {
+            Some(&Node::Held { len, modified }) => Ok(Metadata {
+                dir: false,
+                len,
+                modified,
+            }),
+            Some(Node::Remote { len, .. }) => Ok(Metadata {
                 dir: false,
                 len: *len,
                 modified: SystemTime::UNIX_EPOCH,

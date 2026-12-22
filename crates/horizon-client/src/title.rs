@@ -29,6 +29,8 @@ mod edit_world;
 mod experiments;
 mod flat;
 mod graphics_api;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+mod import_world;
 mod missing_biome_regions;
 mod missing_mods;
 mod onboarding;
@@ -1543,7 +1545,7 @@ impl Title {
     /// Vanilla bypasses the selector when there are no saves.
     /// A main-page button pressed from a mod's own title screen
     /// (`native_open`), as its click would: 1 Singleplayer, 2 Quit, 3
-    /// Options, 4 Multiplayer, 6 Language, 7 Accessibility, 8 Edit Profile.
+    /// Options, 4 Multiplayer, 5 Friends, 6 Language, 7 Accessibility, 8 Edit Profile.
     pub fn press_main(&mut self, id: u8) -> Action {
         self.mode = Mode::Main;
         self.focused_button = None;
@@ -1562,6 +1564,12 @@ impl Title {
                 };
                 Action::None
             }
+            5 => {
+                self.set_mode(
+                    crate::multiplayer::title_entry().map_or(Mode::Main, Mode::Multiplayer),
+                );
+                Action::None
+            }
             6 => Action::Language,
             7 => Action::Accessibility,
             8 => {
@@ -1576,9 +1584,11 @@ impl Title {
         self.search_focused = true;
         self.scroll.set(crate::ui::Scroll::default());
         let worlds = list_worlds(&self.saves);
-        self.create_return_to_main = worlds.is_empty();
+        // The browser's list has a button to import one, so it opens empty too.
+        let create = worlds.is_empty() && cfg!(not(target_arch = "wasm32"));
+        self.create_return_to_main = create;
         self.create_recreated = false;
-        self.set_mode(if worlds.is_empty() {
+        self.set_mode(if create {
             self.new_world()
         } else {
             Mode::Select {
@@ -1688,7 +1698,7 @@ impl Title {
     fn return_to_list(&mut self, folder: Option<&str>) {
         let worlds = list_worlds(&self.saves);
         *self.recent.borrow_mut() = None;
-        if worlds.is_empty() {
+        if worlds.is_empty() && cfg!(not(target_arch = "wasm32")) {
             self.create_return_to_main = true;
             self.create_recreated = false;
             self.set_mode(self.new_world());
@@ -3626,6 +3636,11 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                         });
                     }
                 }
+                Action::None
+            }
+            #[cfg(target_arch = "wasm32")]
+            (Mode::Select { .. }, Some(import_world::BUTTON)) => {
+                Self::pick_import();
                 Action::None
             }
             (Mode::Select { .. }, Some(12)) => {

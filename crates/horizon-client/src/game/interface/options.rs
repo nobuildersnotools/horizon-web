@@ -640,6 +640,9 @@ impl Game<'_> {
                 Event::OpenPackFolder => {
                     let dir = super::packs::packs_dir();
                     let _ = horizon_os::fs::create_dir_all(&dir);
+                    #[cfg(target_arch = "wasm32")]
+                    super::packs::pick_pack();
+                    #[cfg(not(target_arch = "wasm32"))]
                     super::packs::open_folder(&dir);
                 }
                 Event::ImportPacks(paths) => {

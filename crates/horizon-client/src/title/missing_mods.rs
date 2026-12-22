@@ -357,6 +357,8 @@ impl Title {
         self.poll_onboarding(horizon_os::time::Instant::now());
         // Edit Profile's imported pictures come in on the same frames.
         self.poll_profile_file();
+        #[cfg(target_arch = "wasm32")]
+        self.poll_import();
         self.poll_account();
         self.poll_optimize();
         if !self.backup_shown.get() {

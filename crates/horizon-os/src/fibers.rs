@@ -95,6 +95,8 @@ export function horizon_fiber_wake() {
         resume();
     }
 }
+// A helper's message came (helpers.rs).
+globalThis.horizonFiberWake = horizon_fiber_wake;
 
 export function horizon_fiber_supported() {
     return typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
@@ -113,7 +115,9 @@ export function horizon_fiber_start(exports, id, top, name) {
             sp.value = base;
             running = 0;
             fibers.delete(id);
-            if (e !== undefined) console.error(`Horizon: green thread ${name} failed: ${e?.stack ?? e}`);
+            if (e === undefined) return;
+            console.error(`Horizon: green thread ${name} failed: ${e?.stack ?? e}`);
+            globalThis.horizonProgramFailed?.(`${name}: ${e}`);
         };
         // Its promise settles in a task of its own, when the page's stack is at rest.
         entry(id).then(() => ended(), ended);
@@ -131,6 +135,10 @@ extern "C" {
 
 pub(crate) type Main = Box<dyn FnOnce() + Send>;
 
+/// A thread started without a name (a world's backup): whoever starts one so counts on it, and
+/// panics when it fails.
+pub(crate) const UNNAMED: &str = "unnamed thread";
+
 /// The threads that run as green threads, by the start of their name: those
 /// whose waits all go through horizon-os, which gives the page back. std's
 /// own waits (`recv()`, `Condvar::wait`, `park`) can't: the browser traps
@@ -143,15 +151,45 @@ const GREEN: &[&str] = &[
     // The game's resources, read behind the loading screen, and read again
     // when the packs change.
     "resource-loader",
+    "pack-reload",
+    // What Create New World describes, when packs change it.
+    "world-creation",
+    "Worldgen loader",
+    "horizon-advancements",
     // Decodes one sound at a time, on the page.
     "sound",
     "skin-download",
+    // Encodes a screenshot or a world's icon.
+    "Screenshot writer",
     // Written for the next start, which then skips the game's largest table.
     "block-facts-snapshot",
     // Each server's status in the multiplayer list.
     "horizon-ping",
+    UNNAMED,
+    // Carries what the world's server says, in a helper of its own.
+    "horizon-server-bridge",
     // A mod's own connection, waiting only through horizon-os as they do.
     "mod-net",
+];
+
+/// The threads of a program in a helper of its own (`crate::helpers`), besides [`GREEN`]:
+/// the world's server of single player, whose threads wait the same way.
+const PROGRAM: &[&str] = &[
+    "program",
+    "Server thread",
+    // What the server's own player says, and its answers.
+    "horizon-local-conn",
+    // The world shared: who joins, each of them, and the limit on their joining.
+    "horizon-lan-accept",
+    "horizon-lan-conn",
+    "horizon-configuration-watch",
+    // Opens the world while the server's own game is built, and what it reads.
+    "World initialization",
+    "Loot preload",
+    "Server data preload",
+    // Write the world's chunks, and its dragon fight.
+    "horizon-region-writer",
+    "horizon-fight-writer",
 ];
 
 struct Fiber {
@@ -184,12 +222,12 @@ fn suspend(ms: f64, wakes: bool) {
 
 /// Gives the page back for about `ms`, or until [`wake`]: for a caller that
 /// looks again whether what it waits for has come. On a green thread only.
-pub(crate) fn pause(ms: f64) {
+pub fn pause(ms: f64) {
     suspend(ms, true);
 }
 
 /// Has the green threads that wait look again now.
-pub(crate) fn wake() {
+pub fn wake() {
     horizon_fiber_wake();
 }
 
@@ -218,7 +256,8 @@ pub fn horizon_fiber_entry(id: u32) {
 
 /// Starts `main` as a green thread, if `name` is one that can be.
 pub(crate) fn spawn(name: &str, stack: usize, main: Main) -> io::Result<()> {
-    if !GREEN.iter().any(|green| name.starts_with(green)) {
+    let starts = |names: &[&str]| names.iter().any(|green| name.starts_with(green));
+    if !starts(GREEN) && !(crate::helpers::in_program() && starts(PROGRAM)) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("this page has no thread for {name}: it can't share memory"),

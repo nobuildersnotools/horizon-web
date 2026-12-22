@@ -18,7 +18,7 @@ const PLAYER_CHUNKS: usize = 49;
 const PREPARE_WEIGHT: usize = 10;
 
 /// `ChunkStatus`, as far as the chunk status map tells them apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Status {
     Empty,
     StructureStarts,
@@ -320,7 +320,29 @@ pub struct ServerLoadView {
     /// `statusView.get(x, z)` for x and z in `0..=2 * STATUS_RADIUS`.
     cells: std::sync::Mutex<Vec<Option<Status>>>,
 }
+/// What a [`ServerLoadView`] shows, for a window whose server shares no memory with it.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ServerLoad {
+    has_progress: bool,
+    progress: f32,
+    cells: Vec<Option<Status>>,
+}
 impl ServerLoadView {
+    /// What the view shows now.
+    pub fn get(&self) -> ServerLoad {
+        ServerLoad {
+            has_progress: self.has_progress(),
+            progress: self.server_progress(),
+            cells: Self::lock(&self.cells).clone(),
+        }
+    }
+    /// Shows what another view showed.
+    pub fn set(&self, load: ServerLoad) {
+        Self::lock(&self.tracker).progress = load.progress;
+        self.has_progress
+            .store(load.has_progress, std::sync::atomic::Ordering::Relaxed);
+        self.set_status(load.cells);
+    }
     /// `LevelLoadListener.start`.
     pub fn start(&self, stage: Stage, total_chunks: usize) {
         // `LoggingLevelLoadListener.start` announces the global-spawn stage

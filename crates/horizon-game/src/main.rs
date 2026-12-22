@@ -13,6 +13,10 @@ fn main() {
         horizon_os::web::on_start(start);
         // A page that can't share its memory meshes in workers that run this same module.
         horizon_os::helpers::on_start(horizon_client::streaming::mesh_helpers::start);
+        // And runs single player's server in one.
+        horizon_os::helpers::on_program(|_, setup| {
+            horizon_client::entry::world_server(&setup, start);
+        });
     }
     #[cfg(not(target_arch = "wasm32"))]
     start();

@@ -57,6 +57,8 @@ impl Game<'_> {
                 "quit" => 2,
                 "options" => 3,
                 "multiplayer" => 4,
+                // Join a Friend, or a shared world by its code in the browser.
+                "friends" if horizon_client::multiplayer::has_title_entry() => 5,
                 "language" => 6,
                 "accessibility" => 7,
                 "profile" => 8,

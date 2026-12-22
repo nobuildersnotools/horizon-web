@@ -79,7 +79,7 @@ def folder(out: Path) -> None:
     print(f"{site}: {size / 1e6:.0f} MB ({count} files fetched when read)")
 
 
-def offline_archive(sounds: str) -> bytes:
+def offline_archive(sounds: str, languages: str) -> bytes:
     """The resources the one file holds, without what a page never reads, for main.js's
     `unpack`: each deflated alone, so the page keeps them packed until the game reads one."""
     index, data = [], []
@@ -100,6 +100,11 @@ def offline_archive(sounds: str) -> bytes:
     for line in (DIST / "fs/manifest.txt").read_text().splitlines():
         rel = line.split("\t")[0]
         music = rel.startswith((SOUNDS + "music/", SOUNDS + "records/"))
+        # What single player's server makes its worlds from.
+        if rel.startswith(("worldgen/", "biome-parameters")):
+            add(rel, (DIST / "fs/res" / rel).read_bytes())
+        if rel.startswith("assets/minecraft/lang/") and languages == "all":
+            add(rel, (DIST / "fs/res" / rel).read_bytes())
         if rel.startswith(SOUNDS) and (sounds == "all" or sounds == "effects" and not music):
             add(rel, (DIST / "fs/res" / rel).read_bytes())
     head = "\n".join(index).encode()
@@ -121,7 +126,7 @@ def inlined_glue() -> str:
     return glue
 
 
-def offline(out: Path, sounds: str) -> None:
+def offline(out: Path, sounds: str, languages: str) -> None:
     def block(name: str, data: bytes) -> str:
         return f'<script type="application/octet-stream" id="{name}">{base64.b64encode(data).decode()}</script>\n'
 
@@ -162,7 +167,7 @@ globalThis.horizonOffline = {
         block("held-glue", gz(inlined_glue().encode())),
         block("held-helper", gz((WEB / "helper.js").read_bytes())),
         block("held-module", gz((DIST / "pkg/horizon-client_bg.wasm").read_bytes())),
-        block("held-boot", offline_archive(sounds)),
+        block("held-boot", offline_archive(sounds, languages)),
         # In order: module scripts of one page run one after the other.
         f'<script type="module">\n{audio}</script>\n',
         f'<script type="module">\n{held}\n{main_js}</script>\n',
@@ -179,6 +184,8 @@ def main() -> None:
     parser.add_argument("what", nargs="?", choices=("folder", "offline", "all"), default="folder")
     parser.add_argument("--sounds", choices=("none", "effects", "all"), default="effects",
                         help="those inside the one file")
+    parser.add_argument("--languages", choices=("english", "all"), default="all",
+                        help="those inside the one file")
     parser.add_argument("--dist", type=Path, default=DIST, help="the build to package")
     parser.add_argument("--no-build", action="store_true", help="package what the build folder holds")
     parser.add_argument("--out", type=Path, default=WEB / "out")
@@ -190,7 +197,7 @@ def main() -> None:
     if args.what in ("folder", "all"):
         folder(args.out)
     if args.what in ("offline", "all"):
-        offline(args.out, args.sounds)
+        offline(args.out, args.sounds, args.languages)
 
 
 if __name__ == "__main__":

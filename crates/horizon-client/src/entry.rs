@@ -32,7 +32,7 @@ pub fn prepare() -> Startup {
     let result: crate::Result<_> = (|| {
         let mut command = std::process::Command::new(horizon_os::env::current_exe()?);
         #[cfg(not(target_arch = "wasm32"))]
-        command.args(horizon_os::env::args_os().skip(1));
+        command.args(std::env::args_os().skip(1));
         // The browser has no process arguments: the page's `?args=`.
         #[cfg(target_arch = "wasm32")]
         command.args(horizon_os::env::args().skip(1));
@@ -56,6 +56,13 @@ pub fn prepare() -> Startup {
         options,
         _capture: capture,
     }
+}
+
+/// Runs single player's server in the worker of a page that can't share its memory: `start` is the
+/// game's own start.
+#[cfg(target_arch = "wasm32")]
+pub fn world_server(setup: &[u8], start: fn()) {
+    game::world_server(setup, start);
 }
 
 /// Refuse startup if any merged copy could not be installed, before loading any mod.

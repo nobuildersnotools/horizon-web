@@ -71,6 +71,121 @@ pub struct WorldOptions {
     /// button cycles the extended list, with Debug Mode.
     pub alt_down: bool,
 }
+/// What [`WorldOptions::to_bytes`] writes as JSON; the rest is NBT.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Sent {
+    custom_preset: Option<String>,
+    restored_named: Option<bool>,
+    preset_order: Vec<String>,
+    alt_preset_order: Vec<String>,
+    hardcore: bool,
+    difficulty: usize,
+    commands: Option<bool>,
+    world_type: String,
+    single_biome: String,
+    flat_settings: Option<super::flat::FlatSettings>,
+    structures: bool,
+    bonus_chest: bool,
+    minecart_improvements: bool,
+    data_packs: Vec<String>,
+}
+impl WorldOptions {
+    /// These choices for a server that shares no memory with this window. The screen's own state
+    /// stays here, and so do the packs, which are files by then.
+    pub fn to_bytes(&self) -> crate::Result<Vec<u8>> {
+        use horizon_core::nbt::{self, Tag};
+        let sent = serde_json::to_vec(&Sent {
+            custom_preset: self.custom_preset.clone(),
+            restored_named: self.restored_preset.map(|p| p == RestoredPreset::Named),
+            preset_order: self.preset_order.clone(),
+            alt_preset_order: self.alt_preset_order.clone(),
+            hardcore: self.hardcore,
+            difficulty: self.difficulty,
+            commands: self.commands,
+            world_type: self.world_type.id().into(),
+            single_biome: self.single_biome.clone(),
+            flat_settings: self.flat_settings.clone(),
+            structures: self.structures,
+            bonus_chest: self.bonus_chest,
+            minecart_improvements: self
+                .rules
+                .available_rules()
+                .any(|rule| rule.name == "minecraft:max_minecart_speed"),
+            data_packs: self.data_packs.clone(),
+        })?;
+        let presets = Tag::compound(
+            self.presets
+                .iter()
+                .map(|(id, tag)| (id.as_str(), tag.clone())),
+        );
+        let mut tags = vec![("rules", self.rules.to_nbt().tag), ("presets", presets)];
+        tags.extend(
+            self.preset_dimensions
+                .clone()
+                .map(|tag| ("dimensions", tag)),
+        );
+        let mut bytes = (sent.len() as u32).to_le_bytes().to_vec();
+        bytes.extend(sent);
+        bytes.extend(nbt::write_network(
+            &Tag::compound(tags),
+            nbt::Limits::saved(),
+        )?);
+        Ok(bytes)
+    }
+    /// Reads [`WorldOptions::to_bytes`]' choices, the game rules by `registry`.
+    pub fn from_bytes(
+        bytes: &[u8],
+        registry: std::sync::Arc<crate::gamerules::RuleRegistry>,
+    ) -> crate::Result<Self> {
+        use horizon_core::nbt::{self, Tag};
+        let (sent, tags) = bytes
+            .split_first_chunk::<4>()
+            .and_then(|(len, rest)| rest.split_at_checked(u32::from_le_bytes(*len) as usize))
+            .ok_or("the new world's options were cut short")?;
+        let sent: Sent = serde_json::from_slice(sent)?;
+        let (tags, _) = nbt::read_network(tags, nbt::Limits::saved())?;
+        let features: Vec<String> = sent
+            .minecart_improvements
+            .then(|| crate::gamerules::MINECART_IMPROVEMENTS.to_owned())
+            .into_iter()
+            .collect();
+        let rules = tags.get("rules").ok_or("the new world has no rules")?;
+        let presets = match tags.get("presets") {
+            Some(Tag::Compound(presets)) => presets
+                .iter()
+                .map(|(id, tag)| (id.to_string_lossy(), tag.clone()))
+                .collect(),
+            _ => Default::default(),
+        };
+        Ok(Self {
+            custom_preset: sent.custom_preset,
+            preset_dimensions: tags.get("dimensions").cloned(),
+            restored_preset: sent.restored_named.map(|named| {
+                if named {
+                    RestoredPreset::Named
+                } else {
+                    RestoredPreset::Unnamed
+                }
+            }),
+            presets,
+            preset_order: sent.preset_order,
+            alt_preset_order: sent.alt_preset_order,
+            hardcore: sent.hardcore,
+            difficulty: sent.difficulty,
+            commands: sent.commands,
+            world_type: crate::save::WorldPreset::of_id(&sent.world_type)
+                .ok_or("the new world's type is unknown")?,
+            single_biome: sent.single_biome,
+            flat_settings: sent.flat_settings,
+            structures: sent.structures,
+            bonus_chest: sent.bonus_chest,
+            rules: crate::gamerules::GameRules::from_nbt_with_registry(rules, &features, registry),
+            data_packs: sent.data_packs,
+            ..Self::default()
+        })
+    }
+}
+
 impl crate::save::WorldPreset {
     /// `WorldPresetTags.EXTENDED`: the list the button cycles while Alt is held.
     pub const EXTENDED: [Self; 6] = [
@@ -1016,5 +1131,45 @@ impl Title {
         if let Some(text) = text {
             ui::tooltip(batch, atlas, &atlas.font.split(&text, 170.0), cursor);
         }
+    }
+}
+
+#[cfg(test)]
+mod sent_tests {
+    use super::*;
+
+    #[test]
+    fn options_sent_to_a_server_elsewhere_come_back_the_same() {
+        let mut options = WorldOptions {
+            restored_preset: Some(RestoredPreset::Unnamed),
+            custom_preset: Some("test:preset".into()),
+            preset_dimensions: Some(horizon_core::nbt::Tag::compound([(
+                "minecraft:overworld",
+                horizon_core::nbt::Tag::Int(4),
+            )])),
+            hardcore: true,
+            difficulty: 3,
+            commands: Some(false),
+            world_type: crate::save::WorldPreset::Flat,
+            flat_settings: Some(Default::default()),
+            structures: false,
+            bonus_chest: true,
+            data_packs: vec!["vanilla".into(), "file/a.zip".into()],
+            ..WorldOptions::default()
+        };
+        options.presets.insert(
+            "test:preset".into(),
+            horizon_core::nbt::Tag::compound([("a", horizon_core::nbt::Tag::Byte(1))]),
+        );
+        let rule = options.rules.available_rules().next().unwrap().name.clone();
+        let flipped = match options.rules.get(&rule).unwrap() {
+            crate::gamerules::Value::Bool(b) => crate::gamerules::Value::Bool(!b),
+            crate::gamerules::Value::Int(i) => crate::gamerules::Value::Int(i + 1),
+        };
+        assert!(options.rules.set(&rule, flipped));
+        let bytes = options.to_bytes().unwrap();
+        let back = WorldOptions::from_bytes(&bytes, options.rules.registry().clone()).unwrap();
+        assert_eq!(back, options);
+        assert!(WorldOptions::from_bytes(&bytes[..9], options.rules.registry().clone()).is_err());
     }
 }

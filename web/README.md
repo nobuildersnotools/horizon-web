@@ -64,8 +64,9 @@ service workers can't run it there. Files the game reads later are fetched from
 
 ### One file, opened from the disk
 
-`horizon.html` has the game and its resources inside it (about 170 MB, 64 MB
-with `--sounds none`) and fetches nothing. A page opened from the disk is never
+`horizon.html` has the game and its resources inside it (about 200 MB; 87 MB
+less with `--sounds none`, 25 MB less with `--languages english`, and
+`--sounds all` adds the music, some 380 MB) and fetches nothing. A page opened from the disk is never
 cross-origin isolated, so it can't share memory with workers. It runs like this
 instead:
 
@@ -80,13 +81,28 @@ instead:
   (`streaming/mesh_wire.rs`). They get new work once a frame, so each is kept
   as far ahead as it needs not to run dry before the next, and a frame's jobs
   go to it in one message (`streaming/mesh_page.rs`).
+- **Single player's server runs in a worker of its own**
+  (`integrated/page_server.rs`), a third program from the same module: the
+  whole server, with its world generator, in green threads
+  (`Helper::start_program`). The page hands it the resources and the world's
+  files, and the two pass the connection's bytes and what the window's flags
+  hold (pause, view distance, World Options) as messages. A world's files stay
+  in the page's JavaScript memory; the worker sends each file it wrote every
+  2 s, and all of them before it says the world is closed.
+- **A shared world's sockets are the page's**: workers have no WebRTC. The
+  server's worker asks the page for them and gets what arrives as messages
+  (`net.rs`, `horizonProgramSocket`).
 - **The resources stay in JavaScript's memory**, each deflated alone, and the
   module unpacks a file when it reads it: WebAssembly memory never shrinks, so
   what counts there is the most the game ever used at once.
 
-It joins servers through WebSockets, as the hosted page does. **Single player
-isn't supported there yet:** its server needs a worker of its own. It needs
-Chrome or Edge 137 or later, or a browser built on them, and has English only.
+It joins servers through WebSockets, as the hosted page does. It needs Chrome
+or Edge 137 or later, or a browser built on them. Opened from the disk it keeps
+worlds in IndexedDB, under the file's own address in some browsers: moving the
+file can leave them behind, so export them first (Edit, Open World Folder).
+
+One worker does all of the server's work there, so a new world fills in a few
+seconds later than on the hosted page, and there is no far terrain.
 
 A page that opens this one in its own place can add files to those it holds:
 `globalThis.horizonExtraFiles`, a map from their paths to `{ bytes, size }`.
@@ -216,6 +232,14 @@ world `Test` in creative mode at start.
   file is swapped in whole, but a batch isn't: a tab closed mid-batch can keep
   some files of a save and not others. What the game hasn't saved yet (between
   autosaves) is lost with the tab, as with a crash on native.
+- **Files in and out**: a page has no file manager, so what opens a folder on
+  native downloads it as a zip (`desktop::open_path`): Open World Folder
+  exports the world, a screenshot's link in the chat saves the picture. The
+  world list's **Import** button takes a world's zip (`title/import_world.rs`),
+  and Open Pack Folder asks for a resource pack.
+- **Screenshots and world icons**: the page can't wait for the GPU, so the
+  frame is read in the callback that says its buffer is mapped
+  (`gfx/screenshot_readback.rs`).
 - **Pointer lock**: browsers lock the pointer only during a click or a key
   press, and winit's request throws through the frame when refused. The game
   asks through `horizon_os::web::pointer_lock`, and the canvas takes the lock
@@ -340,10 +364,10 @@ world `Test` in creative mode at start.
 
 ## What's missing
 
-- **Screenshots and world icons**: reading a frame back needs the page to wait
-  for the GPU. They report an error on the web; the world list shows no icon.
-- **Moving worlds in and out**: no export or import of a world folder (a
-  `.zip`) yet; a world stays in the browser that made it.
+- **Datapacks in the one file**: the window lists stonecutter and smithing
+  recipes from the game's own tables there, not a datapack's.
+- **Adding datapacks**: the Data Packs screen's Open Pack Folder only downloads the
+  folder. Import a world that has them instead.
 - **Online-mode servers**: Microsoft sign-in needs a backend, so the page
   joins offline-mode servers only. Java servers with neither Horizon nor the
   Eaglercraft plugin take no WebSockets: they need a proxy in front (none

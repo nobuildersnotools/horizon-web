@@ -1,30 +1,26 @@
 //! Screenshot GPU waits happen on a worker; the owning thread receives mutable pixels.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 use super::padded_row;
 use super::screenshot::{HdrScreenshot, PendingScreenshot};
 use super::{Result, ScreenshotRequest, hdr10_to_rgb16, square_downscale};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) struct Reader {
+    // The browser maps without being polled.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub device: wgpu::Device,
     pub config: wgpu::SurfaceConfiguration,
 }
 impl Reader {
     /// The pixels `copy_frame` read back into `buffer`, 4 bytes each, row after row.
     fn read_frame(&self, buffer: &wgpu::Buffer) -> Result<Vec<[u8; 4]>> {
-        // The page can't wait for the GPU: a buffer maps only once it has returned to the
-        // browser, so the browser takes no screenshots yet.
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = buffer;
-            Err("screenshots don't work in the browser yet".into())
-        }
+        // The page can't wait for the GPU: there `Readbacks::start` reads a buffer once the
+        // browser has mapped it.
         #[cfg(not(target_arch = "wasm32"))]
-        self.read_frame_waiting(buffer)
+        self.map_waiting(buffer)?;
+        self.read_mapped(buffer)
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn read_frame_waiting(&self, buffer: &wgpu::Buffer) -> Result<Vec<[u8; 4]>> {
+    fn map_waiting(&self, buffer: &wgpu::Buffer) -> Result<()> {
         let (sender, receiver) = std::sync::mpsc::channel();
         buffer.map_async(wgpu::MapMode::Read, .., move |r| {
             let _ = sender.send(r);
@@ -36,6 +32,9 @@ impl Reader {
             .recv()
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    fn read_mapped(&self, buffer: &wgpu::Buffer) -> Result<Vec<[u8; 4]>> {
         let (width, height, row) = (
             self.config.width as usize,
             self.config.height as usize,
@@ -117,13 +116,20 @@ impl Readbacks {
         hdr: Option<wgpu::Buffer>,
     ) -> Result<()> {
         let (sender, receiver) = mpsc::channel();
-        // WebGPU's objects stay on the page: there the readback (which refuses) runs in place.
+        // WebGPU's objects stay on the page, which reads the frame once the browser has mapped it.
         #[cfg(target_arch = "wasm32")]
         {
-            let result = reader
-                .read_screenshot(&request, &buffer, hdr.as_ref())
-                .map_err(|e| e.to_string());
-            let _ = sender.send(result);
+            // The canvas has no HDR10 frame to read.
+            drop(hdr);
+            let mapped = buffer.clone();
+            buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+                let result = result.map_err(|e| e.to_string()).and_then(|()| {
+                    reader
+                        .read_screenshot(&request, &mapped, None)
+                        .map_err(|e| e.to_string())
+                });
+                let _ = sender.send(result);
+            });
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

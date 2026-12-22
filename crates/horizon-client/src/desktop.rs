@@ -43,7 +43,40 @@ pub fn opener(path: &Path) -> io::Result<Opener> {
     }
 }
 
+/// The browser has no file manager: it downloads the file, or a folder with what it holds as a zip.
+#[cfg(target_arch = "wasm32")]
+pub fn open_path(path: &Path) -> io::Result<()> {
+    use horizon_os::fs::{self, PathExt};
+    let name = path
+        .file_name()
+        .map_or_else(|| "horizon".into(), |name| name.to_string_lossy());
+    if !path.fs_is_dir() {
+        horizon_os::web::download(&name, &fs::read(path)?);
+        return Ok(());
+    }
+    let mut files = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
+    match &files[..] {
+        [] => return Err(io::Error::new(io::ErrorKind::NotFound, "it is empty")),
+        // A single backup needs no zip around it.
+        [only] if only.file_type()?.is_file() => return open_path(&only.path()),
+        _ => files.clear(),
+    }
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    crate::title::world_management::write_tree_skipping(
+        &mut zip,
+        path,
+        path,
+        &name,
+        &["session.lock"],
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    let bytes = zip.finish().map_err(io::Error::other)?.into_inner();
+    horizon_os::web::download(&format!("{name}.zip"), &bytes);
+    Ok(())
+}
+
 /// Opens `path` without waiting for its handler.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_path(path: &Path) -> io::Result<()> {
     match opener(path)? {
         // ShellExecuteExW with the default verb: `open` only takes its folder shortcut

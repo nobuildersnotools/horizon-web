@@ -457,6 +457,12 @@ impl Game<'_> {
                     overrides
                         .validate_fill_layers(registry)
                         .map_err(|e| format!("{data_pack_validation_failed}: {e}"))?;
+                    // The game's own data needs no check, and the server reads it for itself in
+                    // its worker (`page_server`): here it would only take the page's memory.
+                    #[cfg(target_arch = "wasm32")]
+                    if overrides.is_empty() && !horizon_os::workers::shares_memory() {
+                        return Ok(());
+                    }
                     horizon_client::vanillagen::shared_data_from(
                         &dir,
                         &overrides,

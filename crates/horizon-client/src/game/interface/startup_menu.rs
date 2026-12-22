@@ -567,6 +567,10 @@ impl Loading {
             }
         }
         self.drive_menu_mod_browser();
+        #[cfg(target_arch = "wasm32")]
+        if let Some(file) = packs::take_picked_pack() {
+            self.menu_option_events(vec![Event::ImportPacks(vec![file])]);
+        }
         self.restart_menu_resources()
     }
     /// The startup menu's Browse mods, as `Game::drive_mod_browser`.
@@ -710,6 +714,9 @@ impl Loading {
                 Event::OpenPackFolder => {
                     let dir = packs::packs_dir();
                     let _ = horizon_os::fs::create_dir_all(&dir);
+                    #[cfg(target_arch = "wasm32")]
+                    packs::pick_pack();
+                    #[cfg(not(target_arch = "wasm32"))]
                     packs::open_folder(&dir);
                 }
                 Event::ImportPacks(paths) => {

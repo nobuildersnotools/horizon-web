@@ -246,6 +246,17 @@ impl Title {
                     )
                     .identified("back")
                     .does(crate::widgets::Action::Back),
+                    // Beside the search box: a page's worlds come in through the browser.
+                    #[cfg(target_arch = "wasm32")]
+                    b(
+                        (w / 2.0).floor() + 104.0,
+                        21.0,
+                        50.0,
+                        "Import",
+                        true,
+                        import_world::BUTTON,
+                    )
+                    .identified("import"),
                 ]
             }
             Mode::Create {

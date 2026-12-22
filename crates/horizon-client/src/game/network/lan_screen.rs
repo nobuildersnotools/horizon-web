@@ -59,8 +59,8 @@ enum View {
     Restrictions,
     GameRules,
 }
-#[derive(Clone, Copy, PartialEq)]
-struct Snapshot {
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Snapshot {
     default_mode: i32,
     personal_mode: i32,
     cheats: bool,
@@ -803,7 +803,7 @@ impl Game<'_> {
     pub(super) fn open_world_options(&mut self) {
         // The world is the server thread's when there is one.
         let state = match &self.integrated {
-            Some(server) => match server.call(|g| g.server_options()) {
+            Some(server) => match server.options() {
                 Some(state) => state,
                 None => return,
             },
@@ -1888,7 +1888,7 @@ impl Game<'_> {
         }
     }
 
-    fn apply_world_options(&mut self, before: &Snapshot, wanted: &Snapshot) {
+    pub(super) fn apply_world_options(&mut self, before: &Snapshot, wanted: &Snapshot) {
         if self.external_server() {
             if self.ui.registries.permission >= 2 {
                 if wanted.difficulty != before.difficulty {
@@ -1906,7 +1906,12 @@ impl Game<'_> {
             // The server applies them; the window tells what came of
             // Open to LAN (ShareToLanScreen's messages).
             let (b, w) = (*before, *wanted);
-            server.call(move |g| g.apply_world_options(&b, &w));
+            server.apply_options(b, w);
+            // A server in a worker of its own answers later: the relay's news tells what came of
+            // sharing the world (`poll_shared_world`).
+            if w.lan && server.is_elsewhere() {
+                return;
+            }
             if w.lan != b.lan || (w.lan && w.port != b.port) {
                 let message = match (w.lan, self.lan_port()) {
                     (true, Some(port)) => super::lan::publish_message::lan_started(i32::from(port)),

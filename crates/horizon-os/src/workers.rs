@@ -303,7 +303,11 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    Builder::new().spawn(f).expect("failed to spawn thread")
+    let mut builder = Builder::new();
+    if !shares_memory() {
+        builder = builder.name(crate::fibers::UNNAMED.into());
+    }
+    builder.spawn(f).expect("failed to spawn thread")
 }
 
 /// std's on a worker, the page's timer on a green thread; at once on the page,
