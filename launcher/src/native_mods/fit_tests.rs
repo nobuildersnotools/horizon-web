@@ -120,7 +120,7 @@ fn uses_table_changes_and_removal_invalidate_the_installed_build() {
         (version, digest, verdict)
     };
     let excluded = snapshot("fit-build-key-excluded");
-    assert!(matches!(excluded.2, Verdict::DoesNotFit { .. }));
+    assert!(matches!(&excluded.2, Verdict::Untested { misfits, .. } if !misfits.is_empty()));
     assert_eq!(snapshot("fit-build-key-unchanged"), excluded);
 
     // Same manifest, sources and table length; only a compatibility fingerprint changes.
@@ -129,17 +129,17 @@ fn uses_table_changes_and_removal_invalidate_the_installed_build() {
         .replace("\"h1\"", "\"h2\"");
     std::fs::write(dir.join(uses::USES_FILE), changed).unwrap();
     let included = snapshot("fit-build-key-included");
-    assert!(included.2.usable());
+    assert!(matches!(included.2, Verdict::Fits { .. }));
     assert_ne!(
         included.0, excluded.0,
-        "a usable mod must not reuse the installed build's previous left_out decision"
+        "a mod that fits must not reuse a build that left it out"
     );
     assert_eq!(included.1, excluded.1, "compiler inputs did not change");
     assert_eq!(snapshot("fit-build-key-changed-stable"), included);
 
     std::fs::remove_file(dir.join(uses::USES_FILE)).unwrap();
     let absent = snapshot("fit-build-key-absent");
-    assert!(matches!(absent.2, Verdict::NoList { .. }));
+    assert!(matches!(&absent.2, Verdict::Untested { misfits, .. } if misfits.is_empty()));
     assert_ne!(absent.0, included.0, "table presence decides inclusion");
     assert_ne!(absent.0, excluded.0, "a removed table is a different input");
     assert_eq!(absent.1, included.1);
@@ -168,10 +168,10 @@ fn a_changed_or_removed_item_it_uses_is_named() {
         None,
     );
     let target = surface(&[("fn:give", "h1-changed")]);
-    let Verdict::DoesNotFit {
-        made_for, misfits, ..
-    } = judged(&dir, OTHER_BUILD, &target)
-    else {
+    let verdict = judged(&dir, OTHER_BUILD, &target);
+    // It may still compile, so the build tries it.
+    assert!(verdict.usable());
+    let Verdict::Untested { made_for, misfits } = verdict else {
         panic!("a changed item fits");
     };
     assert_eq!(made_for, pin(&dir));
@@ -187,15 +187,14 @@ fn a_changed_or_removed_item_it_uses_is_named() {
 }
 
 #[test]
-fn without_a_list_for_its_pin_a_mod_works_on_its_own_build_only() {
+fn without_a_list_for_its_pin_only_a_mods_compile_can_tell() {
     let none = project_dir("fit-no-list", None, None);
     let target = surface(&[("fn:give", "h1")]);
     assert_eq!(
         judged(&none, OTHER_BUILD, &target),
-        Verdict::NoList {
+        Verdict::Untested {
             made_for: pin(&none),
-            why: None,
-            age: Age::Unknown,
+            misfits: Vec::new(),
         }
     );
     // A list made for another build than the mod's pin says nothing about this one.
@@ -206,10 +205,9 @@ fn without_a_list_for_its_pin_a_mod_works_on_its_own_build_only() {
     );
     assert_eq!(
         judged(&stale, OTHER_BUILD, &target),
-        Verdict::NoList {
+        Verdict::Untested {
             made_for: pin(&stale),
-            why: None,
-            age: Age::Unknown,
+            misfits: Vec::new(),
         }
     );
     // A list that does not read is no list: never a panic, never "fits".
@@ -220,10 +218,9 @@ fn without_a_list_for_its_pin_a_mod_works_on_its_own_build_only() {
     .unwrap();
     assert_eq!(
         judged(&none, OTHER_BUILD, &target),
-        Verdict::NoList {
+        Verdict::Untested {
             made_for: pin(&none),
-            why: None,
-            age: Age::Unknown,
+            misfits: Vec::new(),
         }
     );
     std::fs::remove_dir_all(none).unwrap();
@@ -478,11 +475,11 @@ fn mods_made_for_a_newer_build_tell_the_player_to_update_the_instance() {
 fn an_update_says_how_many_mods_fit_and_which_will_be_switched_off() {
     let build = "nightly-2026-11-20 (9a8b7c6)";
     assert_eq!(
-        update_summary(build, 1, &[]),
+        update_summary(build, 1, &[], &[]),
         "Move to nightly-2026-11-20 (9a8b7c6)? Your native mod fits it."
     );
     assert_eq!(
-        update_summary(build, 4, &[]),
+        update_summary(build, 4, &[], &[]),
         "Move to nightly-2026-11-20 (9a8b7c6)? All 4 of your native mods fit it."
     );
     let misfit = Verdict::DoesNotFit {
@@ -499,9 +496,20 @@ fn an_update_says_how_many_mods_fit_and_which_will_be_switched_off() {
         why: update_why(&misfit),
     }];
     assert_eq!(
-        update_summary(build, 4, &off),
-        "Move to nightly-2026-11-20 (9a8b7c6)? 3 of your 4 native mods fit it.\nGreeter does \
+        update_summary(build, 4, &off, &[]),
+        "Move to nightly-2026-11-20 (9a8b7c6)? 1 of your 4 native mods doesn't fit.\nGreeter does \
          not: the hook player_logged_in (changed). It will be switched off until its author makes a version that fits."
+    );
+    // One that may not compile there is named, and doesn't count as fitting.
+    let summary = update_summary(build, 4, &off, &["Torches".into()]);
+    assert!(
+        summary
+            .starts_with("Move to nightly-2026-11-20 (9a8b7c6)? 1 of your 4 native mods doesn't fit. 2 native mods fit. 1 native mod will be tried."),
+        "{summary}"
+    );
+    assert!(
+        summary.lines().any(|line| line.starts_with("Torches")),
+        "{summary}"
     );
     let exact = Verdict::Exact {
         made_for: OTHER_BUILD.into(),
@@ -509,6 +517,47 @@ fn an_update_says_how_many_mods_fit_and_which_will_be_switched_off() {
         why: "[[native.mixin]]",
     };
     assert_eq!(short(&exact), "it changes the game's own code");
+}
+
+#[test]
+fn the_update_preview_distinguishes_trials_from_refusals() {
+    let off = ["Greeter", "Torches"].map(|id| LeftOut {
+        id: id.into(),
+        version: "1".into(),
+        why: Why::Unfit("a hook changed".into()),
+    });
+    let trials = ["Fog", "Stars", "Rain", "Clouds"].map(String::from);
+    for (total, refused, trying, expected) in [
+        (0, 0, 0, "Move to Nightly?"),
+        (1, 0, 1, "Move to Nightly? Your native mod will be tried."),
+        (
+            4,
+            0,
+            4,
+            "Move to Nightly? All 4 of your native mods will be tried.",
+        ),
+        (
+            5,
+            1,
+            4,
+            "Move to Nightly? 1 of your 5 native mods doesn't fit. The other 4 will be tried.",
+        ),
+        (
+            3,
+            2,
+            1,
+            "Move to Nightly? 2 of your 3 native mods don't fit. The other mod will be tried.",
+        ),
+        (
+            3,
+            0,
+            2,
+            "Move to Nightly? 1 native mod fits. 2 native mods will be tried.",
+        ),
+    ] {
+        let summary = update_summary("Nightly", total, &off[..refused], &trials[..trying]);
+        assert_eq!(summary.lines().next(), Some(expected));
+    }
 }
 
 #[test]
@@ -524,8 +573,8 @@ fn an_update_that_is_still_too_old_directs_the_player_to_the_mods_build() {
         why: update_why(&verdict),
     }];
     assert_eq!(
-        update_summary("the Nov 20 update", 1, &off),
-        "Move to the Nov 20 update? 0 of your 1 native mods fit it.\nGreeter does not: it uses the game's internals. It will be switched off. To use it, update this instance to the version it was made for."
+        update_summary("the Nov 20 update", 1, &off, &[]),
+        "Move to the Nov 20 update? Your native mod doesn't fit.\nGreeter does not: it uses the game's internals. It will be switched off. To use it, update this instance to the version it was made for."
     );
 }
 
@@ -546,7 +595,7 @@ fn update_preview_follows_dependencies_to_the_root_exclusion() {
         version: "1.0".into(),
         why,
     });
-    let summary = update_summary("the Nov 20 update", off.len(), &off);
+    let summary = update_summary("the Nov 20 update", off.len(), &off, &[]);
     for (id, reason) in [
         ("addon", "it needs bridge, which doesn't fit"),
         ("bridge", "it needs core, which doesn't fit"),
@@ -611,7 +660,7 @@ fn the_worlds_buttons_and_the_stopped_mod_say_what_is_so() {
         "The build is stopped until you choose under Native mod build; Greeter stays on until then."
     );
     assert!(did_not_build_pending("Greeter").contains("stays on until you choose"));
-    assert!(did_not_build_last("Greeter").contains("didn't build the last time"));
+    assert!(did_not_build_last("Greeter").contains("didn't build on this game the last time"));
 }
 
 #[test]
@@ -864,7 +913,9 @@ fn judge_all_loads_build_data_game_fingerprints_for_mixin_mod() {
     };
 
     let (_r1, matching_sdk, matching_base) = make_sdk(OTHER_BUILD, "fn_h1");
-    let verdicts = super::super::judge_all(&[project], &matching_sdk, &matching_base).unwrap();
+    let verdicts =
+        super::super::judge_all(&[project], &matching_sdk, &matching_base, true, &|| Ok(()))
+            .unwrap();
     assert_eq!(
         verdicts,
         vec![(
@@ -877,7 +928,8 @@ fn judge_all_loads_build_data_game_fingerprints_for_mixin_mod() {
 
     let project = api::Project::read(&bundle).unwrap();
     let (_r2, changed_sdk, changed_base) = make_sdk(OTHER_BUILD, "fn_h2");
-    let verdicts = super::super::judge_all(&[project], &changed_sdk, &changed_base).unwrap();
+    let verdicts =
+        super::super::judge_all(&[project], &changed_sdk, &changed_base, true, &|| Ok(())).unwrap();
     assert_eq!(
         verdicts,
         vec![(
@@ -923,4 +975,231 @@ fn only_api_source_with_matching_uses_can_cross_the_game_upgrade() {
         assert!(matches!(verdict("26.4.1"), Verdict::Exact { .. }));
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_patch_without_verified_inputs_explains_which_build_it_cannot_check() {
+    let dir = project_dir("patch-missing-sdk", None, None);
+    let path = dir.join("horizon-mod.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\n[[native.mixin]]\nid='m'\ntarget='game::tick'\nkind='HEAD'\nhelper='src/m.rs'\n")).unwrap();
+    let verdict = judged(&dir, OTHER_BUILD, &surface(&[]));
+    let bundle = crate::native_mods::bundle_in(&dir).unwrap().unwrap();
+    let project = api::Project::read(&bundle).unwrap();
+    let verdict = trial(&project, OTHER_BUILD, &bundle.native().game, verdict, |n| {
+        Err(horizon_platform::patch_fit::Refusal::Unverified(n.horizon.clone()).into())
+    });
+    assert!(!verdict.usable());
+    assert!(line("greeter", &verdict, "next").contains("verify"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+mod patches {
+    use super::*;
+    use horizon_platform::{
+        mod_build::api_gen::functions::{CrateModules, Function, FunctionIndex, ModuleFile},
+        mod_package::manifest::Native,
+        patch_fit::{check, Refusal},
+    };
+    use sha2::{Digest, Sha256};
+
+    const FIRST: &str = "fn tick(x:u32){ run(x); }";
+    const SECOND: &str = "fn tick(x:u32,){ run(x); flush(); }";
+
+    fn patch(kind: &str, options: &str) -> Native {
+        toml::from_str(&format!("game='26.4.1'\nhorizon='{}'\nmixins='{}'\n[[mixin]]\nid='row'\nkind='{kind}'\nhelper='src/helper.rs'\ntarget='game::tick'\n{options}", "a".repeat(40),"b".repeat(40))).unwrap()
+    }
+
+    fn fixture(text: &str) -> (tempfile::TempDir, FunctionIndex) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("game.rs"), text).unwrap();
+        let sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let mut index = FunctionIndex::default();
+        index.crates.insert(
+            "horizon_client".into(),
+            CrateModules {
+                library: "horizon_client".into(),
+                modules: [(
+                    "horizon_client::game".into(),
+                    vec![ModuleFile {
+                        path: "game.rs".into(),
+                        sha256: sha256.clone(),
+                    }],
+                )]
+                .into(),
+            },
+        );
+        index.functions.insert(
+            "game::tick".into(),
+            Function {
+                module: "horizon_client::game".into(),
+                file: "game.rs".into(),
+                span: [0, text.len()],
+                signature_hash: String::new(),
+                sha256,
+            },
+        );
+        (dir, index)
+    }
+
+    fn compare(n: &Native, after: &str) -> Result<(), Refusal> {
+        let (a, old) = fixture(FIRST);
+        let (b, new) = fixture(after);
+        check(n, &old, &new, |current| {
+            Some(if current { b.path() } else { a.path() }.to_owned())
+        })
+    }
+
+    #[test]
+    fn hooks_can_try_a_new_body_with_the_same_parameters() {
+        for kind in ["HEAD", "RETURN"] {
+            assert_eq!(compare(&patch(kind, ""), SECOND), Ok(()));
+            assert_eq!(
+                compare(&patch(kind, ""), "fn tick(x:u64){run(x);}"),
+                Err(Refusal::Signature("game::tick".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_cancelling_hook_cannot_skip_a_new_guard() {
+        let n = patch("HEAD", "cancellable=true");
+        assert_eq!(
+            compare(&n, "/// docs\nfn tick(x:u32,){ /* note */ run(x,); }"),
+            Ok(())
+        );
+        assert_eq!(
+            compare(&n, "fn tick(x:u32){if valid(x){run(x);}}"),
+            Err(Refusal::Body("game::tick".into()))
+        );
+    }
+
+    #[test]
+    fn an_overwrite_requires_the_exact_pinned_span() {
+        let n = patch(
+            "OVERWRITE",
+            &format!("fingerprint='{:x}'", Sha256::digest(FIRST.as_bytes())),
+        );
+        assert_eq!(compare(&n, FIRST), Ok(()));
+        assert!(matches!(compare(&n, SECOND), Err(Refusal::Body(_))));
+    }
+
+    #[test]
+    fn a_second_match_invalidates_the_selected_call() {
+        let n = patch("BEFORE_CALL", "selector='run'\nrequire=1\nordinal=0");
+        assert_eq!(compare(&n, SECOND), Ok(()));
+        assert_eq!(
+            compare(&n, "fn tick(x:u32){run(0);run(x);}"),
+            Err(Refusal::Site("game::tick".into()))
+        );
+    }
+
+    #[test]
+    fn a_changed_expression_cannot_move_a_modifier() {
+        let n = patch(
+            "MODIFY_EXPRESSION_VALUE",
+            "selector='run(x)'\nrequire=1\nordinal=0",
+        );
+        assert_eq!(compare(&n, SECOND), Ok(()));
+        assert!(matches!(
+            compare(&n, "fn tick(x:u32){run(x+1);}"),
+            Err(Refusal::Site(_))
+        ));
+    }
+
+    #[test]
+    fn adding_a_module_allows_an_unrelated_change_but_never_shadows_a_module() {
+        let n = patch(
+            "RETURN",
+            "[[module]]\nid='m'\nname='helper'\nfile='game.rs'\nsource='src/m.rs'",
+        );
+        assert_eq!(compare(&n, SECOND), Ok(()));
+        let (_, old) = fixture(FIRST);
+        let mut new = old.clone();
+        new.crates
+            .get_mut("horizon_client")
+            .unwrap()
+            .modules
+            .insert("horizon_client::game::helper".into(), vec![]);
+        assert!(matches!(
+            check(&n, &old, &new, |_| None),
+            Err(Refusal::Module(_))
+        ));
+    }
+
+    #[test]
+    fn an_inline_module_cannot_be_shadowed_by_a_patch() {
+        let mut n = patch(
+            "HEAD",
+            "[[module]]\nid='m'\nname='helper'\nfile='game.rs'\nsource='src/m.rs'",
+        );
+        n.mixin.clear();
+        assert!(matches!(
+            compare(&n, "mod helper { pub fn from_game() {} }"),
+            Err(Refusal::Module(_))
+        ));
+    }
+
+    #[test]
+    fn a_bridge_stays_strict_even_beside_a_return_hook() {
+        let n = patch(
+            "RETURN",
+            "[[bridge]]\nid='b'\nkind='INVOKE'\ntarget='game::tick'",
+        );
+        assert_eq!(compare(&n, FIRST), Ok(()));
+        assert!(matches!(compare(&n, SECOND), Err(Refusal::Body(_))));
+    }
+
+    #[test]
+    fn changed_source_must_match_the_verified_index() {
+        let (a, old) = fixture(FIRST);
+        let (_, new) = fixture(SECOND);
+        assert!(matches!(
+            check(&patch("HEAD", ""), &old, &new, |_| Some(
+                a.path().to_owned()
+            )),
+            Err(Refusal::Unverified(_))
+        ));
+    }
+
+    #[test]
+    fn a_patch_without_a_list_is_only_tried_within_its_game() {
+        let dir = project_dir("trial-patch", None, None);
+        let mut bundle = crate::native_mods::bundle_in(&dir).unwrap().unwrap();
+        let n = bundle.manifest.native.as_mut().unwrap();
+        n.mixin = patch("HEAD", "").mixin;
+        let p = api::Project::read(&bundle).unwrap();
+        let v = judge(&p, OTHER_BUILD, &mut || panic!()).unwrap();
+        let tried = trial(&p, OTHER_BUILD, &bundle.native().game, v.clone(), |n| {
+            compare(n, SECOND).map_err(Into::into)
+        });
+        assert!(matches!(tried, Verdict::Untested { .. }));
+        assert_eq!(
+            trial(&p, OTHER_BUILD, "another game", v.clone(), |_| panic!()),
+            v
+        );
+        let off = trial(&p, OTHER_BUILD, &bundle.native().game, v, |n| {
+            compare(n, "fn tick(){}").map_err(Into::into)
+        });
+        assert!(!off.usable());
+        assert!(line("mod", &off, "next").contains("game::tick"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn historical_offline_preview_does_not_send_players_to_mod_authors() {
+    let left = LeftOut {
+        id: "hud".into(),
+        version: "1".into(),
+        why: Why::Unfit("Try again".into()),
+    };
+    let text = update_preview("Nightly", 1, &[left], &[], true);
+    assert!(
+        text.contains("Try again")
+            && text.contains("hud")
+            && !text.contains("author")
+            && !text.contains("doesn't fit"),
+        "{text}"
+    );
 }

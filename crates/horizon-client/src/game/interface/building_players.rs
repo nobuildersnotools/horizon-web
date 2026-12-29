@@ -22,16 +22,11 @@ pub(super) struct Body(Mutex<BuildingPlayer>);
 
 impl Body {
     pub(super) fn get(&self) -> BuildingPlayer {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *horizon_os::sync::lock(&self.0).unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     pub(super) fn set(&self, player: BuildingPlayer) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = player;
+        *horizon_os::sync::lock(&self.0).unwrap_or_else(std::sync::PoisonError::into_inner) =
+            player;
     }
 }
 

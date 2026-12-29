@@ -54,14 +54,12 @@ pub(in crate::game) struct SharedReplyBook(Arc<Mutex<ReplyBook>>);
 
 impl SharedReplyBook {
     fn keep(&self, source: Kept) -> u64 {
-        self.0
-            .lock()
+        horizon_os::sync::lock(&self.0)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keep(source)
     }
     fn get(&self, id: u64) -> Option<Kept> {
-        self.0
-            .lock()
+        horizon_os::sync::lock(&self.0)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
     }

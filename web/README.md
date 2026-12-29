@@ -24,7 +24,8 @@ README's *Build from source*), and once:
 rustup target add wasm32-unknown-unknown
 rustup toolchain install nightly-2026-10-14 --component rust-src   # threads: std rebuilt with atomics
 cargo install wasm-bindgen-cli --version 0.2.130   # the version in Cargo.lock
-# and binaryen (wasm-opt, for the release build) from your package manager: pacman -S binaryen, apt install binaryen, brew install binaryen
+# and binaryen (wasm-opt, for the release build): pacman -S binaryen, brew install binaryen, or its GitHub releases
+# (apt's version 108 breaks the module, so web/build.sh doesn't use it)
 ```
 
 Sounds come with the prepared resources when your Minecraft install has them
@@ -232,6 +233,9 @@ world `Test` in creative mode at start.
   file is swapped in whole, but a batch isn't: a tab closed mid-batch can keep
   some files of a save and not others. What the game hasn't saved yet (between
   autosaves) is lost with the tab, as with a crash on native.
+  The chunks native keeps of the servers it visits (`chunk_store.rs`, up to
+  256 MB) aren't kept here: they would sit in memory, and all of them would be
+  read at every start.
 - **Files in and out**: a page has no file manager, so what opens a folder on
   native downloads it as a zip (`desktop::open_path`): Open World Folder
   exports the world, a screenshot's link in the chat saves the picture. The

@@ -26,6 +26,8 @@ pub struct Reach {
     pub mapping: Option<Mapping>,
     pub mapping_error: Option<String>,
     pub public_ip: Option<IpAddr>,
+    /// [`Self::lan_ip`].
+    pub(crate) lan_ip: Option<Ipv4Addr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,16 +79,27 @@ fn virtual_interface(name: &str) -> bool {
 /// IPv6. No link-local or unique-local; loopback on request.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn interface_addresses(loopback: bool) -> Vec<IpAddr> {
-    select_interface_addresses(
-        if_addrs::get_if_addrs()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|i| {
-                let ip = i.ip();
-                (i.name, ip)
-            }),
-        loopback,
-    )
+    select_interface_addresses(interfaces(), loopback)
+}
+
+fn interfaces() -> Vec<(String, IpAddr)> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| {
+            let ip = i.ip();
+            (i.name, ip)
+        })
+        .collect()
+}
+
+/// The private IPv4 address of `addrs`, when there is one only.
+fn only_private_address(addrs: &[(String, IpAddr)]) -> Option<Ipv4Addr> {
+    let mut private = addrs.iter().filter_map(|(name, ip)| match ip {
+        IpAddr::V4(v4) if v4.is_private() && !virtual_interface(name) => Some(*v4),
+        _ => None,
+    });
+    private.next().filter(|_| private.next().is_none())
 }
 
 fn select_interface_addresses<I: IntoIterator<Item = (String, IpAddr)>>(
@@ -156,7 +169,9 @@ pub fn interface_addresses(_loopback: bool) -> Vec<IpAddr> {
 impl Reach {
     /// Find out (takes a few seconds: router discovery and STUN).
     pub fn discover(port: u16, options: &Options) -> Self {
-        let local = interface_addresses(options.loopback);
+        let interfaces = interfaces();
+        let lan_ip = only_private_address(&interfaces);
+        let local = select_interface_addresses(interfaces, options.loopback);
         let stun = {
             let servers = options.stun.clone();
             horizon_os::thread::spawn(move || {
@@ -190,6 +205,7 @@ impl Reach {
             mapping,
             mapping_error,
             public_ip,
+            lan_ip,
         }
     }
 
@@ -254,12 +270,11 @@ impl Reach {
         out
     }
 
-    /// The LAN address a port forward should point at.
+    /// The LAN address a port forward should point at. None with several private addresses (a VPN's
+    /// among them, even in the same range): which one the router is on is unknown, and naming the wrong one sends
+    /// the forward nowhere.
     pub fn lan_ip(&self) -> Option<Ipv4Addr> {
-        self.local.iter().find_map(|ip| match ip {
-            IpAddr::V4(v4) if v4.is_private() => Some(*v4),
-            _ => None,
-        })
+        self.lan_ip
     }
 
     /// What the host reads under the code.
@@ -310,15 +325,17 @@ mod tests {
             mapping: None,
             mapping_error: Some("no router answered".into()),
             public_ip: public.map(|s| s.parse().unwrap()),
+            lan_ip: None,
         }
     }
 
     #[test]
     fn endpoints_put_the_public_side_first() {
-        let r = reach(
+        let mut r = reach(
             Some("203.0.113.5"),
             &["192.168.1.20", "100.72.51.8", "2001:db8::20"],
         );
+        r.lan_ip = Some(Ipv4Addr::new(192, 168, 1, 20));
         assert_eq!(
             r.endpoints(),
             [
@@ -424,6 +441,22 @@ mod tests {
             "198.51.100.1:40123".parse().unwrap(),
         ));
         assert_eq!(r.verdict(), Verdict::LocalOnly { cgnat: true });
+    }
+
+    #[test]
+    fn a_forward_names_this_computer_only_when_one_address_can_be_meant() {
+        let named = |vpn: &str| {
+            let addrs = [
+                ("docker0", "172.17.0.1"),
+                ("tun0", vpn),
+                ("en0", "192.168.1.20"),
+            ];
+            only_private_address(&addrs.map(|(n, a)| (n.to_owned(), a.parse().unwrap())))
+        };
+        assert_eq!(named("100.101.1.2"), Some(Ipv4Addr::new(192, 168, 1, 20)));
+        // A VPN's private network: the router is on the other, even in the same range.
+        assert_eq!(named("10.8.0.2"), None);
+        assert_eq!(named("192.168.1.7"), None);
     }
 
     #[test]

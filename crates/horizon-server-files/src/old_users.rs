@@ -5,8 +5,8 @@
 use super::{
     profiles::{self, NoAnswer},
     user_lists::{
-        BanEntry, BanList, Entry, IpBanList, NameAndId, OpEntry, OpList, UserList, WhiteEntry,
-        WhiteList, parse_date, read_utf8,
+        BanEntry, BanList, Entry, IpBanList, LoadError, NameAndId, OpEntry, OpList, UserList,
+        WhiteEntry, WhiteList, parse_date, read_utf8,
     },
 };
 use horizon_os::fs::PathExt;
@@ -139,8 +139,7 @@ fn lookup_players(
 
 /// The shell of one conversion (`convertUserBanlist`, `convertIpBanlist`,
 /// `convertOpsList`, `convertWhiteList`): merge into the json list, as the
-/// list's constructor and `load` do (a broken existing file is only warned
-/// about), then save it and rename the old file to `.converted`
+/// list's constructor and `load` do, then save it and rename the old file to `.converted`
 /// (`renameOldFile`, whose result is ignored). False on a read or save failure,
 /// or a profile lookup the services did not answer, which vanilla retries: the
 /// json list is then not written and the old file stays for the next start.
@@ -155,10 +154,18 @@ fn convert<E: Entry>(
     if !old.fs_is_file() {
         return true;
     }
-    if list.file.fs_exists()
-        && let Err(e) = list.load()
-    {
-        log::warn!("Could not load existing file {}: {e}", list.file.display());
+    if list.file.fs_exists() {
+        match list.load_detailed() {
+            Ok(()) => {}
+            Err(LoadError::Read(e)) => {
+                log::warn!("Could not load existing file {}: {e}", list.file.display());
+            }
+            Err(LoadError::Parse(e)) => {
+                // A fill can save on the very first add. Leave both files for a later retry.
+                log::error!("Could not parse existing file {}: {e}", list.file.display());
+                return false;
+            }
+        }
     }
     let text = match horizon_os::fs::read(&old) {
         Ok(bytes) => read_utf8(&bytes),
@@ -521,6 +528,23 @@ mod tests {
         assert!(written("whitelist.json").contains(&uuid_string(NameAndId::offline("Alex").id)));
 
         let _ = horizon_os::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversion_keeps_both_files_when_the_existing_list_is_malformed() {
+        let dir = crate::durable::scratch_dir("old-users-malformed");
+        let text = "192.0.2.9\n";
+        let old = dir.join(OLD_IP_BAN_LIST);
+        let current = dir.join("banned-ips.json");
+        std::fs::write(&old, text).unwrap();
+        for rejected in [r#"[{"ip":"192.0.2.8"}] []"#, r#"[{"ip":"192.0.2.8"},1]"#] {
+            std::fs::write(&current, rejected).unwrap();
+            assert!(!convert_ip_banlist_in(&dir));
+            assert_eq!(std::fs::read_to_string(&current).unwrap(), rejected);
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), text);
+            assert!(!dir.join("banned-ips.txt.converted").exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An online conversion whose profile lookup gets no answer writes no json

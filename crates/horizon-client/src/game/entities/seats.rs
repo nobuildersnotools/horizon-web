@@ -71,16 +71,24 @@ impl Game<'_> {
                 width,
             });
         }
-        if let Some(row) = self.resident_entities.general.rows.iter().find(|row| {
-            row.id == id
-                && !self
-                    .persist
-                    .removals
-                    .contains(&super::commands::Target::General(id))
-        }) {
+        if let Some(row) = self.general_row(id)
+            && !self.target_removed(&super::commands::Target::General(id))
+        {
             let (width, height) = row.effective_dimensions();
             return Some(Seat {
                 position: row.position,
+                height,
+                width: width as f32,
+            });
+        }
+        if let Some(row) = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.general_entities.shown(id as i32))
+        {
+            let (width, height) = super::general::general_type_catalog().dimensions(row.type_slot);
+            return Some(Seat {
+                position: Vec3::new(row.position[0], row.position[1], row.position[2]),
                 height,
                 width: width as f32,
             });

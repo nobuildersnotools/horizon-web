@@ -335,6 +335,7 @@ fn frame<'a>(
         static_block_entities: Default::default(),
         visible_static_block_entity_sections: Default::default(),
         static_block_entity_stats: Default::default(),
+        still_skulls: None,
         entity_motion: Default::default(),
         entity_motion_posed: Default::default(),
         glowing: Default::default(),

@@ -4,6 +4,32 @@ use super::{Game, PassengerSlot, Tag, entity_nbt, write_attachments};
 use crate::game::{commands::Target, native_entities::target_id};
 
 impl Game<'_> {
+    pub(in crate::game) fn rider_ids(&self) -> Vec<u32> {
+        let mut ids = std::collections::HashSet::new();
+        ids.extend(
+            self.mob_objects()
+                .filter_map(|m| m.extra.mount.map(|_| m.id)),
+        );
+        ids.extend(
+            self.resident_entities
+                .general
+                .rows
+                .iter()
+                .filter_map(|r| r.mount.map(|_| r.id)),
+        );
+        ids.extend(
+            self.persist
+                .passenger_slots
+                .values()
+                .flatten()
+                .filter_map(|slot| match slot {
+                    PassengerSlot::Live(id) => Some(*id),
+                    PassengerSlot::Saved(_) => None,
+                }),
+        );
+        ids.into_iter().collect()
+    }
+
     /// Object-backed vehicles load their entire ordered tree themselves.
     pub(super) fn take_unmodeled_passengers(&self, tag: &mut Tag, own_loader: bool) -> Option<Tag> {
         if own_loader {
@@ -15,8 +41,13 @@ impl Game<'_> {
 }
 
 pub(super) fn take_passengers(tag: &mut Tag) -> Option<Tag> {
+    take_riders(tag, "Passengers")
+}
+
+/// What `tag` has under `key`, one of the [`entity_nbt::rider_keys`].
+pub(super) fn take_riders(tag: &mut Tag, key: &str) -> Option<Tag> {
     if let Tag::Compound(c) = tag {
-        c.remove(&"Passengers".into())
+        c.remove(&key.into())
     } else {
         None
     }
@@ -94,15 +125,15 @@ impl Game<'_> {
     /// `link_loaded_passenger` made, so a slot-linked boat, cart or primed
     /// TNT rides that vehicle even before residency publishes it.
     pub(in crate::game) fn slot_passenger_vehicle(&self, id: u32) -> Option<u32> {
-        self.persist
-            .passenger_slots
-            .iter()
-            .find_map(|(&vehicle, slots)| {
-                slots
-                    .iter()
-                    .any(|slot| matches!(slot, PassengerSlot::Live(rider) if *rider == id))
-                    .then_some(vehicle)
-            })
+        self.persist.passenger_slots.vehicle(id)
+    }
+
+    /// Whether a server's boat or cart rides something: such a vehicle rides through its slot only.
+    pub(in crate::game) fn vehicle_rides(&self, id: u32) -> bool {
+        self.remote.is_none()
+            && self
+                .slot_passenger_vehicle(id)
+                .is_some_and(|vehicle| self.passenger_object_present(vehicle))
     }
 
     /// Merge fresh riders by boarding order only on mixed vehicles. The
@@ -158,7 +189,13 @@ impl Game<'_> {
         }
         let mut seen = std::collections::HashSet::new();
         let mut slots = Vec::new();
-        for slot in self.persist.passenger_slots.get(&id).cloned().unwrap_or_default() {
+        for slot in self
+            .persist
+            .passenger_slots
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+        {
             match slot {
                 PassengerSlot::Live(rider) => {
                     let aboard = self
@@ -230,6 +267,15 @@ impl Game<'_> {
     }
 
     pub(super) fn load_passengers(&mut self, vehicle: u32, passengers: Tag) {
+        self.load_ordered_passengers(vehicle, passengers, Default::default());
+    }
+
+    pub(super) fn load_ordered_passengers(
+        &mut self,
+        vehicle: u32,
+        passengers: Tag,
+        data: entity_nbt::EntityData,
+    ) {
         let Tag::List(list) = passengers else { return };
         let kind = if let Some(mob) = self.mob_object(vehicle) {
             mob.kind.id.to_string()
@@ -248,21 +294,35 @@ impl Game<'_> {
             return;
         }
         self.load_entity_types();
+        let mut cursor = 0;
         for mut tag in list {
+            // Reserve this entire source subtree before any filter. A skipped
+            // rider must not lend its history to the next equal compound.
+            let mut child_data = data.for_pending(&tag, &mut cursor);
             let Some(kind) = entity_nbt::kind(&tag) else {
                 continue;
             };
             // A missing mod does not supply a factory. As for chunk roots,
             // keep its entire record opaque, subject to the quarantine bounds.
             if !self.passenger_creatable(&tag) {
+                let payload = child_data.take_anonymous(&tag);
                 if crate::game::general::quarantined_kind(&kind)
                     && let Some(at) = entity_nbt::position(&tag)
                     && !self.uuid_admission_refused(entity_nbt::uuid(&tag))
                     && self.general_quarantine_admits(&tag, &kind, at)
                     && let Some(id) = self.load_other(tag, &kind)
                 {
+                    self.attach_anonymous_data(id, payload);
                     self.link_loaded_passenger(id, vehicle);
                 }
+                continue;
+            }
+            // Whoever rode one that is in the level already rides `vehicle` itself.
+            if let Some(rest) = self.rest_of_general_tree(&tag, &mut child_data) {
+                log::warn!(
+                    "loading the saved {kind} on a vehicle without those of it that are live"
+                );
+                self.load_ordered_passengers(vehicle, Tag::List(rest), child_data);
                 continue;
             }
             let is_mob = self.res.mob_types().contains_key(&kind);
@@ -293,6 +353,7 @@ impl Game<'_> {
             } else {
                 take_passengers(&mut tag)
             };
+            let payload = child_data.take_anonymous(&tag);
             let before = self.next_entity;
             let key = self.world.chunks.canonical(super::chunk_of(at));
             let uuid = entity_nbt::uuid(&tag);
@@ -314,9 +375,10 @@ impl Game<'_> {
                 }
                 continue;
             };
+            self.attach_anonymous_data(id, payload);
             self.link_loaded_passenger(id, vehicle);
             if let Some(children) = children {
-                self.load_passengers(id, children);
+                self.load_ordered_passengers(id, children, child_data);
             }
         }
     }
@@ -364,12 +426,16 @@ impl Game<'_> {
                 _ => None,
             })
             .collect();
+        if riders.is_empty() {
+            return;
+        }
         riders.sort_unstable();
         riders.dedup();
         // The same freeze as `position_riders`, for the saved tree: a mob
         // passenger of a lazy vehicle (or below one) keeps its place until
         // the vehicle ticks again.
         let lazy = self.lazy_vehicle_passengers(&self.creatures.ticked);
+        let entity_ticking = self.entity_ticking_area();
         let mut depths = std::collections::HashMap::new();
         riders.retain(|id| {
             if lazy.contains(id) {
@@ -384,7 +450,12 @@ impl Game<'_> {
                 // ServerLevel.tickPassenger: only a ticked vehicle's riders
                 // ride-tick, and a retained off-level root never ticks, so
                 // nothing below it is seated again.
-                if self.persist.off_level.contains_key(&parent) || lazy.contains(&parent) {
+                if self.persist.off_level.contains_key(&parent)
+                    || self
+                        .mob_object(parent)
+                        .is_some_and(|mob| self.mob_vehicle_is_lazy(mob, &lazy, &entity_ticking))
+                    || !self.passenger_vehicle_ticked(parent)
+                {
                     return false;
                 }
                 path.push(parent);
@@ -394,6 +465,7 @@ impl Game<'_> {
             true
         });
         riders.sort_by_key(|id| depths[id]);
+        let mut moved = std::collections::HashSet::new();
         let index: std::collections::HashMap<u32, usize> = self
             .mobs
             .iter()
@@ -406,9 +478,12 @@ impl Game<'_> {
                 continue;
             };
             if let Some(&i) = index.get(&id) {
-                // Parents have already moved, including non-mob vehicles of
-                // mobs. Reuse the real mob attachment and specialized seats.
-                self.position_saved_mob_rider(i, &index);
+                // Parents that this pass moved need the specialized seat update. A rider
+                // mounted during the live pass is already seated, so repeating it would
+                // apply boat rotation twice.
+                let parent_moved = moved.contains(&parent);
+                self.position_saved_mob_rider(i, &index, parent_moved);
+                moved.insert(id);
                 continue;
             }
             let Some(target) = self.level_entity(id as i32) else {
@@ -424,8 +499,27 @@ impl Game<'_> {
                     target,
                     horizon_core::geometry::Vec3::new(at.x, at.y, at.z),
                 );
+                moved.insert(id);
             }
         }
+    }
+
+    /// `ServerLevel.tickPassenger` seats a passenger only after its vehicle
+    /// has had its own tick. Loading or retaining a tree must leave the saved
+    /// position alone until that boundary, including for boats and minecarts.
+    fn passenger_vehicle_ticked(&self, id: u32) -> bool {
+        if self.mob_object(id).is_some() {
+            return self.creatures.ticked.contains(&id);
+        }
+        if let Some(boat) = self.boat_object(id) {
+            return boat.last_tick == Some(self.ticks);
+        }
+        if let Some(cart) = self.cart_object(id) {
+            return cart.last_tick == Some(self.ticks);
+        }
+        // General entities and the local player have their own tick paths.
+        // Their existing seating path remains authoritative.
+        true
     }
 
     /// Entity.positionRider's MoveFunction is setPos, not a teleport: no
@@ -441,7 +535,13 @@ impl Game<'_> {
             with_entity_mut!(self, handle, entity => {
                 if entity.id() == id {
                     entity.set_position(at);
-                    *entity.velocity_mut() = horizon_core::geometry::Vec3::ZERO;
+                    // These start their riding tick from rest and keep the motion it leaves.
+                    if !matches!(
+                        target,
+                        Target::Stand(_) | Target::Boat(_) | Target::Cart(_)
+                    ) {
+                        *entity.velocity_mut() = horizon_core::geometry::Vec3::ZERO;
+                    }
                 }
             });
         }
@@ -482,7 +582,7 @@ impl Game<'_> {
                 }
             }
             Target::Dragon(id) => {
-                if let Some(e) = self.dragon.as_mut().filter(|e| e.id == id) {
+                if let Some(e) = self.dragon.get_mut(id) {
                     e.position = at;
                 }
             }
@@ -551,8 +651,14 @@ impl Game<'_> {
         self.crystals.retain(|e| !gone.contains(&e.id));
         self.breath_clouds.retain(|e| !gone.contains(&e.id));
         self.ominous_spawners.retain(|e| !gone.contains(&e.id));
-        if self.dragon.as_ref().is_some_and(|e| gone.contains(&e.id)) {
-            self.dragon.discard();
+        let dragon_ids: Vec<_> = self
+            .dragon
+            .iter()
+            .filter(|dragon| gone.contains(&dragon.id))
+            .map(|dragon| dragon.id)
+            .collect();
+        for id in dragon_ids {
+            self.remove_resident_dragon(id);
         }
         for &id in gone {
             self.release_vehicle_container(id);
@@ -598,7 +704,7 @@ impl Game<'_> {
             .and_then(target_id);
         // An entity a mod kept out of the saves (`entity_set_saved`) is not written.
         id.is_none_or(|id| {
-            !self.persist.unsaved.contains(&id) && self.passenger_vehicle(id).is_none()
+            !self.persist.unsaved.contains(&id) && self.save_vehicle_of(id).is_none()
         })
     }
 }

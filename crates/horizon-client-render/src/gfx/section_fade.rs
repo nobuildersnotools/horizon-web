@@ -3,7 +3,7 @@ use crate::fast_hash::FxHashMap;
 use horizon_os::time::Instant;
 
 /// A section's instance: its camera-relative origin and its UV step, negated
-/// past its fade code while it fades in over far terrain (`lod::instance`).
+/// past its fade code while it fades in over far terrain (`lod::Visible::instance`).
 pub(super) fn section_instance(origin: [f32; 3], fade: u32, visibility: f32) -> [f32; 4] {
     let step = 1.0 / crate::mesher::UV_STEPS;
     [
@@ -58,3 +58,15 @@ pub(super) struct FadeInputs<'a> {
 }
 /// `LevelRenderer.CHUNK_VISIBILITY_THRESHOLD`: a section's block entities wait for it.
 pub(super) const CHUNK_VISIBILITY_THRESHOLD: f32 = 0.3;
+
+/// `LevelRenderer.isSectionCompiledAndVisible`: whether a compiled section
+/// uploaded at `uploaded` (if tracked) has reached `CHUNK_VISIBILITY_THRESHOLD`
+/// for `fade_ms` at `now`.
+pub(super) fn section_compiled_and_visible(
+    compiled: bool,
+    uploaded: Option<&Instant>,
+    fade_ms: u64,
+    now: Instant,
+) -> bool {
+    compiled && section_visibility(uploaded, fade_ms, now) >= CHUNK_VISIBILITY_THRESHOLD
+}

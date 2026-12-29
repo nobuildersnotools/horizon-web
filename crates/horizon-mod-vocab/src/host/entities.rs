@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The host's methods both sides share of the `entities` area, implemented by the game and reached through [`Host`].
 #[horizon_mod_api_macros::host_area]
@@ -28,8 +27,9 @@ pub trait EntitiesHost {
     /// `block_state`, `block`, `block_property`, `clip`, `collision_boxes`,
     /// `has_collisions`, and the fluid reads built on `block_state`
     /// (`fluid_shape`, `fluid_height`, `fluid_height_for_camera`,
-    /// `fluid_can_be_replaced_with`). Its other reads, its entity reads and
-    /// every write refuse it. It answers None while the server has the level
+    /// `fluid_can_be_replaced_with`). Its `no_collision` read with no source
+    /// also checks that view's collidable entities. Its other reads, its entity
+    /// reads and every write refuse it. It answers None while the server has the level
     /// closed; a close and a later open within the same client level make the
     /// old handle read again. A login, a reconfiguration or a respawn into
     /// another level replaces the client level: the old handle stays stale and
@@ -46,10 +46,12 @@ pub trait EntitiesHost {
     /// Side: both.
     /// Whether `id` names an entity type in the game's registry (`EntityType.byString` finds it),
     /// such as `minecraft:zombie` or a mod's type. The check is literal: `id` is compared as
-    /// written, with its namespace (a bare `zombie` is not in the registry). The answer comes
-    /// from the loaded entity-type registry, which loads with the first world, so it is false
-    /// while no world has loaded it. Use it to validate a configured id before a mod acts on it,
-    /// for example whitelist or blacklist entries, which the game drops when unknown.
+    /// written, with its namespace (a bare `zombie` is not in the registry). A general
+    /// type a mod declared answers true from the time the mods' declarations are installed. Any
+    /// other answer comes from the loaded entity-type registry, which loads with the first world,
+    /// so it is false while no world has loaded it. Use it to validate a configured id before a
+    /// mod acts on it, for example whitelist or blacklist entries, which the game drops when
+    /// unknown.
     #[access(Metadata)]
     fn entity_type_exists(&self, id: &str) -> bool;
     /// Side: both.
@@ -342,6 +344,13 @@ pub trait EntitiesBackend {
     /// 379.
     #[access(WorldOnly)]
     fn entity_on_ground(&self, entity: EntityRef) -> Option<bool>;
+    /// Side: both.
+    /// How far the creeper `entity` has swollen toward its blast (`Creeper.getSwelling`),
+    /// `partial` of the way from its last tick to this one: 0 while calm, 1 two ticks before
+    /// the end of its fuse, and a little over 1 in those two ticks, as in vanilla. None for a
+    /// stale handle or any other entity. API @API:creeper_swelling@.
+    #[access(WorldOnly)]
+    fn entity_creeper_swelling(&self, entity: EntityRef, partial: f32) -> Option<f32>;
     /// Side: server.
     /// Whether the living entity collided horizontally on its last move
     /// (`Entity.horizontalCollision`): a mob's last move, or a server player's
@@ -611,7 +620,7 @@ pub trait EntitiesBackend {
     fn entity_is_shift_key_down(&self, entity: EntityRef) -> Option<bool>;
     /// Side: both.
     /// Whether the entity crouches (`Entity.isCrouching`: the crouching
-    /// pose).
+    /// pose). A fox answers from its own flag and keeps its pose.
     /// On a client, the local player's own (`LocalPlayer`'s); None for any other entity there.
     #[access(WorldOnly)]
     fn entity_is_crouching(&self, entity: EntityRef) -> Option<bool>;
@@ -664,7 +673,8 @@ pub trait EntitiesBackend {
     /// Side: both.
     /// Whether the entity is on fire (`Entity.isOnFire`): not fire-immune, not
     /// overridden false (`WitherSkull`, `ShulkerBullet`), and either burning
-    /// (`fire_ticks > 0`) or carrying the client shared on-fire flag. Every
+    /// (`fire_ticks > 0`) or carrying the client shared on-fire flag. A
+    /// charged blaze is on fire too, though it is fire-immune. Every
     /// entity kind answers on a server; on a client, the local player's own
     /// fire state, and None for any other entity there. None for stale handles.
     #[access(WorldOnly)]
@@ -1020,6 +1030,21 @@ pub trait EntitiesBackendMut {
     #[access(WorldOnly)]
     fn entity_reset_fall_distance(&mut self, entity: EntityRef) -> bool;
     /// Side: server.
+    /// Recalculates the entity's size the way vanilla's `Entity.refreshDimensions` does,
+    /// asking `entity_size` again even though the entity's pose and vanilla size did not
+    /// change: for a form change that resizes it while the cached answer would still hold.
+    /// The new answer's width, height and eye height take effect at once. A mob whose box
+    /// grew is moved to the nearest free spot where it fits, as vanilla's
+    /// `fudgePositionAfterSizeChange` does for a small mob past its first tick; a player is
+    /// never fudged, so it keeps its feet, and its box is re-centred where it stands
+    /// (`reapplyPosition`). For a mob and a player (the server's own player and each guest).
+    /// The server's copy is resized, where collision and movement read it. A client is not
+    /// sent an arbitrary answer: as with `entity_size`, each side computes its own, so a
+    /// guest's own client takes the answer on its next pose or `minecraft:scale` change.
+    /// False for another kind, a stale handle, or on a client.
+    #[access(WorldOnly)]
+    fn entity_refresh_dimensions(&mut self, entity: EntityRef) -> bool;
+    /// Side: server.
     /// Sets whether a player is swimming (`Entity.setSwimming`), the flag the next water
     /// update reads: a swimming player keeps the swimming pose and its swim speed until the
     /// water says otherwise. Server players and guests; a mob's swim is its own AI's and
@@ -1347,12 +1372,13 @@ pub trait EntitiesBackendMut {
     ///
     /// Players and mobs can ride a mob, boat, minecart or generic seat entity
     /// (an armor stand, display, marker or interaction). General entities
-    /// can ride a mob, boat or minecart. Returns false for
+    /// can ride a mob, boat, minecart or another general entity, stacked at
+    /// most 16 riders deep (what a save can hold). Returns false for
     /// unsupported entity pairs, stale or held-out handles, a full stored
     /// vehicle, a cycle, or a canceled mount or dismount. Mob vehicle capacity
     /// follows its species; minecarts store one passenger and boats store one
     /// mob and up to two passengers in total. Generic seats admit one passenger unless forced.
-    /// `force` bypasses normal admission checks, not these storage limits.
+    /// `force` bypasses normal admission checks and can exceed the seat limit.
     /// Player boarding cooldown and the strider's
     /// eye-in-lava admission check are not represented by the game.
     #[access(WorldOnly)]
@@ -1442,6 +1468,21 @@ pub trait EntitiesBackendMut {
     #[access(WorldOnly)]
     fn entity_extinguish_fire(&mut self, entity: EntityRef) -> bool;
     /// Side: server.
+    /// `Entity.thunderHit` for one entity, as if a harmless visual-only bolt
+    /// struck it alone: asks `entity_struck_by_lightning` first with `entity`
+    /// and a synthetic bolt handle (no LightningBolt is added to the level and
+    /// nothing flashes or sounds), then applies the target's lightning effect.
+    /// Mobs follow their override (`Pig`, `Villager`, `MushroomCow`, `Creeper`,
+    /// `Turtle`, `CopperGolem`), and the base hit adds 8 seconds of fire and 5
+    /// lightning damage. With `burn` false the entity's fire ticks are put back
+    /// as they were before the hit; true keeps the hit's fire ticks. Supports
+    /// players, guests, living mobs, dropped items, boats, minecarts,
+    /// experience orbs and cushions, and never hits another entity. `None` for
+    /// a stale or unsupported handle; `Some(false)` when the hook cancelled the
+    /// hit; `Some(true)` when the target's `thunderHit` ran.
+    #[access(WorldOnly)]
+    fn entity_thunder_hit(&mut self, entity: EntityRef, burn: bool) -> Option<bool>;
+    /// Side: server.
     /// Sets the entity's air (`Entity.setAirSupply`).
     #[access(WorldOnly)]
     fn entity_set_air_supply(&mut self, entity: EntityRef, air: i32) -> bool;
@@ -1522,7 +1563,7 @@ pub trait EntitiesBackendMut {
     /// centered horizontally on its feet, overriding its declared type dimensions. Non-finite or
     /// negative values are refused. Overrides are session-only: they are not saved and revert to
     /// the declared dimensions on reload. False for any other entity kind, a stale handle, or on
-    /// a client.
+    /// a client. Also false for a collidable type: clients build its box from the declared size.
     #[access(WorldOnly)]
     fn entity_set_dimensions(&mut self, entity: EntityRef, width: f64, height: f64) -> bool;
     /// Side: server.
@@ -1538,6 +1579,13 @@ pub trait EntitiesBackendMut {
         entity: EntityRef,
         bounds: Option<[[f64; 3]; 2]>,
     ) -> bool;
+    /// Side: server.
+    /// Sets whether a declared general entity is pickable by the player crosshair
+    /// (`Entity.isPickable`), overriding its declared type default. Overrides are session-only:
+    /// they are not saved and revert to the declared type default on reload. False for any other
+    /// entity kind, a stale handle, or on a client.
+    #[access(WorldOnly)]
+    fn entity_set_pickable(&mut self, entity: EntityRef, pickable: bool) -> bool;
     /// Side: server.
     /// Sets the entity's no-gravity flag (`Entity.setNoGravity`).
     /// Dropped items answer too, and mark themselves for syncing so clients

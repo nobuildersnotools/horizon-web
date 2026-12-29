@@ -4,10 +4,13 @@
 #[path = "profiler/firefox.rs"]
 mod firefox;
 use crate::content::crash::ModCall;
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+use horizon_os::time::Instant;
 use std::cell::{Cell, UnsafeCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
 use std::time::Instant;
 
 const THREADS: usize = 64;

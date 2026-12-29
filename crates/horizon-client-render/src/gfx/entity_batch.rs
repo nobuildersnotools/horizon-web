@@ -93,6 +93,27 @@ pub fn collect_dynamic_texture_runs(
     out.push((handle, start..quads.len() as u32));
 }
 
+/// Append the posed copies in the same coordinate system as the CPU
+/// runs. They can follow a gap of other materials and outlines.
+pub(super) fn append_cutout_runs(
+    out: &mut Vec<(u32, std::ops::Range<u32>)>,
+    start: u32,
+    cutouts: &[(u32, super::entity_skin::SkinJob)],
+) {
+    for &(handle, ref job) in cutouts {
+        let first = start + job.dst / 4;
+        let end = first + job.count / 4;
+        if let Some((last, range)) = out.last_mut()
+            && *last == handle
+            && range.end == first
+        {
+            range.end = end;
+        } else {
+            out.push((handle, first..end));
+        }
+    }
+}
+
 /// Coalesces consecutive hand quads into `(Option<dynamic_handle>, quad_range)` runs when at
 /// least one quad samples a standalone dynamic GPU texture; leaves `out` empty otherwise.
 pub fn collect_hand_dynamic_runs(
@@ -124,6 +145,8 @@ pub fn collect_hand_dynamic_runs(
 
 /// Shared renderer resources passed into [`EntityDynamicTextures::prepare`].
 pub(super) struct EntityDynamicContext<'a> {
+    pub cutouts: &'a [(u32, super::entity_skin::SkinJob)],
+    pub cutout_start: u32,
     pub device: &'a wgpu::Device,
     pub entity_bindings: &'a wgpu::BindGroupLayout,
     pub globals: &'a wgpu::Buffer,
@@ -205,7 +228,7 @@ impl EntityDynamicTextures {
         self.hand_groups
             .retain(|handle, (revision, _)| store.revision(*handle) == Some(*revision));
         collect_hand_dynamic_runs(hand.as_chunks::<4>().0, &mut self.hand_runs);
-        let has_world = opaque_quads > 0 || translucent_quads > 0;
+        let has_world = opaque_quads > 0 || translucent_quads > 0 || !ctx.cutouts.is_empty();
         let has_hand = !self.hand_runs.is_empty();
         if !has_world && !has_hand {
             return;
@@ -223,9 +246,12 @@ impl EntityDynamicTextures {
                     &mut self.translucent_runs,
                 );
             }
+            append_cutout_runs(&mut self.opaque_runs, ctx.cutout_start, ctx.cutouts);
         }
-        let sampler = store.sampler(ctx.device);
-        let make_group = |globals: &wgpu::Buffer, view: &wgpu::TextureView, label: &'static str| {
+        let make_group = |globals: &wgpu::Buffer,
+                          view: &wgpu::TextureView,
+                          sampler: &wgpu::Sampler,
+                          label: &'static str| {
             ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: ctx.entity_bindings,
@@ -240,7 +266,7 @@ impl EntityDynamicTextures {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
+                        resource: wgpu::BindingResource::Sampler(sampler),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -266,11 +292,17 @@ impl EntityDynamicTextures {
             })
         };
         for &(handle, _) in self.opaque_runs.iter().chain(self.translucent_runs.iter()) {
-            let (view, rev) = store.view_and_revision(ctx.device, uploads, encoder, handle);
+            let (view, sampler, rev) =
+                store.view_sampler_and_revision(ctx.device, uploads, encoder, handle);
             if rev == 0 {
                 self.groups.remove(&handle);
                 if self.missing.is_none() {
-                    self.missing = Some(make_group(ctx.globals, &view, "Entity dynamic missing"));
+                    self.missing = Some(make_group(
+                        ctx.globals,
+                        &view,
+                        &sampler,
+                        "Entity dynamic missing",
+                    ));
                 }
                 continue;
             }
@@ -280,7 +312,7 @@ impl EntityDynamicTextures {
                     handle,
                     (
                         rev,
-                        make_group(ctx.globals, &view, "Entity dynamic texture"),
+                        make_group(ctx.globals, &view, &sampler, "Entity dynamic texture"),
                     ),
                 );
             }
@@ -289,12 +321,17 @@ impl EntityDynamicTextures {
             let Some(handle) = handle else {
                 continue;
             };
-            let (view, rev) = store.view_and_revision(ctx.device, uploads, encoder, handle);
+            let (view, sampler, rev) =
+                store.view_sampler_and_revision(ctx.device, uploads, encoder, handle);
             if rev == 0 {
                 self.hand_groups.remove(&handle);
                 if self.hand_missing.is_none() {
-                    self.hand_missing =
-                        Some(make_group(ctx.hand_globals, &view, "Hand dynamic missing"));
+                    self.hand_missing = Some(make_group(
+                        ctx.hand_globals,
+                        &view,
+                        &sampler,
+                        "Hand dynamic missing",
+                    ));
                 }
                 continue;
             }
@@ -307,7 +344,7 @@ impl EntityDynamicTextures {
                     handle,
                     (
                         rev,
-                        make_group(ctx.hand_globals, &view, "Hand dynamic texture"),
+                        make_group(ctx.hand_globals, &view, &sampler, "Hand dynamic texture"),
                     ),
                 );
             }
@@ -373,6 +410,10 @@ pub const TRANSLUCENT_GLINT_ITEM_OVERLAY: u32 = 33;
 /// the glint still adds its shimmer, but the output alpha is the vertex alpha, with no
 /// glint-strength floor (overlay 33's `glint_over` would stop the fade at that floor).
 pub const FADED_GLINT_ITEM_OVERLAY: u32 = 46;
+/// `Vertex::glint_uv.y` of a plain item quad `WorldSink` hands to a pack's `core/item`
+/// (`core_models::World`); `glint_uv.x` holds the shade baked into its colour. Past every UV
+/// and positive, so neither a glint nor an entity model's source rect.
+pub const CORE_ITEM_QUAD: f32 = 2.0;
 /// The overlay of text in `Font.DisplayMode.POLYGON_OFFSET` (text displays):
 /// drawn like an ordinary entity, pulled toward the camera.
 pub const TEXT_POLYGON_OFFSET_OVERLAY: u32 = 35;
@@ -457,7 +498,7 @@ pub(super) struct ParticleRoom<'a> {
 }
 
 #[inline]
-fn quad_distance_sq(q: &[Vertex; 4]) -> f32 {
+pub(super) fn quad_distance_sq(q: &[Vertex; 4]) -> f32 {
     let dx = (q[0].pos[0] + q[2].pos[0]) * 0.5;
     let dy = (q[0].pos[1] + q[2].pos[1]) * 0.5;
     let dz = (q[0].pos[2] + q[2].pos[2]) * 0.5;
@@ -765,6 +806,30 @@ impl EntityBatch {
         self.oit = oit;
         self.tag_kinds(&counts);
         counts.map(|count| count as u32)
+    }
+
+    /// Keep a common UV origin for each cutout held-item quad in the upload copy. The low
+    /// two light bytes are still sky and block. `vs_entity` uses the other two to interpolate
+    /// small offsets from the origin instead of coordinates thousands of texels into the atlas.
+    pub(super) fn set_hand_uv_origins(&mut self, made_hand_start: usize) {
+        // Above SIGN_OFFSET. Native terrain uses the entire high half for its layer,
+        // so this flag is only valid on the two cutout item overlays.
+        const HAND_UV_ORIGIN: u32 = 1 << 31;
+        for range in [self.hand.clone(), made_hand_start..self.combined.len()] {
+            for quad in self.combined[range].as_chunks_mut::<4>().0 {
+                if quad[0].normal != crate::mesher::CULL_BACK
+                    || !matches!(quad[0].layer & 0xffff, 0 | 7)
+                    || quad.iter().any(|v| v.light >> 16 != 0)
+                {
+                    continue;
+                }
+                let [u, v] = quad[0].uv.map(|x| u32::from((x * 256.0) as u8));
+                for vertex in quad {
+                    vertex.layer |= HAND_UV_ORIGIN;
+                    vertex.light |= (u << 16) | (v << 24);
+                }
+            }
+        }
     }
 
     /// After `update`: the hand's quads take its kind, for the entity stage that lights them, and

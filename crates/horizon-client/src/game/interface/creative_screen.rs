@@ -56,8 +56,9 @@ impl Game<'_> {
 
         let paintings = self.painting_variants();
         let is_placeable = |id: &str| paintings.placeable.iter().any(|p| p.as_ref() == id);
-        if !self.creative_screen.matches_painting_holders(
-            paintings.all.iter().map(|v| {
+        if !self
+            .creative_screen
+            .matches_painting_holders(paintings.all.iter().map(|v| {
                 (
                     v.id.as_ref(),
                     v.width,
@@ -66,8 +67,8 @@ impl Game<'_> {
                     v.title.as_ref(),
                     v.author.as_ref(),
                 )
-            }),
-        ) {
+            }))
+        {
             let holders = paintings
                 .all
                 .iter()
@@ -89,8 +90,9 @@ impl Game<'_> {
             .instrument_tag_order
             .get("minecraft:goat_horns")
             .map_or(&[][..], Vec::as_slice);
-        if !self.creative_screen.matches_instrument_holders(
-            horns.iter().map(|id| {
+        if !self
+            .creative_screen
+            .matches_instrument_holders(horns.iter().map(|id| {
                 (
                     id.as_str(),
                     items
@@ -98,8 +100,8 @@ impl Game<'_> {
                         .get(id)
                         .and_then(|i| i.description.as_ref()),
                 )
-            }),
-        ) {
+            }))
+        {
             let holders = horns
                 .iter()
                 .map(|id| horizon_client::creative::InstrumentHolder {
@@ -302,8 +304,11 @@ impl Game<'_> {
             return;
         };
         let (x, y, w, h) = Self::tooltip_geometry(atlas, &lines, at, screen, [0.0; 2]);
-        self.tooltip_box(batch, None, x, y, w, h);
-        Self::tooltip_text(batch, atlas, &lines, x, y);
+        let (scale, offset) = self.tooltip_transform(None, [x, y, w, h], screen);
+        batch.draw_transformed([x, y], scale, offset, |batch| {
+            self.tooltip_box(batch, None, x, y, w, h);
+            Self::tooltip_text(batch, atlas, &lines, x, y);
+        });
     }
     /// `CreativeModeInventoryScreen.getTooltipFromContainerItem`: the lines
     /// that follow the item's name, none for a category tab's own grid slots
@@ -498,28 +503,39 @@ impl Game<'_> {
             let trash = Self::creative_trash_hovered(batch, cursor);
             let (tx, ty) = Creative::TRASH_POSITION;
             // Destroy Item is no slot of the menu, and is clicked like one.
-            horizon_client::widgets::target_as([ox + tx, oy + ty, 16.0, 16.0], horizon_client::widgets::Kind::Slot);
+            horizon_client::widgets::target_as(
+                [ox + tx, oy + ty, 16.0, 16.0],
+                horizon_client::widgets::Kind::Slot,
+            );
             if trash {
-                self.draw_slot_highlight(batch, false, ox + tx, oy + ty);
+                self.draw_slot_highlight(batch, false, ox + tx, oy + ty, None);
             }
             self.draw_hovered_slot_highlight(batch, false, ox, oy);
             self.draw_inventory_slots(batch, ox, oy);
             if trash {
-                self.draw_slot_highlight(batch, true, ox + tx, oy + ty);
+                self.draw_slot_highlight(batch, true, ox + tx, oy + ty, None);
             }
             self.draw_hovered_slot_highlight(batch, true, ox, oy);
         } else {
             let window = self.creative_screen.display_window(&self.pack.names);
             for (slot, (dx, dy)) in Creative::display_slots() {
-                horizon_client::widgets::target_as([ox + dx, oy + dy, 16.0, 16.0], horizon_client::widgets::Kind::Slot);
-                let Some(stack) = window.stack(slot) else {
-                    continue;
-                };
+                horizon_client::widgets::target_as(
+                    [ox + dx, oy + dy, 16.0, 16.0],
+                    horizon_client::widgets::Kind::Slot,
+                );
                 let (x, y) = (ox + dx, oy + dy);
                 let over = hovered_slot == Some(slot);
+                let index = (slot - Creative::DISPLAY) as i32;
                 if over {
-                    self.draw_slot_highlight(batch, false, x, y);
+                    self.draw_slot_highlight(batch, false, x, y, Some(("creative", index)));
                 }
+                // An empty cell is a slot too: it lights up like a full one.
+                let Some(stack) = window.stack(slot) else {
+                    if over {
+                        self.draw_slot_highlight(batch, true, x, y, Some(("creative", index)));
+                    }
+                    continue;
+                };
                 self.draw_item(batch, stack, x, y);
                 if horizon_client::widgets::narrating() {
                     // The item, with its column and row in the grid (26.4).
@@ -537,21 +553,24 @@ impl Game<'_> {
                     });
                 }
                 if over {
-                    self.draw_slot_highlight(batch, true, x, y);
+                    self.draw_slot_highlight(batch, true, x, y, Some(("creative", index)));
                     hovered = Some((stack.clone(), true));
                 }
             }
             let drag = self.drag_view();
             for c in 0..9 {
                 let (x, y) = (ox + 9.0 + c as f32 * 18.0, oy + 112.0);
-                horizon_client::widgets::target_as([x, y, 16.0, 16.0], horizon_client::widgets::Kind::Slot);
+                horizon_client::widgets::target_as(
+                    [x, y, 16.0, 16.0],
+                    horizon_client::widgets::Kind::Slot,
+                );
                 let over = hovered_slot == Some(c);
                 if over {
-                    self.draw_slot_highlight(batch, false, x, y);
+                    self.draw_slot_highlight(batch, false, x, y, Some(("creative", 45 + c as i32)));
                 }
                 self.draw_slot_item(batch, drag.as_ref(), c, &self.inventory[c], x, y);
                 if over {
-                    self.draw_slot_highlight(batch, true, x, y);
+                    self.draw_slot_highlight(batch, true, x, y, Some(("creative", 45 + c as i32)));
                     hovered = self.inventory[c].clone().map(|s| (s, false));
                 }
             }
@@ -718,9 +737,10 @@ impl Game<'_> {
                 && cy < oy + ty + 32.0
         });
         if let Some(i) = clicked {
-            select_creative_tab(&mut self.creative_screen, &mut self.inv_clicks, i);
-            self.build_screen();
-            self.refresh_saved_hotbars();
+            if press_creative_tab(&mut self.creative_screen, &mut self.inv_clicks, i, right) {
+                self.build_screen();
+                self.refresh_saved_hotbars();
+            }
             self.inv_drag = None;
             self.last_inv_click = None;
             return;

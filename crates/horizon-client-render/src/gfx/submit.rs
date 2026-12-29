@@ -56,6 +56,8 @@ impl<T> MaybeSend for T {}
 
 /// A frame for the submit thread: its commands and, in a window, the surface to present.
 pub struct Job {
+    /// Command buffers submitted with the frame, ahead of `encoder`'s.
+    pub head: Vec<wgpu::CommandBuffer>,
     pub encoder: wgpu::CommandEncoder,
     pub surface: Option<wgpu::SurfaceTexture>,
     pub after: Option<AfterSubmit>,
@@ -99,6 +101,12 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// The queue itself, without waiting for a frame on the submit thread: for writes into
+    /// buffers no frame has used, which may land before or after it.
+    pub(crate) fn unordered(&self) -> wgpu::Queue {
+        self.queue.clone()
+    }
+
     /// `threaded`: frames may go to a submit thread (the renderer asks [`wanted`]).
     pub fn new(queue: wgpu::Queue, threaded: bool) -> Self {
         #[allow(unused_mut)]
@@ -129,9 +137,9 @@ impl Queue {
                 .spawn(move || {
                     for Sent { job, first, device } in job_rx {
                         let device = device.as_ref();
-                        // What goes ahead of the frame is submitted on its own, so the frame
-                        // running out of video memory does not take it along. Skip the error scope
-                        // when no copies were staged ahead of the frame (steady-state frames).
+                        // What goes ahead of the frame is submitted on its own, so the frame running
+                        // out of video memory does not take it along. Skip the error scope when no
+                        // copies were staged ahead of the frame (steady-state frames).
                         let ahead = first.and_then(|first| {
                             out_of_memory(device, || {
                                 queue.submit([first]);
@@ -140,12 +148,16 @@ impl Queue {
                         });
                         let (commands, lost) = out_of_memory(device, || job.encoder.finish());
                         // Given up where finishing it ran out of video memory (#13624), as its
-                        // commands may hold what failed: its readbacks (`after`) still start, as
-                        // one never started would hold its slot for good, its image is presented
-                        // as wgpu clears an image nothing drew to, and the renderer is told
-                        // (`take_lost`).
-                        let commands = lost.is_none().then_some(commands);
-                        let (submission, failed) = out_of_memory(device, || queue.submit(commands));
+                        // commands may hold what failed: its readbacks (`after`) still start, as one
+                        // never started would hold its slot for good, its image is presented as wgpu
+                        // clears an image nothing drew to, and the renderer is told (`take_lost`).
+                        let commands = lost.is_none().then(|| {
+                            let mut all = job.head;
+                            all.push(commands);
+                            all
+                        });
+                        let (submission, failed) =
+                            out_of_memory(device, || queue.submit(commands.into_iter().flatten()));
                         if ahead.is_some() {
                             lost_copies.store(true, Ordering::Release);
                         }
@@ -180,9 +192,7 @@ impl Queue {
         this
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Landing>> {
-        self.landing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        horizon_os::sync::lock(&self.landing).unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     /// Whether frames can go to the submit thread.
     pub fn threaded(&self) -> bool {
@@ -351,6 +361,7 @@ mod tests {
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(&middle, 0, &read, 0, 4);
         let job = Job {
+            head: Vec::new(),
             encoder,
             surface: None,
             after: None,
@@ -383,6 +394,7 @@ mod tests {
             let mut encoder = device.create_command_encoder(&Default::default());
             encoder.copy_buffer_to_buffer(&source, 0, &copy, 0, 4);
             let job = Job {
+                head: Vec::new(),
                 encoder,
                 surface: None,
                 after: None,

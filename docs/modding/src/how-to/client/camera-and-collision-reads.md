@@ -104,6 +104,11 @@ So a mod can aim a ray or collide a box through a portal. They never write and n
 column the client doesn't hold is `None`, for a collision box as soon as its walk reaches one. `clip`
 keeps its traversal limit and `collision_boxes` its cell cap.
 
+`level.no_collision(host, None, aabb)` checks the viewed level's blocks and collidable
+entities, including boats and living shulkers. It ignores the border. A source entity must
+belong to the queried level, so passing the local player's handle to a viewed level returns
+`None` even when the two worlds use the same entity IDs.
+
 The handle is `None` while the server has the level closed. If the server closes the level and opens it
 again within the same client level, the old handle reads again. A login, a reconfiguration or a respawn
 into another level replaces the client level: the old handle stays stale for good, and the mod calls
@@ -171,6 +176,42 @@ in distant terrain or return a block behind a targeted entity.
 `true` for an alive living target inside the current main-hand attack reach,
 and `false` otherwise or without a logged-in local client player.
 
+`ClientHost::client_living_snapshot(entity)` reads a tracked living entity
+as this client holds it, for a Jade or WAILA style tooltip over the
+crosshair target: kind, health, maximum health, absorption, alive, baby,
+tamed, sitting, the eight equipment slots in `EquipmentSlot` order, and
+the active effects the client holds. It answers for the local player and
+for entities the server tracks to this window, on any server, from state
+already sent for rendering; it asks the server for nothing. `None` means
+a stale handle, an untracked or non-living entity, or no client world. A
+`None` field inside the snapshot means unknown here, never zero, empty or
+false: a kind that cannot be tamed reads `tamed: None`, everything about an
+entity reads `None` until the server's data for it arrived (the local
+player's health until its first health packet, its equipment until its
+inventory), and a tracked mob's effects read `None` until the server
+sends effect state (it does so for its riders), while the local player's
+empty effect list is `Some` because the client knows it. The snapshot is
+a plain read-only value with no conversion into `LivingRef`;
+`Host::living` on a client still resolves only the local player, because
+that handle carries writes.
+
+`ClientHost::client_display_text(entity)` reads the text of a text display the server shows this
+client, such as a hologram label or timer, as the display draws it from the entity data the
+server sent (a string's legacy `§` codes are applied as colours, not kept as characters, unlike
+vanilla's `TextDisplay.getText`). It is empty
+when the server sent none (the default), and `None` for a stale handle, an entity this client is
+not shown, or another kind of entity.
+
+`ClientHost::client_item_entity_stack(entity)` reads the stack of a dropped item entity the server
+shows this client (`ItemEntity.getItem`), as this client holds it. It is `None` for a stale handle, an
+entity this client is not shown, another kind of entity, or an empty or unreadable stack.
+
+`ClientHost::client_entity_flags(entity)` reads whether an entity the server shows this client is
+`invisible` and `glowing`, as the server synced them (`Entity.DATA_SHARED_FLAGS_ID`): use it to tell
+an invisible armor stand that carries a label from a visible entity. An invisibility effect the
+server does not send to this client reads as visible. `None` for a stale handle, an entity this
+client is not shown (the local player included) or no client world.
+
 A client `EntityRef` supports `bounding_box(host)`, `eye_height(host)` and
 `eye_position(host)`. For the local player these use the current predicted body and pose;
 for a tracked target they use the client's displayed body. Stale handles and entities the
@@ -194,6 +235,20 @@ These read the local player as the client sees it. None of them sends packets.
   it on `minecraft:brand` (`ClientPacketListener.serverBrand`): "vanilla", "Paper", "horizon" and so
   on, the integrated server's in single player. `None` outside a world or before the server sends
   one.
+- `host.client_scoreboard()` gives a read-only `ClientScoreboard` snapshot, or `None` outside a
+  logged-in client world. This includes only the objectives and scores received by this connection,
+  even in single player. `board.objective("points")` and `board.display_objective(DisplaySlot::Sidebar)`
+  return a `ClientObjective` with its title, render type, slots and rows. `objective.score("Alex")`
+  gives a `ScoreRow` with its holder key, raw `value` and optional display name. A missing row
+  is `None`, distinct from zero. Hidden `#` names and rows beyond the HUD limit are included.
+  Temporary personal sidebars and per-viewer slot objectives don't replace the received world
+  assignments here. Ask again for updates. Editing the snapshot changes neither the HUD nor the server.
+- `ClientHost::client_session().client_sidebar()` is the scoreboard sidebar as the HUD draws it:
+  `ClientSidebar { title, lines }`, each `ClientSidebarLine` with the drawn `name` (display name or
+  holder, with its team's prefix, suffix and colour), the `score` text after its number format
+  (empty for a blank one) and the `value`. Lines come highest value first, then by holder name
+  ignoring case (not the drawn `name`), without `#` holders and at most the 15 drawn. It is `None` with no objective in the sidebar
+  or outside a world.
 - `ClientHost::client_session().client_tab_list()` is the player list as the Tab overlay draws it:
   `ClientTabList { entries, header, footer }`. Each `ClientTabListEntry` has the profile `name`,
   `uuid`, `game_mode`, `latency` and the `display` text as drawn (`getNameForDisplay`: the display

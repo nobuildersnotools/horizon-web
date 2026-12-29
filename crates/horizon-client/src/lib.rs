@@ -6,6 +6,10 @@ extern crate self as horizon_client;
 // The browser's stand-in for ureq: the same calls, every request failing as if offline.
 #[cfg(target_arch = "wasm32")]
 extern crate horizon_ureq_web as ureq;
+// The `#[test]` of this whole crate: a build may leave the daily tests out.
+#[cfg(test)]
+#[macro_use(test)]
+extern crate horizon_test_macros;
 pub use horizon_client_lib::carrier_store;
 pub use horizon_client_lib::*;
 #[doc(hidden)]

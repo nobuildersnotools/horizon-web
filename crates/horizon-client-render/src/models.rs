@@ -1,10 +1,9 @@
 //! A blockstate-driven inspection gallery, separate from gameplay simulation.
 pub mod catalog;
-mod cube;
 use crate::{Result, sprites::Sprites};
 pub use catalog::StateModels;
 use catalog::descriptor;
-pub use cube::CubeStyle;
+use horizon_assets::model::Direction;
 use horizon_core::position::BlockPos;
 use horizon_world::registry::{BlockRegistry, BlockStateId};
 use serde_json::{Value, json};
@@ -58,8 +57,7 @@ pub fn register_standalone(mut models: StandaloneModels) -> bool {
 
 /// Declarations baked beside block models; a test fixture overrides process registration.
 pub fn standalone() -> StandaloneModels {
-    if let Some((models, _)) = STANDALONE_FIXTURE
-        .lock()
+    if let Some((models, _)) = horizon_os::sync::lock(&STANDALONE_FIXTURE)
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
     {
@@ -76,8 +74,7 @@ pub struct StandaloneFixture;
 #[cfg(feature = "test-support")]
 pub fn standalone_fixture(names: Vec<String>) -> StandaloneFixture {
     let names = standalone_names(names);
-    let mut fixture = STANDALONE_FIXTURE
-        .lock()
+    let mut fixture = horizon_os::sync::lock(&STANDALONE_FIXTURE)
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     while fixture.is_some() {
         fixture = FIXTURE_CHANGED
@@ -98,8 +95,7 @@ pub fn standalone_fixture(names: Vec<String>) -> StandaloneFixture {
 impl StandaloneFixture {
     /// Add attributed forms before loading the fixture's resources.
     pub fn with_forms(self, forms: Vec<StandaloneFormRegistration>) -> Self {
-        let mut fixture = STANDALONE_FIXTURE
-            .lock()
+        let mut fixture = horizon_os::sync::lock(&STANDALONE_FIXTURE)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let models = &mut fixture.as_mut().expect("active fixture").0;
         models.forms = forms;
@@ -112,8 +108,7 @@ impl StandaloneFixture {
 #[cfg(feature = "test-support")]
 impl Drop for StandaloneFixture {
     fn drop(&mut self) {
-        let mut fixture = STANDALONE_FIXTURE
-            .lock()
+        let mut fixture = horizon_os::sync::lock(&STANDALONE_FIXTURE)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((_, holders)) = fixture.as_mut() {
             *holders -= 1;
@@ -238,6 +233,22 @@ pub(crate) fn prepare_with_models(
         states,
     })
 }
+fn face_shade(face: &catalog::BakedFace) -> f32 {
+    if !face.quad.shade {
+        return 1.0;
+    }
+    match face
+        .quad
+        .shade_direction_override
+        .unwrap_or(face.quad.facing)
+    {
+        Direction::Down => 0.5,
+        Direction::Up => 1.0,
+        Direction::North | Direction::South => 0.8,
+        Direction::West | Direction::East => 0.6,
+    }
+}
+
 pub fn instance(face: &catalog::BakedFace, position: BlockPos) -> ModelInstance {
     let origin = [position.x as f32, position.y as f32, position.z as f32];
     ModelInstance {
@@ -247,7 +258,7 @@ pub fn instance(face: &catalog::BakedFace, position: BlockPos) -> ModelInstance 
             .map(|v| std::array::from_fn(|i| v[i] + origin[i])),
         uv: face.quad.uv,
         layer: face.layer,
-        shade: cube::shade(face),
+        shade: face_shade(face),
     }
 }
 
@@ -358,6 +369,73 @@ mod tests {
         assert_eq!(
             super::standalone().names,
             ["lanef:block/a".to_owned(), "lanef:block/b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn face_shade_respects_shade_flag_and_direction_override() {
+        use super::catalog::BakedFace;
+        use horizon_assets::{
+            bake::ModelQuad,
+            model::{Direction, Material},
+        };
+
+        let make_face =
+            |facing: Direction, shade: bool, shade_direction_override: Option<Direction>| {
+                BakedFace::new(
+                    ModelQuad {
+                        positions: [
+                            [0.0, 0.0, 0.0],
+                            [1.0, 0.0, 0.0],
+                            [1.0, 1.0, 0.0],
+                            [0.0, 1.0, 0.0],
+                        ],
+                        uv: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                        facing,
+                        cull: None,
+                        material: Material {
+                            sprite: "test:face".into(),
+                            force_translucent: false,
+                        },
+                        tint_index: -1,
+                        shade_direction_override,
+                        light_emission: 0,
+                        light: [0; 2],
+                        color: None,
+                        ambient_occlusion: None,
+                        render_type: None,
+                        shade,
+                    },
+                    0,
+                    true,
+                    false,
+                    None,
+                )
+            };
+
+        assert_eq!(
+            super::face_shade(&make_face(Direction::Down, true, None)),
+            0.5
+        );
+        assert_eq!(
+            super::face_shade(&make_face(Direction::Up, true, None)),
+            1.0
+        );
+        assert_eq!(
+            super::face_shade(&make_face(Direction::North, true, None)),
+            0.8
+        );
+        assert_eq!(
+            super::face_shade(&make_face(Direction::East, true, None)),
+            0.6
+        );
+        assert_eq!(
+            super::face_shade(&make_face(Direction::Down, true, Some(Direction::North))),
+            0.8
+        );
+        assert_eq!(
+            super::face_shade(&make_face(Direction::Down, false, Some(Direction::East))),
+            1.0
         );
     }
 }

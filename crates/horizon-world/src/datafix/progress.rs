@@ -203,8 +203,7 @@ impl UpgradeProgress {
     }
     /// `getDimensionProgress`: 0 for a dimension nothing was reported for.
     pub fn dimension_progress(&self, dimension: &str) -> f32 {
-        self.dimension_progress
-            .lock()
+        horizon_os::sync::lock(&self.dimension_progress)
             .ok()
             .and_then(|map| map.get(dimension).copied())
             .unwrap_or(0.0)

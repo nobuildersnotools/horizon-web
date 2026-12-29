@@ -81,8 +81,7 @@ impl Gate {
         }
         let (reply, answer) = mpsc::sync_channel(1);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.queue
-            .lock()
+        horizon_os::sync::lock(&self.queue)
             .unwrap_or_else(|e| e.into_inner())
             .push(Ask {
                 id,
@@ -100,8 +99,7 @@ impl Gate {
             Ok(Answer { host, .. }) => Ok(host),
             Err(_) => {
                 // Nobody will answer a connection that is gone: do not leave it queued.
-                self.queue
-                    .lock()
+                horizon_os::sync::lock(&self.queue)
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|ask| ask.id != id);
                 Err(timed_out())

@@ -1,5 +1,4 @@
 //! Host method declarations; access defaults and game forwarders are generated.
-#![allow(unused_variables)]
 use crate::*;
 /// The server host's methods of the `network` area, implemented by the game and reached through [`ServerHost`].
 #[horizon_mod_api_macros::host_area]
@@ -88,6 +87,13 @@ pub trait NetworkClientHost {
     /// removal do not erase earlier receipts from logs or control events.
     #[access(WorldOnly)]
     fn chat_remove_tagged(&mut self, tag: &str) -> usize;
+    /// Side: client.
+    /// Clears this client's chat HUD (vanilla's `ChatComponent.clearMessages`),
+    /// every mod's lines included. `clear_sent` also clears the list of sent
+    /// messages the up arrow walks; commands stay in it. Nothing is sent to
+    /// the server, and `client_chat_clear` is not asked.
+    #[access(WorldOnly)]
+    fn clear_chat(&mut self, clear_sent: bool);
     /// Side: client.
     /// A mod's chat line or command (`/` first), sent as `send_chat` sends
     /// it (ClientPacketListener.sendChat / sendCommand), to any server: no

@@ -2,7 +2,10 @@
 use horizon_client::{
     Result,
     items::ItemStack,
-    mobs::{Anim, Brain, Flags, Mob, MobType, Part, Species, sheep_dye},
+    mobs::{
+        Anim, Brain, Flags, Mob, MobType, Part, Species,
+        sheep_dye::{self, Answer, Held},
+    },
 };
 use horizon_core::geometry::Vec3;
 use horizon_core::nbt::Tag;
@@ -39,6 +42,8 @@ fn kind() -> Arc<MobType> {
         water_slowdown: 0.8,
         air_speed: 0.02,
         baby_scale: 0.5,
+        always_baby: false,
+        experience_multiplier: 1.0,
         head_rot_speed: 10.0,
         max_head_x_rot: 40.0,
         max_head_y_rot: 75.0,
@@ -96,16 +101,22 @@ pub fn main() -> Result<()> {
                                     );
                                 }
                                 for step in 0..2 {
-                                    let result = sheep_dye::interact(&mut mob, &mut stack, client);
-                                    let sound = if result {
+                                    let name = item.trim_start_matches("minecraft:");
+                                    let default = name.strip_suffix("_dye");
+                                    let held = Held::WoolDye(sheep_dye::dye_color(&stack, default));
+                                    let result =
+                                        sheep_dye::interact(&mut mob, &mut stack, held, client);
+                                    let sound = if matches!(result, Answer::Dyed(_)) {
                                         "minecraft:item.dye.use:7:1.0:1.0:true"
                                     } else {
                                         ""
                                     };
                                     writeln!(
                                         out,
-                                        "{initial} {hand} {item} {patch} {sheared} {alive} {client} {step} => result={result} color={} count={} sounds=[{sound}]",
-                                        mob.extra.color, stack.count
+                                        "{initial} {hand} {item} {patch} {sheared} {alive} {client} {step} => result={} color={} count={} sounds=[{sound}]",
+                                        answered(result),
+                                        mob.extra.color,
+                                        stack.count
                                     )?;
                                 }
                             }
@@ -115,5 +126,33 @@ pub fn main() -> Result<()> {
             }
         }
     }
+    for item in ["minecraft:shears", "minecraft:stick"] {
+        for sheared in [false, true] {
+            for hand in ["MAIN_HAND", "OFF_HAND"] {
+                let mut mob = Mob::new(37, kind(), Vec3::ZERO, 0.0);
+                mob.extra.sheared = sheared;
+                let mut stack = ItemStack::new(item, 2);
+                let held = match item {
+                    "minecraft:shears" => Held::Shears,
+                    _ => Held::Other,
+                };
+                let result = sheep_dye::interact(&mut mob, &mut stack, held, true);
+                writeln!(
+                    out,
+                    "{item} {hand} {sheared} => result={} count={} sounds=[]",
+                    answered(result),
+                    stack.count
+                )?;
+            }
+        }
+    }
     Ok(())
+}
+
+fn answered(answer: Answer) -> &'static str {
+    match answer {
+        Answer::Dyed(_) => "SUCCESS",
+        Answer::Consumed => "CONSUME",
+        Answer::Passed => "PASS",
+    }
 }

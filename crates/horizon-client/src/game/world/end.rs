@@ -469,9 +469,10 @@ impl EndState {
         for arrival in std::mem::take(&mut self.arrivals) {
             let moves = match &arrival.traveller {
                 Arriving::Live(id) => moved_ids.contains(id),
-                Arriving::Pearl(p) => {
-                    owns_chunk(((p.position.x.floor() as i32) >> 4, (p.position.z.floor() as i32) >> 4))
-                }
+                Arriving::Pearl(p) => owns_chunk((
+                    (p.position.x.floor() as i32) >> 4,
+                    (p.position.z.floor() as i32) >> 4,
+                )),
             };
             if moves {
                 if let Arriving::Pearl(p) = &arrival.traveller
@@ -771,13 +772,7 @@ impl Game<'_> {
             .get(&(pos.x >> 4, pos.z >> 4))
             .map(|c| &biomes.get(c.biome(pos.x, pos.y, pos.z)).attributes);
         let clock = |name: &str| self.named_clock_time(name);
-        match environment.value_at(
-            "gameplay/creaking_active",
-            &clock,
-            weather,
-            noise,
-            None,
-        ) {
+        match environment.value_at("gameplay/creaking_active", &clock, weather, noise, None) {
             Some(horizon_world::environment_attributes::Value::Bool(active)) => active,
             _ => false,
         }
@@ -878,7 +873,7 @@ impl Game<'_> {
     /// EnderEyeItem.use's `getPlayerPOVHitResult`: whether the block aimed
     /// at is an End portal frame (the use passes there).
     pub(super) fn aims_at_end_portal_frame(&self) -> bool {
-        self.pick()
+        self.pick_without_ghosts()
             .is_some_and(|hit| &*self.block_name(hit.pos) == "minecraft:end_portal_frame")
     }
 
@@ -1027,14 +1022,24 @@ impl Game<'_> {
         // A dragon or its fireball can leave a cloud in any dimension,
         // even one without an EnderDragonFight.
         self.tick_breath();
-        if let Some((id, from, to)) = self.dragon.as_ref().map(|d| (d.id, d.previous, d.position)) {
-            self.entity_section_step(id, [from.x, from.y, from.z], [to.x, to.y, to.z]);
+        let dragon_steps: Vec<_> = self
+            .dragon
+            .iter()
+            .map(|dragon| {
+                (
+                    dragon.id,
+                    [dragon.previous.x, dragon.previous.y, dragon.previous.z],
+                    [dragon.position.x, dragon.position.y, dragon.position.z],
+                )
+            })
+            .collect();
+        for (id, from, to) in dragon_steps {
+            self.entity_section_step(id, from, to);
         }
         // The spikes' crystals (placed above) join before they light a fire:
         // a mod that cancels one keeps its fire out too.
         self.native_joins_flush(false, 0);
         self.tick_crystals();
-        self.count_down_crystal_portal_cooldowns();
         self.tick_eyes();
         self.tick_pending_gateways()?;
         if self.dimension_type().has_ender_dragon_fight {
@@ -1114,9 +1119,7 @@ impl Game<'_> {
     /// gateway: vanilla places one only when the dragon dies
     /// (`setDragonKilled` → `spawnNewGateway`), and a removed one stays removed.
     pub(super) fn ensure_exit_portal(&mut self) -> Result<()> {
-        if !(-1..=0).all(|cz| (-1..=0).all(|cx| self.streaming.is_lit(cx, cz)))
-            || !self.fight_ready()
-        {
+        if !self.podium_lit() || !self.fight_ready() {
             return Ok(());
         }
         let won = self.fight.previously_killed;
@@ -1129,22 +1132,23 @@ impl Game<'_> {
         if self.exit_portal().is_some() {
             return Ok(());
         }
-        // getHeightmapPos(MOTION_BLOCKING_NO_LEAVES, podium location).below()
-        let mut y = (0..256)
-            .rev()
-            .find(|&y| {
-                let f = self.res.facts().get(self.world.block(0, y, 0));
-                (f.full_collision || f.fluid != horizon_client::blocks::Fluid::None)
-                    && !f.name.ends_with("_leaves")
-            })
-            .unwrap_or(0);
-        while &*self.block_name([0, y, 0]) == "minecraft:bedrock" && y > 63 {
-            y -= 1;
-        }
-        let origin = [0, y.max(1), 0];
+        let origin = self.podium_ground();
         self.set_exit_portal(origin);
         self.place_podium(origin, won)?;
         Ok(())
+    }
+    /// `spawnExitPortal`'s place for a portal the fight knows no location of:
+    /// `getHeightmapPos(MOTION_BLOCKING_NO_LEAVES, podium location).below()`.
+    fn podium_ground(&self) -> [i32; 3] {
+        let mut y = self.motion_blocking_no_leaves(0, 0) - 1;
+        while &*self.block_name([0, y, 0]) == "minecraft:bedrock" && y > 63 {
+            y -= 1;
+        }
+        [0, y.max(self.world.bottom_y() + 1), 0]
+    }
+    /// Whether the chunks the podium stands in are here to read.
+    fn podium_lit(&self) -> bool {
+        (-1..=0).all(|cz| (-1..=0).all(|cx| self.streaming.is_lit(cx, cz)))
     }
     /// The portal level of the podium around the centre column, read from the
     /// bedrock that EndPodiumFeature places (rim at the portal level, disc
@@ -1173,14 +1177,20 @@ impl Game<'_> {
             .max()
             .map(|(_, y)| y)
     }
-    /// `spawnExitPortal(true)` after the dragon dies.
+    /// `spawnExitPortal(true)` after the dragon dies. The fight remembers a
+    /// place it did not know yet, for the respawn's crystals.
     pub(super) fn activate_exit_portal(&mut self) -> Result<()> {
         let origin = match self.exit_portal() {
             Some(o) => o,
-            None => {
-                // The rim's level, found without assuming the centre column is intact.
-                [0, self.podium_level().unwrap_or(61), 0]
+            // The rim's level, found without assuming the centre column is intact.
+            None if self.podium_lit() => {
+                let origin = self
+                    .podium_level()
+                    .map_or_else(|| self.podium_ground(), |level| [0, level, 0]);
+                self.set_exit_portal(origin);
+                origin
             }
+            None => [0, 61, 0],
         };
         self.place_podium(origin, true)
     }
@@ -1356,9 +1366,11 @@ impl Game<'_> {
         exact: bool,
     ) {
         let dim = self.dim;
-        self.regions.tasks.region(owner, move |w| {
-            w.apply_remote_gateway_exit(dim, gateway, exit, exact, 4);
-        });
+        self.regions.tasks.region(
+            owner,
+            move |w| w.apply_remote_gateway_exit(dim, gateway, exit, exact, 4),
+            self.regions.abandoned.as_deref(),
+        );
     }
 
     /// Applies a gateway exit discovered by another region/server to the local source gateway
@@ -1374,9 +1386,11 @@ impl Game<'_> {
         let chunk = (gateway[0] >> 4, gateway[2] >> 4);
         if let Some(owner) = self.foreign_chunk_owner(dim, chunk) {
             if hops > 0 {
-                self.regions.tasks.region(owner, move |w| {
-                    w.apply_remote_gateway_exit(dim, gateway, exit, exact, hops - 1);
-                });
+                self.regions.tasks.region(
+                    owner,
+                    move |w| w.apply_remote_gateway_exit(dim, gateway, exit, exact, hops - 1),
+                    self.regions.abandoned.as_deref(),
+                );
             }
             return;
         }
@@ -1734,8 +1748,23 @@ impl Game<'_> {
             if rel.length_squared() > 256.0 * 256.0 {
                 return;
             }
-            self.mark_entity(out.len(), "minecraft:end_crystal");
             self.mark_object_motion(out.len(), crystal.id);
+            let outline = self.drawn_outline(crystal.id, false, || "minecraft:end_crystal");
+            if !self.mod_entity_pre(camera, out, || {
+                super::native_thing_draw::Thing::new(
+                    crystal.id,
+                    "minecraft:end_crystal",
+                    partial,
+                    feet,
+                    feet,
+                )
+                .turned(None, crystal.rotation)
+                .aged(crystal.time as f32)
+                .outlined(outline)
+            }) {
+                return;
+            }
+            self.mark_entity(out.len(), "minecraft:end_crystal");
             let age = crystal.time as f32 + partial;
             let light = self.world.light(
                 feet.x.floor() as i32,
@@ -1765,6 +1794,10 @@ impl Game<'_> {
                 v.layer |= u32::from(horizon_client::mesher::BRIGHT) << 16;
             }
             self.lit_entity(start..out.len());
+            // Before the beam, which has no outline.
+            if let Some(rgb) = outline {
+                self.mark_outline(&out[start..], rgb);
+            }
             if let Some(target) = crystal.beam {
                 // The beam from the target's centre up to the bobbing crystal.
                 let from = glam::DVec3::new(
@@ -1783,31 +1816,18 @@ impl Game<'_> {
     /// then an EyeOfEnder signalled towards it, carrying one of `stack`
     /// (`setItem`). Without a stronghold (other dimensions) nothing is thrown.
     fn throw_ender_eye(&mut self, stack: &ItemStack) {
-        let rings = self
-            .end
-            .locator
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|t| t.ring_positions("minecraft:strongholds"));
-        let (Some(rings), Some(p)) = (rings, self.player.as_ref()) else {
+        let Some(p) = self.player.as_ref() else {
             return;
         };
-        let block = [
-            p.position.x.floor(),
-            p.position.y.floor(),
-            p.position.z.floor(),
-        ];
         // ChunkGenerator.getNearestGeneratedStructure: the ring chunk closest to
         // its (8, 32, 8) block, located at the chunk's corner.
-        let Some(nearest) = rings.iter().min_by(|a, b| {
-            let d = |c: &horizon_core::position::ChunkPos| {
-                (f64::from(c.x * 16 + 8) - block[0]).powi(2)
-                    + (32.0 - block[1]).powi(2)
-                    + (f64::from(c.z * 16 + 8) - block[2]).powi(2)
-            };
-            d(a).total_cmp(&d(b))
-        }) else {
+        let block = [p.position.x.floor() as i32, p.position.z.floor() as i32];
+        let locator = horizon_os::sync::lock(&self.end.locator).unwrap();
+        let nearest = locator
+            .as_ref()
+            .and_then(|t| t.nearest_ring_position("minecraft:strongholds", block));
+        drop(locator);
+        let Some(nearest) = nearest else {
             return;
         };
         let target = glam::DVec3::new(f64::from(nearest.x * 16), 0.0, f64::from(nearest.z * 16));
@@ -1972,6 +1992,19 @@ impl Game<'_> {
             self.mark_entity(out.len(), "minecraft:eye_of_ender");
             self.mark_object_motion(out.len(), eye.id);
             let p = eye.previous + (eye.position - eye.previous) * alpha;
+            if !self.mod_entity_pre(camera, out, || {
+                super::native_thing_draw::Thing::new(
+                    eye.id,
+                    "minecraft:eye_of_ender",
+                    alpha as f32,
+                    eye.previous,
+                    eye.position,
+                )
+                .aged(eye.life as f32)
+                .lit(light)
+            }) {
+                return;
+            }
             let owner = super::item_draw::owner_at(p.to_array(), 0.0, "minecraft:eye_of_ender");
             let state = self.resolve_item(
                 &eye.item,
@@ -2045,16 +2078,11 @@ impl Game<'_> {
         }
         let ticking = self.entity_ticking_area();
         let ticks = |at: Vec3| ticking(at.x.floor() as i32, at.z.floor() as i32);
-        let items: Vec<(u32, Vec3, f32, f32)> = self
-            .dropped
-            .iter()
-            .filter(|e| ticks(e.position))
-            .map(|e| {
-                let [width, height, _] = e.dims();
-                (e.id, e.position, width, height)
-            })
-            .collect();
-        let mobs: Vec<(u32, Vec3, f32, f32)> = self
+        let items = self.dropped.iter().filter(|e| ticks(e.position)).map(|e| {
+            let [width, height, _] = e.dims();
+            (e.id, e.position, width, height)
+        });
+        let mobs = self
             .mobs
             .iter()
             .filter(|m| ticks(m.position) && self.mob_portal_eligible(m))
@@ -2076,10 +2104,10 @@ impl Game<'_> {
                         let [width, height, _] = c.dims();
                         (c.id, c.position, width, height)
                     }),
-            )
-            .collect();
+            );
+        let candidates: Vec<_> = items.chain(mobs).collect();
         let mut inside: Vec<(u32, BlockPos)> = Vec::new();
-        for (id, to, width, height) in items.into_iter().chain(mobs) {
+        for (id, to, width, height) in candidates {
             let from = self.portals.before.get(&id).copied().unwrap_or(to);
             if !self.gateway_may_hold(from, to, width, height) {
                 continue;
@@ -2100,13 +2128,7 @@ impl Game<'_> {
             .map(|p| {
                 let [width, height, _] = p.dims();
                 (
-                    p.id,
-                    p.owner,
-                    p.guest,
-                    p.previous,
-                    p.position,
-                    width,
-                    height,
+                    p.id, p.owner, p.guest, p.previous, p.position, width, height,
                 )
             })
             .collect();
@@ -2203,10 +2225,13 @@ impl Game<'_> {
         self.as_guest(conn, |g| g.trigger_enter_block(state));
     }
 
-    /// `Entity.getPortalCooldown` of an ender pearl: only an End gateway gives
-    /// it one (zero when it has none).
+    /// `Entity.getPortalCooldown` of an ender pearl: an End gateway keeps its
+    /// own count, the other portals the level's portal state (zero when it has none).
     pub(super) fn pearl_portal_cooldown(&self, id: u32) -> i32 {
-        self.end.gateways.get(&id).map_or(0, |t| t.cooldown())
+        self.end.gateways.get(&id).map_or_else(
+            || horizon_client::nether_portal::portal_cooldown(&self.portals.entities, id),
+            |t| t.cooldown(),
+        )
     }
 
     /// `Entity.handlePortal` for the entities in an End gateway: they go
@@ -2764,7 +2789,10 @@ mod tests {
         ids.insert(30);
         let taken = src.take_live_arrivals(&ids);
         assert_eq!(
-            taken.iter().filter_map(GatewayArrival::live_id).collect::<Vec<_>>(),
+            taken
+                .iter()
+                .filter_map(GatewayArrival::live_id)
+                .collect::<Vec<_>>(),
             vec![30]
         );
         assert_eq!(

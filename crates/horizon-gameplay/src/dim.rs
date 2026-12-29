@@ -112,8 +112,7 @@ impl Dim {
     /// [`Self::from_id`] finds it.
     pub fn add_extra(id: &str) {
         if !Self::exists(id) {
-            EXTRA_DIMS
-                .write()
+            horizon_os::sync::write(&EXTRA_DIMS)
                 .unwrap()
                 .push(mod_api::__private::dimension_key(id));
         }
@@ -167,8 +166,7 @@ impl Dim {
     }
     /// server's level that its client left.
     pub fn remove_extra(id: &str) {
-        EXTRA_DIMS
-            .write()
+        horizon_os::sync::write(&EXTRA_DIMS)
             .unwrap()
             .retain(|key| mod_api::__private::dimension_id(*key) != Some(id));
     }

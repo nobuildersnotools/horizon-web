@@ -119,9 +119,7 @@ impl Menu {
     }
 
     pub(in crate::game) fn read<R>(&self, f: impl FnOnce(&MenuState) -> R) -> R {
-        f(&self
-            .inner
-            .lock()
+        f(&horizon_os::sync::lock(&self.inner)
             .unwrap_or_else(PoisonError::into_inner)
             .state)
     }

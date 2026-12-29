@@ -168,14 +168,11 @@ impl Game<'_> {
         mod_api::__private::unresolved_fluid_name(fluid)
     }
 
-    /// The tag tables mods read: on a client the tags its server sent, once they are installed
-    /// (`install_remote_tags`), elsewhere the merged tables, once the world has built them (the
-    /// world lock is installed after they are built). None before that.
+    /// The tag tables mods read after publication. Clients install the server's tags
+    /// and generated class tags together. The main server holds the world lock and
+    /// region workers inherit its merged tables without taking the lock.
     pub(super) fn native_tag_items(&self) -> Option<&Items> {
-        if self.options.execution_role.is_client() {
-            return self.remote.as_ref()?.tags.as_ref();
-        }
-        self.session_lock.is_some().then(|| self.items())
+        world_tag_items!(self)
     }
 
     /// `items`' block tags, over this game's resolved block keys.
@@ -718,7 +715,7 @@ mod tests {
             }
             assert_eq!(
                 engine_members(TagRegistry::Fluid, "minecraft:water").unwrap(),
-                ["minecraft:water", "minecraft:flowing_water"]
+                ["minecraft:water"]
             );
             assert_eq!(
                 engine_members(TagRegistry::Item, "nope:missing"),
@@ -827,6 +824,10 @@ mod tests {
             );
             assert_eq!(game.level_fluid_state(level, [16, 64, 1]), None);
             assert_eq!(game.level_fluid_state(level, [1, 4000, 1]), None);
+            let role = std::mem::replace(
+                &mut game.options.execution_role,
+                crate::game::execution_role::ExecutionRole::Client,
+            );
             game.with_level(|_, host, _| {
                 // Not an authoritative level: tags are not the server's, so they read None.
                 assert_eq!(
@@ -845,6 +846,7 @@ mod tests {
                     api_fluid_state(EngineFluidState::WATER)
                 );
             });
+            game.options.execution_role = role;
             game.options.dedicated = Some(Vec::new());
             let bounds = game.level_height(level).unwrap();
             use super::super::api_values::TryIntoApi;

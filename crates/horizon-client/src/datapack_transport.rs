@@ -66,8 +66,7 @@ pub fn clear_transfer() {
     ASSEMBLY.lock().unwrap_or_else(|e| e.into_inner()).pending = None;
 }
 pub fn finish_transfer() -> Result<(), String> {
-    if ASSEMBLY
-        .lock()
+    if horizon_os::sync::lock(&ASSEMBLY)
         .unwrap_or_else(|e| e.into_inner())
         .pending
         .is_some()
@@ -78,8 +77,7 @@ pub fn finish_transfer() -> Result<(), String> {
     }
 }
 pub fn accept_chunk(packet: &[u8]) -> Result<(), String> {
-    let complete = ASSEMBLY
-        .lock()
+    let complete = horizon_os::sync::lock(&ASSEMBLY)
         .unwrap_or_else(|e| e.into_inner())
         .push(packet)?;
     if let Some(bytes) = complete {

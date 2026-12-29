@@ -571,6 +571,7 @@ pub enum GoalSpec {
     /// target is in reach (a `hit_tick` of `delay` or more never hits). The
     /// goal gives up after 60 ticks without the target in reach. Its kind id
     /// is `melee_attack`, like [`GoalSpec::MeleeAttack`]'s.
+    #[wire(since = 4)]
     MeleeAttackTimed {
         /// Movement speed multiplier while the goal runs; 1.0 is the mob's normal speed.
         speed: f64,
@@ -1163,7 +1164,7 @@ pub struct ClientInfo {
 
 /// Why a mod removes an entity (`Entity.RemovalReason`): the two reasons
 /// that destroy it. The unloading and dimension-change reasons belong to the
-/// game.
+/// game, and a listener reads any of them in [`LeaveReason`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
@@ -1172,6 +1173,45 @@ pub enum RemovalReason {
     Killed,
     /// `DISCARDED`, as `Entity.discard`.
     Discarded,
+}
+
+/// Why an entity left a level, as vanilla's `Entity.RemovalReason`: the
+/// `entity_leave_level` hook carries it. `KILLED` and `DISCARDED` destroy the
+/// entity; the others keep it, in a chunk, with a leaving player, or in the
+/// level it moved to. [`should_destroy`](Self::should_destroy) and
+/// [`should_save`](Self::should_save) are vanilla's `shouldDestroy` and
+/// `shouldSave`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum LeaveReason {
+    /// `KILLED`: the entity died (a mob's death, or `Entity.remove` with
+    /// `RemovalReason.KILLED`).
+    Killed,
+    /// `DISCARDED`: something else removed it (`Entity.discard`): picked up,
+    /// merged, despawned, burnt, destroyed or taken.
+    Discarded,
+    /// `UNLOADED_TO_CHUNK`: its chunk unloaded, and it was saved with it.
+    UnloadedToChunk,
+    /// `UNLOADED_WITH_PLAYER`: it went with a player who left the level.
+    UnloadedWithPlayer,
+    /// `CHANGED_DIMENSION`: it moved to another level (a portal, or a
+    /// dimension-changing teleport), and is there now.
+    ChangedDimension,
+}
+
+impl LeaveReason {
+    /// Vanilla's `RemovalReason.shouldDestroy`: `KILLED` and `DISCARDED` end
+    /// the entity for good; the others keep it elsewhere.
+    pub fn should_destroy(self) -> bool {
+        matches!(self, Self::Killed | Self::Discarded)
+    }
+
+    /// Vanilla's `RemovalReason.shouldSave`: only `UNLOADED_TO_CHUNK` writes
+    /// the entity to its chunk's storage.
+    pub fn should_save(self) -> bool {
+        matches!(self, Self::UnloadedToChunk)
+    }
 }
 
 /// An online player in one open server world, keyed by UUID.
@@ -1264,7 +1304,9 @@ pub struct PlayerFood {
     pub level: i32,
     /// The saturation, up to the food level.
     pub saturation: f32,
-    /// The exhaustion; the game takes a saturation or food point at 4.
+    /// The exhaustion; the game takes a saturation or food point at 4. On a client this
+    /// is the value a Horizon server sent on `horizon:exhaustion_sync` in 0.05 steps, or 0
+    /// before that value arrives, when no loaded mod asked for it, and on a vanilla server.
     pub exhaustion: f32,
 }
 
@@ -1347,6 +1389,7 @@ pub enum OpenMenuError {
     Title(crate::text::TextFormError),
     /// The menu type declares `player_equipment`, which is only supported on a
     /// block's menu.
+    #[wire(since = 3)]
     PlayerEquipmentWithoutBlock,
 }
 
@@ -1477,8 +1520,11 @@ pub enum EffectTickChange {
     Hurt(String, f32),
     AddExhaustion(f32),
     Eat(i32, f32),
+    #[wire(since = 3)]
     SetDeltaMovement([f64; 3]),
+    #[wire(since = 3)]
     StopNavigation,
+    #[wire(since = 3)]
     SetTarget(Option<LivingRef>),
 }
 
@@ -1553,10 +1599,14 @@ mod apply_effect_tick_tests {
         impl crate::Host for World {}
         crate::impl_host_areas!(World);
 
+        #[derive(Default)]
+        struct Observations {
+            calls: AtomicUsize,
+            saw_present: AtomicBool,
+            saw_absent: AtomicBool,
+        }
         struct Listener {
-            calls: Arc<AtomicUsize>,
-            saw_present: Arc<AtomicBool>,
-            saw_absent: Arc<AtomicBool>,
+            observed: Arc<Observations>,
             present: EffectKey,
             absent: EffectKey,
         }
@@ -1565,41 +1615,33 @@ mod apply_effect_tick_tests {
                 &[Some(crate::HookId::ApplyEffectTick)]
             }
             fn apply_effect_tick(&self, _: &dyn crate::Host, event: &mut ApplyEffectTickEvent<'_>) {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                self.saw_present
+                self.observed.calls.fetch_add(1, Ordering::SeqCst);
+                self.observed
+                    .saw_present
                     .store(event.has_effect(self.present), Ordering::SeqCst);
-                self.saw_absent
+                self.observed
+                    .saw_absent
                     .store(event.has_effect(self.absent), Ordering::SeqCst);
             }
         }
 
         let present = EffectKey(1);
         let absent = EffectKey(2);
-        let owner_calls = Arc::new(AtomicUsize::new(0));
-        let other_calls = Arc::new(AtomicUsize::new(0));
-        let saw_present = Arc::new(AtomicBool::new(false));
-        let saw_absent = Arc::new(AtomicBool::new(true));
+        let owner = Arc::new(Observations {
+            saw_absent: AtomicBool::new(true),
+            ..Observations::default()
+        });
+        let other = Arc::new(Observations::default());
+        let listener = |observed| {
+            Box::new(Listener {
+                observed,
+                present,
+                absent,
+            })
+        };
         let mods = Arc::from([
-            crate::ModEntry::new(
-                "owner_mod",
-                Box::new(Listener {
-                    calls: owner_calls.clone(),
-                    saw_present: saw_present.clone(),
-                    saw_absent: saw_absent.clone(),
-                    present,
-                    absent,
-                }),
-            ),
-            crate::ModEntry::new(
-                "other_mod",
-                Box::new(Listener {
-                    calls: other_calls.clone(),
-                    saw_present: Arc::new(AtomicBool::new(false)),
-                    saw_absent: Arc::new(AtomicBool::new(false)),
-                    present,
-                    absent,
-                }),
-            ),
+            crate::ModEntry::new("owner_mod", listener(owner.clone())),
+            crate::ModEntry::new("other_mod", listener(other.clone())),
         ]);
         let holder = crate::LivingRef::new(crate::EntityRef::new(crate::WorldEpoch::new(1), 42));
         let mut changes = Vec::new();
@@ -1623,10 +1665,10 @@ mod apply_effect_tick_tests {
                 },
             );
         });
-        assert_eq!(owner_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(other_calls.load(Ordering::SeqCst), 0);
-        assert!(saw_present.load(Ordering::SeqCst));
-        assert!(!saw_absent.load(Ordering::SeqCst));
+        assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(other.calls.load(Ordering::SeqCst), 0);
+        assert!(owner.saw_present.load(Ordering::SeqCst));
+        assert!(!owner.saw_absent.load(Ordering::SeqCst));
     }
 }
 
@@ -1948,6 +1990,16 @@ impl NoBackend for WantedPositionError {
     }
 }
 
+/// One objective on the server's saved scoreboard. A new objective with the same name is a
+/// different handle, even if a command removed and recreated it between two calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[wire(internal_field_layouts)]
+// exhaustive: the game alone constructs this handle
+pub struct ObjectiveRef {
+    pub(crate) epoch: WorldEpoch,
+    pub(crate) instance: u64,
+}
+
 /// A scoreboard team by name, as `team` and `add_team` return it. A handle resolves again on each call:
 /// it reads as `None` or `false` once the team is removed, and for a handle of an earlier open.
 #[derive(horizon_mod_api_macros::Wire)]
@@ -1995,6 +2047,44 @@ pub enum TeamColor {
     Yellow,
     /// `white`.
     White,
+}
+
+/// Who sees a team member's name tag (`Team.Visibility`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum TeamNameTagVisibility {
+    /// `always`.
+    Always,
+    /// `never`.
+    Never,
+    /// `hideForOtherTeams`.
+    HideForOtherTeams,
+    /// `hideForOwnTeam`.
+    HideForOwnTeam,
+}
+
+/// A team's entity collision rule (`Team.CollisionRule`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum TeamCollisionRule {
+    /// `always`.
+    Always,
+    /// `never`.
+    Never,
+    /// `pushOtherTeams`.
+    PushOtherTeams,
+    /// `pushOwnTeam`.
+    PushOwnTeam,
+}
+
+/// The colour a team has now, read with `TeamRef::color`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum TeamColorSetting {
+    /// The team has no colour.
+    Uncolored,
+    /// The team has this colour.
+    Color(TeamColor),
 }
 
 /// Who or what a team holds: the scoreboard keeps a player by name and any other entity by UUID.

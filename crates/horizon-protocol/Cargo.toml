@@ -31,6 +31,7 @@ hmac = "0.12"
 # TCP keepalive on the connection's socket; the browser has no TCP socket.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 socket2 = { version = "0.5", features = ["all"] }
+mio = { version = "1.2.4", features = ["os-poll", "net"] }
 
 # The name servers of Windows' network adapters, for Minecraft SRV redirects.
 [target.'cfg(windows)'.dependencies]

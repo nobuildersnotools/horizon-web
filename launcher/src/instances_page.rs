@@ -7,6 +7,7 @@ use gpui::RenderImage;
 use horizon_launcher::instances::{self, Icon, Instance, Kind as InstanceKind};
 use servers_page::Field;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Textures offered as icons, when the player's prepared files hold them: block faces and items
@@ -58,8 +59,6 @@ pub(super) struct InstanceDialog {
     pub(super) java: new_instance::JavaChoice,
     /// The Horizon version it keeps (`Instance::version`); None follows the launcher's.
     pub(super) pin: Option<String>,
-    /// The builds "latest" follows (`Instance::channel`); a new instance starts on Stable.
-    pub(super) channel: instances::Channel,
     /// The loader logo `picture` was made from, when it was one.
     pub(super) logo: Option<&'static str>,
     /// The sheet was closed with edits not saved: asking whether to drop them.
@@ -74,6 +73,8 @@ pub(super) struct InstanceDialog {
 #[derive(Default)]
 pub(super) struct Instances {
     pub(super) list: Vec<Instance>,
+    /// How long they were all played together, with the removed ones.
+    pub(super) total_played: std::time::Duration,
     /// The default instance's name while it is removed: the new-instance dialog offers it back.
     pub(super) removed: Option<String>,
     pub(super) dialog: Option<InstanceDialog>,
@@ -104,9 +105,19 @@ impl Instances {
     }
 }
 
+/// A registry pack can open on Home only if its exact folder has a unique instance ID.
+/// The Modpacks page can still launch copies by folder when their saved IDs are shared.
+pub(super) fn registry_pack_on_home<'a>(list: &'a [Instance], work: &Path) -> Option<&'a Instance> {
+    let instance = list
+        .iter()
+        .find(|i| i.kind == InstanceKind::Pack && i.work == work && i.matches_home_id(&i.id))?;
+    (list.iter().filter(|i| i.id == instance.id).count() == 1).then_some(instance)
+}
+
 impl Launcher {
     pub(super) fn reload_instances(&mut self) {
         self.instances.list = instances::list();
+        self.instances.total_played = instances::total_played();
         self.instances.removed = instances::removed_default();
         // A picture may have come or gone with the change.
         self.instances
@@ -122,7 +133,10 @@ impl Launcher {
             .as_deref()
             .unwrap_or(instances::DEFAULT);
         let list = &self.instances.list;
-        list.iter().find(|i| i.id == id).or(list.first())
+        list.iter().find(|i| i.matches_home_id(id)).or_else(|| {
+            // A missing selection must not make a renamed pack copy the Home fallback.
+            list.iter().find(|i| i.matches_home_id(&i.id))
+        })
     }
 
     /// The installed build this instance plays.
@@ -133,6 +147,21 @@ impl Launcher {
 
     /// Use an installed build for the instance Play starts and refresh its displayed pin.
     pub(super) fn use_version_for(&mut self, id: &str, tag: &str) -> Result<(), String> {
+        // The newest build, for an instance held back from it: its question, not a silent move.
+        let to = self
+            .instances
+            .list
+            .iter()
+            .find(|i| i.id == id)
+            .and_then(|i| i.held_back(&self.installed, self.settings.selected.as_deref()))
+            .map(|(_, to)| to);
+        if to.as_deref() == Some(tag) {
+            if self.held_waits_for_game(id) {
+                return Err(tr("A game is running or starting. Update once it is closed.").into());
+            }
+            self.ask_held(id.to_owned());
+            return Ok(());
+        }
         instances::use_version_for(id, tag)?;
         self.reload_instances();
         Ok(())
@@ -144,6 +173,16 @@ impl Launcher {
         self.settings.instance =
             (instance.kind != InstanceKind::Default).then(|| instance.id.clone());
         self.save_settings();
+    }
+
+    pub(super) fn open_registry_pack_home(&mut self, work: &Path) {
+        if let Some(instance) = registry_pack_on_home(&self.instances.list, work).cloned() {
+            self.select_instance(&instance);
+            self.go(Page::Play);
+            self.mods_load();
+        } else {
+            self.show_modpack(None);
+        }
     }
 
     /// A texture from the selected version's prepared files, its first frame, drawn as pixels.
@@ -260,7 +299,12 @@ impl Launcher {
                         summary.map_or_else(|| tr("Modpack").into(), |p| p.summary()),
                     )
                 }
-                InstanceKind::Pack => (false, tr("From Horizon's registry").into()),
+                InstanceKind::Pack => (
+                    self.page == Page::Play
+                        && selected.as_ref() == Some(&i.id)
+                        && registry_pack_on_home(&self.instances.list, &i.work).is_some(),
+                    tr("From Horizon's registry").into(),
+                ),
             };
             // Java instances have nothing of Horizon's to prepare: no state square.
             let state = (matches!(i.kind, InstanceKind::Default | InstanceKind::Own)
@@ -281,7 +325,7 @@ impl Launcher {
                             InstanceKind::Port => {
                                 this.show_modpack(Some(clicked.id["port:".len()..].into()))
                             }
-                            InstanceKind::Pack => this.show_modpack(None),
+                            InstanceKind::Pack => this.open_registry_pack_home(&clicked.work),
                         }
                         cx.notify();
                     }))
@@ -349,9 +393,6 @@ impl Launcher {
         self.instances.dialog = Some(InstanceDialog {
             icon: editing.as_ref().and_then(|i| i.icon.clone()),
             pin: editing.as_ref().and_then(|i| i.version.clone()),
-            channel: editing
-                .as_ref()
-                .map_or(instances::Channel::Stable, |i| i.channel),
             logo: None,
             discarding: false,
             copying: false,
@@ -370,11 +411,8 @@ impl Launcher {
         }
     }
 
-    /// Opens the dialog for a copy of the selected instance, named after it and
-    /// starting on the build it plays: saving would otherwise hand the fresh
-    /// dialog's empty pin and Stable to `create_with_installation`, which
-    /// overwrites the copied values, and the copy would open the worlds it just
-    /// copied in another build. Both stay editable in the dialog.
+    /// Start a copy on its source's pin so saving the dialog cannot silently change
+    /// the build that opens the copied worlds.
     pub(super) fn start_copy(&mut self) {
         let Some(source) = self.selected_instance().cloned() else {
             return;
@@ -386,7 +424,6 @@ impl Launcher {
         if let Some(d) = &mut self.instances.dialog {
             d.copy = true;
             d.pin = source.version.clone();
-            d.channel = source.channel;
         }
     }
 
@@ -492,7 +529,7 @@ impl Launcher {
             return;
         };
         let icon = d.icon.clone();
-        let (pin, channel) = (d.pin.clone(), d.channel);
+        let pin = d.pin.clone();
         let picture = d
             .picture
             .as_ref()
@@ -546,7 +583,6 @@ impl Launcher {
                         &name,
                         copy.as_deref(),
                         pin.clone(),
-                        channel,
                         downloading.as_deref(),
                     )?
                     .id
@@ -580,7 +616,6 @@ impl Launcher {
                 }
                 if plays_horizon {
                     m.version = pin;
-                    m.channel = Some(channel);
                 }
             })
         });
@@ -631,10 +666,15 @@ impl Launcher {
         .detach();
     }
 
-    pub(super) fn instance_dialog(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(super) fn instance_dialog(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::pad_nav::ViewportScope> {
         let t = self.theme;
         if t.glass {
-            return self.glass_instance_dialog(cx);
+            return self
+                .glass_instance_dialog(cx)
+                .map(crate::pad_nav::viewport_scope);
         }
         // The blocky look's dialog closes at once.
         self.instances.leaving = None;
@@ -909,7 +949,7 @@ impl Launcher {
         .max_w(px(600.))
         .child(body)
         .child(foot);
-        Some(
+        Some(crate::pad_nav::viewport_scope(
             div()
                 .id("instance-dialog")
                 .absolute()
@@ -927,7 +967,7 @@ impl Launcher {
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .occlude()
                 .child(card),
-        )
+        ))
     }
 
     /// The Play page's row for the selected instance: its folder, and changing, copying or
@@ -1001,6 +1041,10 @@ impl Launcher {
                 ),
             )
             .children(self.delete_button(&instance, cx));
+        #[cfg(target_os = "linux")]
+        let actions = div()
+            .child(actions)
+            .child(self.steam_shortcuts(&instance, cx));
         Some(index_row(
             n,
             tr("Instance"),
@@ -1048,7 +1092,7 @@ impl Launcher {
             "Delete…"
         };
         let delete = button("instance-delete", label, Kind::Ghost, &t);
-        if self.client.is_some() || self.starting_client.is_some() {
+        if self.game_running() || self.starting_client.is_some() {
             return Some(disabled(delete));
         }
         let id = instance.id.clone();
@@ -1115,7 +1159,7 @@ impl Launcher {
     }
 
     pub(super) fn delete_instance(&mut self, id: &str) {
-        if self.client.is_some() || self.starting_client.is_some() {
+        if self.game_running() || self.starting_client.is_some() {
             return;
         }
         let name = self
@@ -1170,6 +1214,7 @@ impl Launcher {
                 self.reload_instances();
                 self.select_instance(&back);
                 self.go(Page::Play);
+                self.check_held();
                 crate::glass_toast::say(trf("{name} is back", &[("name", &back.name)]));
             }
             Err(e) => {

@@ -7,23 +7,25 @@ Crates, file map, `Game` layout, and server-thread details: [docs/architecture.m
 
 - **Never commit Mojang files** (game jars, assets, decompiled source, `.local/`). Checked by `tools/check_public_tree.py` (`git config core.hooksPath .githooks`).
 - **Isolate all game/launcher runs.** Never write to `~/.local/share/{applications,horizon,horizon-launcher}` or `~/.local/bin`. Put fresh `mktemp -d` dirs in `HORIZON_HOME`, `HORIZON_LAUNCHER_HOME`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, plus `HORIZON_LAUNCHER_NO_SELF_UPDATE=1` and `HORIZON_NO_AUDIO=1`; pass `--game-dir <scratch>` (or run from scratch) so saves, `options.txt`, and caches stay out of the repo. For launcher runs, also point `HORIZON_LAUNCHER_TRASH`, `HORIZON_LAUNCHER_CLIPBOARD`, and `HORIZON_LAUNCHER_DESKTOP` into the scratch home.
-- **Mark agent posts once with `🤖 Agent:`**: issues, comments, and reviews start with `🤖 Agent: <text>` (`🤖 Agent: /claim`, `🤖 Agent: /unclaim`; `/nightly` and triage commands go on line 1, `🤖 Agent:` starts line 2). PR bodies end with `🤖 Agent: <Model> via <Tool>: <what it did>.` (one sentence per model). No agent `Co-Authored-By:` or `Generated with` lines (human `Co-Authored-By:` stays); write only as the posting account; don't rewrite older-format posts.
+- **Mark agent posts once with `🤖 Agent:`**: issues, comments, and reviews start with `🤖 Agent: <text>` (`🤖 Agent: /claim`, `🤖 Agent: /unclaim`, triage commands as `🤖 Agent: /close`; `/nightly` goes on line 1, `🤖 Agent:` starts line 2). PR bodies end with `🤖 Agent: <Model> via <Tool>: <what it did>.` (one sentence per model). No agent `Co-Authored-By:` or `Generated with` lines (human `Co-Authored-By:` stays); write only as the posting account; don't rewrite older-format posts.
 - Upstream's process (claims, labels, agent markers and attribution, batched releases) lives in [CONTRIBUTING.md](CONTRIBUTING.md)
   and [docs/release-flow.md](docs/release-flow.md); it applies to PRs sent to horizon-rust/horizon, not to this fork.
 - **Claim before you start:** comment `/claim` on the issue (or open one, then claim); skip assigned or `in progress` issues; `/unclaim` when stopping (unlinked claims expire in 5 days). Free issues: `gh issue list --search 'is:open no:assignee -label:"in progress" -label:tracker -label:proposal -label:"not claimable" -linked:pr'`.
 - **Layers ([docs/layers.md](docs/layers.md)):** engine uses engine; platform uses engine + platform; Horizon uses platform + Horizon only, never engine (`tools/check_layers.py`). Put new Horizon code behind `horizon-extras` and built-in addresses in `horizon-addresses`.
 - **Everything players run is Rust.** Python/Java only for dev tools and harnesses in `tools/`.
 - **Horizon-only features** follow [docs/design-system.md](docs/design-system.md) and stay off by default where they change the vanilla look.
-- **PRs:** keep under ~3000 LOC (docs, test files, `#[cfg(test)]`, and unchanged moved lines excluded: [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests)). Labels: `feature` (player-facing new), `skip-release` (no player change), none for fixes; never add `release-now` ([docs/release-flow.md](docs/release-flow.md)).
+- **PRs:** keep under ~3000 LOC (docs, test files, translations, `#[cfg(test)]`, and unchanged moved lines excluded: [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests)). Labels: `feature` (player-facing new), `skip-release` (no player change), none for fixes; never add `release-now` ([docs/release-flow.md](docs/release-flow.md)).
 - **No hardcoded user-facing strings:** use `tr("...")` / `trf("... {arg} ...", &[("arg", &val)])` from `crate::i18n` in `launcher/`, and `Text::tr` / `lang::get` in the game.
 - **Machine translations stay unreviewed:** `tools/lang_review/` is human-verified only; never run `lang_coverage.py --mark-reviewed` on machine text ([docs/translations.md](docs/translations.md)).
 - **Controllers:** draw controls with registering helpers (`ui::button`, `settings_shell::foot_button`), never paint-only `graphics_style::button` or `screen_draw::button`; register the whole screen (partial registration ends crosshair).
 - **HDR passes:** passes reading, filtering, or redrawing the world image (upscaling, AA, sharpening, frame gen, post, captures) must follow [docs/hdr-passes.md](docs/hdr-passes.md).
 - **Tabular figures for live numbers.** In `launcher/`, apply `glass_ui::tabular` to updating percentages, timers and counts so surrounding text doesn't jitter ([docs/design-system.md](docs/design-system.md)).
-- **Governance ([GOVERNANCE.md](GOVERNANCE.md)):** Decisions on policy, licences, releases, and CODEOWNERS belong to the council of equals (`.github/council.txt`, `@horizon-rust/council`), not to any individual.
+- **Governance ([GOVERNANCE.md](GOVERNANCE.md)):** Decisions on policy, licences, releases, and CODEOWNERS belong to the council (`.github/council.txt`, `@horizon-rust/council`).
 
 ## Workflow
 
+- **Worth a PR?** Every PR costs a review and a CI run. Bundle small cleanups that change no behaviour into one PR per area, with one issue, and skip those that only change spelling. Small bug fixes, removing real duplication and splitting big files are always welcome.
+- **Look for what it breaks:** before opening a PR, check every caller, existing saves, and the write path if you changed a read.
 - **Check for duplicate work first:** inspect linked PRs, run `gh pr list --state open --search "<issue number, function or file name>"`, then `/claim`.
 - **Locate before reading:** use [docs/architecture.md](docs/architecture.md) and `python3 tools/port_ledger.py where Class.method`; read only changed functions and callers.
 - **Compile cheaply:** run `cargo check -p <crate>` while editing; run clippy, fmt, and tests once at the end via `tools/pr_ready.py`. Never run `cargo clippy -p horizon-client` or `cargo build -p horizon-client` after every edit; build the game only when running it.
@@ -44,13 +46,15 @@ Crates, file map, `Game` layout, and server-thread details: [docs/architecture.m
 - Put new `#[ignore = "daily"]` tests in a focused `tools/ci/ignored-tests/<area>.txt`, not the giant shared lists.
 - Avoid pinning implementation details; speed up slow tests without dropping cases or weakening coverage.
 - In review, ask for a test only to catch a real regression, and flag tests breaking these rules.
-- Never delete parity harnesses or tests that pin vanilla behavior.
+- Never delete ordinary tests that pin vanilla behavior.
+- Vanilla is the spec, and parity harnesses check it. Merge or retire a harness only when another one compares the same vanilla behavior, or Horizon no longer has that behavior. Prove the overlap: break the behavior on purpose and show the remaining harness fails. Never remove one for being slow, flaky or failing; fix it.
 
 ## Build and test
 
 ```sh
 cargo check -p <crate>
 python3 tools/pr_ready.py                  # fmt, clippy -D warnings, touched crates' tests; paste block in PR
+python3 tools/ci/format_scan.py --fix      # format the game workspace, 4x faster than `cargo fmt --all`; for launcher/: cd launcher && cargo fmt
 python3 tools/pr_ready.py --harnesses      # also run affected harnesses
 cargo test -p horizon-client -p horizon-client-lib --lib --bins --tests   # skips examples; run --doc separately
 cargo test -p horizon-client-lib --lib mod_content::tests:: -- --ignored   # run when mod content/assets/blocks/items change
@@ -81,7 +85,7 @@ python3 tools/lang_coverage.py --summary --show-keys
 
 ## Docs
 
-[CONTRIBUTING.md](CONTRIBUTING.md) · [docs/architecture.md](docs/architecture.md) · [docs/parity-workflow.md](docs/parity-workflow.md) · [docs/native-client.md](docs/native-client.md) · [docs/server-levels.md](docs/server-levels.md) · [docs/rust-parity.md](docs/rust-parity.md) · [docs/known-issues.md](docs/known-issues.md) · [docs/release-flow.md](docs/release-flow.md) · [docs/README.md](docs/README.md)
+[CONTRIBUTING.md](CONTRIBUTING.md) · [docs/architecture.md](docs/architecture.md) · [docs/parity-workflow.md](docs/parity-workflow.md) · [docs/native-client.md](docs/native-client.md) · [docs/server-levels.md](docs/server-levels.md) · [docs/known-issues.md](docs/known-issues.md) · [docs/release-flow.md](docs/release-flow.md) · [docs/README.md](docs/README.md)
 
 # Horizon in the browser (the `web` port)
 
@@ -102,10 +106,10 @@ saves are kept in the browser's OPFS; a service worker keeps the large files. De
   | Instead of | Use |
   |---|---|
   | `std::fs::*` | `horizon_os::fs::*` |
-  | `path.exists()`, `.is_dir()`, `.is_file()`, `.metadata()`, `.canonicalize()` on a `Path` | `path.fs_exists()`... (`use horizon_os::fs::PathExt;`) |
+  | `path.exists()`, `.try_exists()`, `.is_dir()`, `.is_file()`, `.metadata()`, `.canonicalize()` on a `Path` | `path.fs_exists()`... (`use horizon_os::fs::PathExt;`) |
   | `std::time::{Instant, SystemTime, UNIX_EPOCH}` | `horizon_os::time::*`; `horizon_os::time::to_std` for chrono |
   | `std::thread::*` | `horizon_os::thread::*` |
-  | `rx.recv_timeout(t)`, `condvar.wait_timeout_while(g, t, f)`, `condvar.wait_while(g, f)` | `horizon_os::sync::recv_timeout(&rx, t)`, `horizon_os::sync::wait_timeout_while(&mutex, &condvar, g, t, f)`, `horizon_os::sync::wait_while(&mutex, &condvar, g, f)` (std's read std's clock, which panics on the web; plain `wait_timeout`, `park_timeout` and `sleep` are fine on workers) |
+  | `rx.recv_timeout(t)`, `condvar.wait_timeout_while(g, t, f)`, `condvar.wait_while(g, f)` | `horizon_os::sync::recv_timeout(&rx, t)`, `horizon_os::sync::wait_timeout_while(&mutex, &condvar, g, t, f)`, `horizon_os::sync::wait_while(&mutex, &condvar, g, f)` (std's read std's clock, which panics on the web; plain `wait_timeout` and `sleep` are fine on workers; `horizon_os::thread::park_timeout` where a green thread or the page may call it) |
   | `std::process::id()` | `horizon_os::process::id()` |
   | `std::env::{args, current_dir, current_exe, temp_dir}` | `horizon_os::env::*` (the page's `?args=` on the web) |
 
@@ -162,6 +166,10 @@ cargo clippy --workspace --all-targets -- -D warnings      # native must stay cl
   --enable-features=Vulkan`. Headless works (`--headless=new --remote-debugging-port=…` with a scratch
   `--user-data-dir`) and can be driven over the DevTools protocol; read WebGPU validation errors from its
   `Log` domain, they aren't console messages.
+- Without a GPU, Chromium's software adapter draws the game slowly but correctly with `--use-vulkan=native
+  --use-angle=vulkan --ignore-gpu-blocklist --disable-vulkan-surface --use-webgpu-adapter=swiftshader` added;
+  without them the device is lost seconds after the start. Page screenshots come out white there: read the canvas
+  through the GPU, and pace `requestAnimationFrame` to `onSubmittedWorkDone`.
 - An adapter-less browser stops at `No available adapters`: that's the browser, not the game.
 - The game logs to the browser console; a panic logs `Horizon panicked: …` with the Rust message. A worker's
   console is its own DevTools target: attach to it (`Target.setAutoAttach` with `flatten`) to see its logs.

@@ -160,9 +160,7 @@ impl Flags {
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
         self.export_ticks.interrupt();
-        let _ack = self
-            .lod_evict_ack
-            .lock()
+        let _ack = horizon_os::sync::lock(&self.lod_evict_ack)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.lod_evict_done.notify_all();
     }

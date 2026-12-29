@@ -58,6 +58,9 @@ impl Hub {
                     return false;
                 }
                 self.disguises.insert(uuid, Arc::from(kind));
+                horizon_os::sync::write(&self.was_disguised)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(uuid);
                 true
             }
             None => self.disguises.remove(&uuid).is_some(),

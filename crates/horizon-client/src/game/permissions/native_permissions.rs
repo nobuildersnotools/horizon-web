@@ -63,8 +63,7 @@ impl QueryState {
     ) -> LevelSource {
         let live = Arc::clone(&self.live_levels);
         Arc::new(move |_online, uuid| {
-            let live_level = live
-                .lock()
+            let live_level = horizon_os::sync::lock(&live)
                 .ok()
                 .and_then(|levels| levels.get(&uuid).copied())
                 .map(i32::from);

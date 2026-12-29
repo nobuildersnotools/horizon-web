@@ -2,13 +2,12 @@
 //! entity of one player, and an entity shown as another type, against real LAN guests.
 use super::native_guest_turn_tests::with_guests;
 use horizon_client::lan::{Out, PlayerSender};
-use horizon_client::text::Text;
 use horizon_protocol::packets::play::{self, Clientbound as C};
-use mod_api::{EntityDisguiseRefusal as Disguise, ViewerPresentationRefusal as View};
+use mod_api::{DisplaySlot, EntityDisguiseRefusal as Disguise, ViewerPresentationRefusal as View};
 use std::sync::{Arc, atomic::AtomicUsize, mpsc::Receiver};
 
 /// Guest 13's packets from here on.
-fn listen(game: &mut super::Game<'_>) -> Receiver<Out> {
+pub(super) fn listen(game: &mut super::Game<'_>) -> Receiver<Out> {
     let (tx, rx) = std::sync::mpsc::channel();
     game.lan
         .as_mut()
@@ -22,7 +21,7 @@ fn listen(game: &mut super::Game<'_>) -> Receiver<Out> {
 }
 
 /// Everything the guest was sent since the last call.
-fn sent(rx: &Receiver<Out>) -> Vec<C> {
+pub(super) fn sent(rx: &Receiver<Out>) -> Vec<C> {
     rx.try_iter()
         .filter_map(|out| match out {
             Out::Packet(body) => {
@@ -143,9 +142,9 @@ fn a_scores_text_is_sent_for_the_objective_in_the_slot() {
             Err(View::TooLarge),
             "over the string codec's 32767 UTF-16 units nothing is sent"
         );
-        let text = Text::literal("42 ms");
+        let text = mod_api::Text::literal("42 ms");
         assert_eq!(
-            game.player_set_display_score_text(b, "list", "Bob", 3, Some(text.clone())),
+            b.set_score_text(game, DisplaySlot::List, "Bob", 3, Some(text)),
             Ok(())
         );
         assert_eq!(

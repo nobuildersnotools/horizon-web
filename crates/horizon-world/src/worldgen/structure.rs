@@ -10,6 +10,7 @@ pub mod legacy;
 pub mod mansion;
 pub mod mineshaft;
 pub mod mod_candidates;
+pub mod mod_placements;
 pub mod mod_types;
 pub mod monument;
 pub mod monument_floor;
@@ -25,23 +26,21 @@ pub mod start;
 pub mod start_checks;
 pub mod stronghold;
 pub mod template;
+pub mod template_file;
 pub mod temple;
 
 use horizon_core::geometry::Direction;
 use processor::ProcessorList;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
 };
 pub mod block_entity_transform;
 
-pub use template::{BlockInfo, EntityInfo, JigsawInfo, StructureTemplate, save_nbt};
-use {
-    crate::registry::{BlockRegistry, BlockStateId},
-    horizon_core::nbt::Limits,
-};
+use crate::registry::{BlockRegistry, BlockStateId, StateSet};
+pub use template::{BlockInfo, BlockRef, EntityInfo, JigsawInfo, StructureTemplate, save_nbt};
+use template_file::TemplateFile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Rotation {
@@ -129,7 +128,7 @@ pub struct StateTransforms {
     rotate: Vec<[u32; 3]>,
     mirror: Vec<[u32; 2]>,
     full: Vec<bool>,
-    loot: BTreeSet<BlockStateId>,
+    loot: StateSet,
     /// Block entity type of every state that has one (`BlockState.hasBlockEntity`).
     entity_types: HashMap<BlockStateId, Arc<str>>,
 }
@@ -283,32 +282,24 @@ impl TemplateStore {
         if let Some(found) = self.loaded.read().unwrap().get(id) {
             return found.clone();
         }
-        let bytes = match self.pack_templates.get(id) {
-            Some(resource) => resource.read().ok(),
-            None => template_path(&self.dir, id)
-                .and_then(|file| horizon_core::prepared_files::read(&file).ok()),
+        let file = match self.pack_templates.get(id) {
+            Some(resource) => TemplateFile::of(resource),
+            None => match template_path(&self.dir, id) {
+                Some(path) => TemplateFile::read(&path),
+                None => Err(std::io::ErrorKind::NotFound.into()),
+            },
         };
-        let loaded = bytes.and_then(|bytes| {
-            let mut raw = Vec::new();
-            flate2::read::GzDecoder::new(bytes.as_slice())
-                .read_to_end(&mut raw)
-                .ok()?;
-            StructureTemplate::from_bytes_upgraded(
-                &raw,
-                Limits::templates(),
-                self.registry,
-                &self.transforms,
-            )
-            .ok()
-        });
+        let loaded = file
+            .and_then(|file| file.template(self.registry, &self.transforms))
+            .inspect_err(|e| template_file::log_refusal(id, e))
+            .ok();
         // StructureTemplateManager.getOrCreate: missing templates are empty.
         let mut loaded = loaded.unwrap_or_else(StructureTemplate::empty);
         loaded.location = id.into();
         let loaded = Arc::new(loaded);
         // Two threads may load the same file: every caller gets the first
         // one kept, so templates stay comparable by pointer.
-        self.loaded
-            .write()
+        horizon_os::sync::write(&self.loaded)
             .unwrap()
             .entry(id.to_owned())
             .or_insert(loaded)
@@ -363,7 +354,7 @@ pub struct StructureResources {
     pub processor_lists: BTreeMap<String, String>,
     jigsaw_states: BTreeMap<BlockStateId, bool>,
     pub(crate) waterlogged: HashMap<BlockStateId, BlockStateId>,
-    sources: BTreeSet<BlockStateId>,
+    sources: StateSet,
     /// Block names in each block tag, for processors matching tags by block.
     pub block_tags: BTreeMap<String, BTreeSet<String>>,
     /// The pool elements of saved jigsaw pieces, by their saved JSON ([`Self::saved_element`]).
@@ -382,7 +373,7 @@ impl StructureResources {
         processor_lists: BTreeMap<String, String>,
         block_tags: &BTreeMap<String, Vec<String>>,
     ) -> Self {
-        let mut sources = BTreeSet::new();
+        let mut sources = StateSet::new();
         let fluids = crate::fluid::FluidStateTable::new(registry).ok();
         let mut jigsaw_states = BTreeMap::new();
         let mut waterlogged = HashMap::new();

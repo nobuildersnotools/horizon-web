@@ -69,9 +69,11 @@ known. Any field can be missing. On mains or battery is `conditions.power`.
 `render_distance`, `simulation_distance`, `window` (`[width, height]` actually rendered), `vsync`,
 `fps_cap` (absent: unlimited), `offscreen` (rendered without presenting: not a player number), `repeats`,
 `warmup_s`, `power` (`ac`, `battery`), `load_avg_1m` (before the run; above about 1 the machine was busy),
-`backend` (when forced). Readers compare reports only with equal `scenario`, `seed`, distances, `window`, `vsync`,
-`fps_cap` and `offscreen`. `tools/perf_bench.py --table` refuses a comparison when these values differ or a required
-value is unknown; an absent `fps_cap` means unlimited. A single report can still be shown without comparison.
+`backend` (when forced), `server` (the local dedicated server that `tools/perf_bench.py --server` joined, `horizon`
+or `vanilla`; absent: the game's own). Readers compare reports only with equal `scenario`, `seed`, distances,
+`window`, `vsync`, `fps_cap`, `offscreen` and `server`. `tools/perf_bench.py --table` refuses a comparison when these
+values differ or a required value is unknown; an absent `fps_cap` or `server` has the meaning above. A single report
+can still be shown without comparison.
 
 **`metrics`.** Scalar measurements, by name; each is a summary over the run's repeats: `n`, `mean`,
 `stdev` (sample standard deviation, null when `n` is 1), `min`, `max`, `ci95` (half-width of the 95%
@@ -80,6 +82,13 @@ confidence interval of the mean, Student's t, null when `n` is 1). The unit is t
 
 | Name | What |
 | --- | --- |
+| `tnt.sprint_mspt`, `tnt.sprint_ms` | integrated server's reported mean tick time and estimated total (rounded MSPT × 400) |
+| `tnt.wall_s` | elapsed time from sprint request to observation of completion, including control latency |
+| `tnt.remaining_count`, `tnt.active_count` | TNT blocks in the original cube and active TNT entities visible after the sprint |
+| `tnt.baseline_fps`, `tnt.chain_fps`, `tnt.recovery_fps` | rendered frames divided by elapsed time in each [TNT phase](benchmark.md#single-point-tnt-chain) |
+| `tnt.min_interval_fps` | lowest counter-based rate over a sampled chain interval, including delayed replies |
+| `tnt.first_secondary_s`, `tnt.last_active_s`, `tnt.quiet_s` | seconds since ignition to first observed multiple active TNT, last active sample, and first sample of the final quiet period |
+| `tnt.peak_active_count` | highest sampled number of simultaneously primed TNT |
 | `startup.title_ms` | process start to the first frame of the title screen |
 | `startup.world_ms` | process start to in-world, every chunk around the spawn loaded and drawn |
 | `startup.first_chunk_ms` | Horizon `perf_bench.py` only: world open or server join to the first non-empty resident-chunk status; vanilla reports omit this diagnostic and it is not a comparison metric |
@@ -96,7 +105,8 @@ confidence interval of the mean, Student's t, null when `n` is 1). The unit is t
 | `gpu_pass.<phase>.<pass>_ms` | GPU time of one of the game's render passes (`world`, `world_after_culling`, `occlusion_test`, `hud`...), the median of the last 15 timed frames in the 2 s before the flight, at its start; the flight itself is not timed per pass. In an A/B run the phases are `ab_a` and `ab_b`: each arm's passes, timed once after the blocks. Not on Metal, where passes overlap |
 | `shader_pass.<phase>.<pass>_ms` | the same for each pass of the shader pack that runs (its sky, shadow map, post passes and tone map, by the names F3 shows: a stage's `name`, else its file's, and `Tonemap` for the tone map with or without a `[tonemap]`; lowercased, other characters as `_`, as `gpu_pass`'s) |
 | `power.package_w`, `power.battery_drain_pct` | power draw, battery used per hour (laptops; planned) |
-| `thermal.cpu_c`, `thermal.throttled_pct` | temperature, share of the run spent throttled (planned) |
+| `thermal.throttled_pct` | share of the run in which macOS held the CPU below full speed to cool it (`pmset`'s `CPU_Speed_Limit`, asked every 30 s, so a coarse figure on a short run). Horizon only; missing where the system doesn't say: Windows, Linux and Macs that report no limit. Kept in the saved report only: automatic uploads leave it out. Compare runs only when it is 0 or missing in both |
+| `thermal.cpu_c` | temperature (planned) |
 | `launcher.start_ms` | launcher process start to its first frame (a session) |
 | `launcher.cold_start_ms`, `launcher.warm_start_ms` | the same in `horizon-launcher benchmark`: its first start, then the others |
 | `launcher.rss_mb`, `launcher.cpu_idle_pct` | launcher resident memory (sampled; `max` is the peak), CPU used while idle |

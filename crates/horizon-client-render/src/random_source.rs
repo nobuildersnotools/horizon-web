@@ -223,8 +223,7 @@ pub fn collections_shuffle<T>(list: &mut [T]) {
     if list.len() < 2 {
         return;
     }
-    let mut random = COLLECTIONS_RANDOM
-        .lock()
+    let mut random = horizon_os::sync::lock(&COLLECTIONS_RANDOM)
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let random = random.get_or_insert_with(|| {
         let mut current = JDK_UNIQUIFIER.load(Ordering::Relaxed);

@@ -8,6 +8,7 @@ description = "The .hzperf capture contract (docs/perf-platform.md §3): generat
 
 [dependencies]
 horizon-os = { path = "../horizon-os" }
+serde = { version = "1", features = ["derive"] }
 prost = "0.14"
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 

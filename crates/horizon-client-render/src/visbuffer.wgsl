@@ -83,7 +83,7 @@ struct VisIdOut {
         out.clip = vec4(2.0, 2.0, 2.0, 1.0);
         return out;
     }
-    let position = bitcast<vec3<f32>>(s.c.p);
+    let position = corner_position(s.c, origin.xyz);
     out.clip = fade_depth(globals.view_proj * vec4(world_warp_point(position + origin.xyz), 1.0), origin.w);
     out.id = vis_id(page, s);
     return out;
@@ -114,7 +114,7 @@ struct VisCutoutOut {
         out.clip = vec4(2.0, 2.0, 2.0, 1.0);
         return out;
     }
-    let position = bitcast<vec3<f32>>(s.c.p);
+    let position = corner_position(s.c, origin.xyz);
     let raw_uv = vec2(s.c.r.x & 0xffffu, s.c.r.x >> 16u);
     let uv = select(raw_uv, raw_uv << vec2(10u), s.c.greedy_uv);
     let light = vec2((s.c.r.y >> 16u) & 0xffu, s.c.r.y >> 24u);
@@ -334,7 +334,8 @@ fn vis_corner(pos: vec3<f32>, rest: vec3<u32>, uv_step: f32, greedy_uv: bool) ->
         let middle = ((6u * index) & 3u) != 0u;
         lo = select(w[0].xyz, vec3(w[0].zw, w[1].x), middle);
         hi = select(vec3(w[0].w, w[1].xy), w[1].yzw, middle);
-        record = (hi.z & 0x80000000u) == 0u;
+        // A box quad (`packed::BOX`) is decoded like a record.
+        record = (hi.z & 0xc0000000u) != 0x80000000u;
         if !record {
             // `packed::FULL`: its four vertices, word 0 slots on.
             first = index + lo.x;
@@ -354,18 +355,35 @@ fn vis_corner(pos: vec3<f32>, rest: vec3<u32>, uv_step: f32, greedy_uv: bool) ->
     var r3: vec3<u32>;
     var greedy_uv = false;
     if record {
-        let c0 = packed_corner(lo, hi, 0u);
-        let c1 = packed_corner(lo, hi, 1u);
-        let c2 = packed_corner(lo, hi, 2u);
-        let c3 = packed_corner(lo, hi, 3u);
+        var c0: ArenaCorner;
+        var c1: ArenaCorner;
+        var c2: ArenaCorner;
+        var c3: ArenaCorner;
+        if (hi.z & 0x80000000u) != 0u {
+            // Its second slot, as the record's words are read above.
+            let at = index + (hi.z & 0xffffu);
+            let e = vis_quad(slot, (6u * at) >> 2u).q;
+            let mid = ((6u * at) & 3u) != 0u;
+            let lower = select(e[0].xyz, vec3(e[0].zw, e[1].x), mid);
+            let upper = select(vec3(e[0].w, e[1].xy), e[1].yzw, mid);
+            c0 = box_corner(lo, hi, lower, upper, 0u);
+            c1 = box_corner(lo, hi, lower, upper, 1u);
+            c2 = box_corner(lo, hi, lower, upper, 2u);
+            c3 = box_corner(lo, hi, lower, upper, 3u);
+        } else {
+            c0 = packed_corner(lo, hi, 0u);
+            c1 = packed_corner(lo, hi, 1u);
+            c2 = packed_corner(lo, hi, 2u);
+            c3 = packed_corner(lo, hi, 3u);
+        }
         greedy_uv = c0.greedy_uv;
-        p0 = c0.p;
+        p0 = bitcast<vec3<u32>>(corner_position(c0, origin.xyz));
         r0 = c0.r;
-        p1 = c1.p;
+        p1 = bitcast<vec3<u32>>(corner_position(c1, origin.xyz));
         r1 = c1.r;
-        p2 = c2.p;
+        p2 = bitcast<vec3<u32>>(corner_position(c2, origin.xyz));
         r2 = c2.r;
-        p3 = c3.p;
+        p3 = bitcast<vec3<u32>>(corner_position(c3, origin.xyz));
         r3 = c3.r;
     } else {
         // Corner k is words 6k to 6k + 5 of the quad's 24.

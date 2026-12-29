@@ -4,6 +4,7 @@
 //! and the actions.
 use super::*;
 use crate::glass_ui as ui;
+use horizon_launcher::held_update;
 use native_mods::{Profile, Route, Stage};
 use native_status::State;
 use std::rc::Rc;
@@ -188,15 +189,19 @@ impl RouteFacts {
 }
 
 /// The share of a whole build each stage covers, for the one percentage the card and the Play
-/// button both show.
-pub(super) fn percent(progress: Option<native_mods::Progress>) -> u32 {
-    let Some(p) = progress else { return 0 };
+/// button both show. `None` while the mods compile and nothing says how far: a number standing
+/// still there reads as a frozen build (#28585).
+pub(super) fn percent(progress: Option<native_mods::Progress>) -> Option<u32> {
+    let Some(p) = progress else { return Some(0) };
+    if p.stage == Stage::Compile && p.fraction.is_none() {
+        return None;
+    }
     let (from, span) = match p.stage {
         Stage::Prepare => (0., 0.15),
         Stage::Compile => (0.15, 0.8),
         Stage::Install => (0.95, 0.05),
     };
-    ((from + span * p.fraction.unwrap_or(0.).clamp(0., 1.)) * 100.).round() as u32
+    Some(((from + span * p.fraction.unwrap_or(0.).clamp(0., 1.)) * 100.).round() as u32)
 }
 
 impl Launcher {
@@ -249,7 +254,8 @@ impl Launcher {
         let mine = self.native_for.as_deref() == Some(instance.id.as_str());
         let building = self.native_step.as_ref().filter(|_| mine);
         let error = self.native_error.as_ref().filter(|_| mine);
-        let update = (building.is_none() && error.is_none() && state != State::NoMods)
+        let asks_again = error.is_none() || self.update_refused(instance);
+        let update = (building.is_none() && asks_again && state != State::NoMods)
             .then(|| self.update_card(instance, pal, cx))
             .flatten();
         let mut card = div().flex().flex_col().gap(px(12.)).child(self.mode_head(
@@ -265,6 +271,20 @@ impl Launcher {
             None => card.child(self.mode_status(error, mine, pal, cx)),
         };
         Some(card.children(update))
+    }
+
+    /// Whether the error shown is an update's: its card stays under it, as the way to look at the
+    /// mods and try again. A build of the version played has its own Build button instead, and
+    /// worlds at stake their own choice.
+    fn update_refused(&self, instance: &instances::Instance) -> bool {
+        let to = (self.version_of(instance))
+            .and_then(|plays| native_mods::update_for(plays, &self.installed));
+        self.worlds_stop(true).is_none()
+            && failed_update(
+                self.native_failed_request.as_ref(),
+                &instance.id,
+                to.as_deref(),
+            )
     }
 
     /// Before an update of an instance with native mods (design-fit §10.1): when a newer release
@@ -291,24 +311,38 @@ impl Launcher {
             "{}{to}",
             native_status::fingerprint(&home, Some(to.as_str()))
         );
-        if self.mods.update_stayed.borrow().as_deref() == Some(key.as_str()) {
-            return None;
+        if self.mods.update_stayed.borrow().as_deref() == Some(key.as_str())
+            || instance.held.stayed.as_deref() == Some(to.as_str())
+        {
+            return Some(self.update_later(&to, pal, cx));
         }
         let mut memo = self.mods.native_update.borrow_mut();
         if let Some(previous) = memo.as_ref().filter(|previous| previous.key == key) {
-            // While it runs, nothing; a check that failed leaves it to the build to say why.
-            let check = previous.result.as_ref()?.as_ref().ok()?.clone();
+            let result = previous.result.clone()?;
             drop(memo);
-            return Some(self.update_panel(check, &plays, key, pal, cx));
+            // Without a complete plan there is no safe switch to offer. Keep
+            // the reason and the way to ask again on the card.
+            return Some(match result {
+                Ok(check) => self.update_panel(check, &plays, key, pal, cx),
+                Err(why) => self.panel().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(text_in(13., pal.warn).child(why))
+                        .child(self.retry_update(cx)),
+                ),
+            });
         }
         *memo = Some(UpdateMemo {
             key: key.clone(),
             result: None,
         });
         drop(memo);
-        let work = cx
-            .background_executor()
-            .spawn(async move { native_mods::update_check(&home, &to).map_err(String::from) });
+        let work = cx.background_executor().spawn(async move {
+            native_mods::update_check(&home, &plays, &to).map_err(String::from)
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -323,7 +357,7 @@ impl Launcher {
         None
     }
 
-    /// The update's summary and its two choices.
+    /// The update summary and the choices available before switching.
     fn update_panel(
         &self,
         check: native_mods::UpdateCheck,
@@ -338,6 +372,7 @@ impl Launcher {
         let same_name = horizon_launcher::nightly::update_name(&current).is_some()
             && horizon_launcher::nightly::update_name(&current)
                 == horizon_launcher::nightly::update_name(&check.to);
+        let stayed = check.to.clone();
         let stay = button(
             "native-update-stay",
             match same_name {
@@ -353,14 +388,26 @@ impl Launcher {
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             *this.mods.update_stayed.borrow_mut() = Some(key.clone());
+            // Staying ends an update that was refused, and what it said.
+            this.native_error = None;
+            this.native_failed_mods.clear();
+            // Kept for the next start too; in this window the answer holds even unsaved.
+            let id = this.selected_instance().map(|i| i.id.clone());
+            if let Some(Err(e)) = id.map(|id| held_update::stay(&id, &stayed)) {
+                this.client_error = Some(e);
+            }
+            this.reload_instances();
             cx.notify();
         }));
         let to = check.to.clone();
         let back_up = !check.worlds.is_empty();
+        let (agreed, along) = (check.agreed.clone(), check.along.clone());
         let take = button(
             "native-update-take",
             if back_up {
                 native_mods::fit::back_up_and_update(check.worlds.len())
+            } else if check.retry {
+                tr("Update anyway")
             } else {
                 native_mods::fit::update()
             },
@@ -372,18 +419,25 @@ impl Launcher {
             &t,
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.build_native_on(Some(to.clone()), back_up);
+            this.update_native(to.clone(), agreed.clone(), along.clone(), cx);
             cx.notify();
         }));
         let mut body = div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(text_in(13., pal.ink).child(check.summary.clone()));
-        if back_up {
-            body = body.child(
-                text_in(13., pal.warn).child(native_mods::fit::update_worlds(&check.worlds)),
+            .child(text_in(13., pal.ink).child(check.summary.clone()))
+            .children(
+                (check.along.iter().flat_map(|along| &along.mods.fitting))
+                    .map(held_update::replaced)
+                    .chain(check.notes.iter().cloned())
+                    .map(|line| text_in(13., pal.ink).child(line)),
             );
+        if back_up {
+            body = body.child(text_in(13., pal.warn).child(match &check.along {
+                Some(along) => held_update::worlds_text(along),
+                None => native_mods::fit::update_worlds(&check.worlds),
+            }));
         }
         // The default choice first.
         let choices = div().flex().flex_wrap().gap(px(8.));
@@ -392,7 +446,50 @@ impl Launcher {
         } else {
             choices.child(take).child(stay)
         };
-        self.panel().child(body.child(choices))
+        let retry = check.retry.then(|| self.retry_update(cx));
+        self.panel().child(body.child(choices.children(retry)))
+    }
+
+    fn retry_update(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        button(
+            "native-update-retry",
+            tr("Try again"),
+            Kind::Secondary,
+            &self.theme,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.mods.native_update.borrow_mut().take();
+            cx.notify();
+        }))
+    }
+
+    /// After the player chose to stay: the update is one press away.
+    fn update_later(&self, to: &str, pal: Pal, cx: &mut Context<Self>) -> Div {
+        let name = held_update::build_name(to);
+        let again = button(
+            "native-update-again",
+            trf("Update to {build}…", &[("build", &name)]),
+            Kind::Secondary,
+            &self.theme,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            *this.mods.update_stayed.borrow_mut() = None;
+            let id = this.selected_instance().map(|i| i.id.clone());
+            if let Some(Err(e)) = id.map(|id| held_update::ask_again(&id)) {
+                this.client_error = Some(e);
+            }
+            this.reload_instances();
+            cx.notify();
+        }));
+        self.panel().child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .child(text_in(13., pal.ink).child(tr("A newer game build is installed.")))
+                .child(again),
+        )
     }
 
     /// Where the instance's native mods stand, read again only when what it depends on changes.
@@ -436,6 +533,12 @@ impl Launcher {
                 native_status::state(&enabled, built.as_deref()),
                 version.as_deref().and_then(native_status::built_profile),
                 profile,
+            );
+            let state = native_status::in_rules(
+                state,
+                version
+                    .as_deref()
+                    .is_some_and(native_status::built_by_these_rules),
             );
             // A build in another mode rebuilds every mod; otherwise only the changed ones.
             let unbuilt = match state {
@@ -552,7 +655,8 @@ impl Launcher {
             // While worlds are at stake the choice row below is the only decision.
             && self.worlds_stop(mine).is_none()
             && !retry_in_card
-            && (error.is_some() || needs.is_some());
+            // The update card holds the retry of a refused update.
+            && ((error.is_some() && !asking) || needs.is_some());
         let mut right = div().flex().items_center().gap(px(8.));
         if self.native_step.is_none() {
             // A failed build says so; its card below holds the way on.
@@ -648,6 +752,7 @@ impl Launcher {
                                     .filter(|id| mine && !self.stop_names(id))
                                     .map(|id| self.switch_off_button(id, cx)),
                             )
+                            .children(self.remove_unreadable_buttons(mine, cx))
                             .children(self.refusal_button(e, cx))
                             .children(self.install_tools_button(e, cx))
                             .child(
@@ -746,7 +851,10 @@ impl Launcher {
                 // choice) rather than whatever is selected when the install ends.
                 let request = match &this.native_failed_request {
                     Some(request) => Some(request.clone()),
-                    None => this.native_for.clone().map(|id| (id, None, false)),
+                    None => this
+                        .native_for
+                        .clone()
+                        .map(|id| (id, None, native_mods::BackUp::Ask)),
                 };
                 this.native_tools_install = request.clone();
                 this.native_error = Some(tr("Installing the build tools…").into());
@@ -804,6 +912,51 @@ impl Launcher {
         }))
     }
 
+    /// A button per unreadable mod of the selected instance, taking its file out. An update's
+    /// downloaded copies are not the instance's: none for them.
+    fn remove_unreadable_buttons(&self, mine: bool, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let Some(instance) = self.selected_instance().filter(|_| mine) else {
+            return Vec::new();
+        };
+        self.native_unreadable
+            .iter()
+            .filter(|(_, path)| path.starts_with(&instance.home) && path.exists())
+            .map(|(_, path)| {
+                // By file name: two broken files can give the same mod id.
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let path = path.clone();
+                button(
+                    SharedString::from(format!("native-remove-{name}")),
+                    trf("Remove {name}", &[("name", &name)]),
+                    Kind::Primary,
+                    &self.theme,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.remove_unreadable(&path);
+                    cx.notify();
+                }))
+            })
+            .collect()
+    }
+
+    /// Takes the unreadable mod at `path` out of the selected instance, with what tracks it.
+    pub(super) fn remove_unreadable(&mut self, path: &std::path::Path) {
+        let home = self.mods.home();
+        // Read again: the player may have replaced the file since the card was drawn.
+        let still_broken = native_status::unreadable_files(&home)
+            .iter()
+            .any(|(_, broken)| broken == path);
+        if still_broken {
+            self.mods.message = remove_mod_file(&home, path).err().map(Err);
+        }
+        if !still_broken || !path.exists() {
+            self.native_error = None;
+            self.native_unreadable.clear();
+        }
+        self.mods.reload_installed();
+        self.instance_mods_changed();
+    }
+
     /// The choice when the build would switch off mods that worlds were saved with (the error
     /// above names them): staying is the default and changes nothing; the other choice backs
     /// those worlds up, where it says, then builds without the mods.
@@ -821,7 +974,7 @@ impl Launcher {
     fn worlds_choice(&self, stake: &native_mods::AtStake, pal: Pal, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         // The same build again: on the base it stopped on, the worlds backed up first.
-        let base = stake.base.clone();
+        let (base, agreed) = (stake.base.clone(), stake.agreed.clone());
         // The label names the build played now, read at render: the stop
         // captured `stake.stay` earlier, and the player may have changed
         // version since (#24312 review on #24311).
@@ -867,7 +1020,7 @@ impl Launcher {
                         )
                         .on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
-                                this.build_native_on(Some(base.clone()), true);
+                                this.build_native_on(Some(base.clone()), agreed.clone());
                                 cx.notify();
                             },
                         )),
@@ -950,14 +1103,17 @@ impl Launcher {
                         })),
                 }
             });
-        let bar = div().h(px(6.)).w_full().rounded_full().bg(pal.faint).child(
-            div()
-                .h_full()
-                .rounded_full()
-                .w(gpui::relative(percent as f32 / 100.))
-                .when(percent > 0, |d| d.min_w(px(6.)))
-                .bg(pal.accent),
-        );
+        let bar = match percent {
+            Some(percent) => div().h(px(6.)).w_full().rounded_full().bg(pal.faint).child(
+                div()
+                    .h_full()
+                    .rounded_full()
+                    .w(gpui::relative(percent as f32 / 100.))
+                    .when(percent > 0, |d| d.min_w(px(6.)))
+                    .bg(pal.accent),
+            ),
+            None => div().flex().w_full().child(progress_bar(None, &t)),
+        };
         div()
             .flex()
             .flex_col()
@@ -968,17 +1124,19 @@ impl Launcher {
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
+                    // The number's height, so the card keeps its size without one.
+                    .min_h(px(36.))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(12.))
-                            .child(
+                            .children(percent.map(|percent| {
                                 ui::tabular(text_in(34., pal.ink))
                                     .line_height(px(36.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("{percent}%")),
-                            )
+                                    .child(format!("{percent}%"))
+                            }))
                             .child(pills),
                     )
                     .child(icons),
@@ -1125,7 +1283,15 @@ impl Launcher {
                 "tick-02",
                 pal.success,
                 tr("Nothing to build").into(),
-                tr("Your game already has this mod.").to_string(),
+                if self
+                    .version_of(instance)
+                    .and_then(|version| self.native_build_of(version))
+                    .is_some_and(|build| build.renamed.iter().any(|id| id == mod_id))
+                {
+                    tr("Made for an earlier Nightly, adjusted to this one.").to_string()
+                } else {
+                    tr("Your game already has this mod.").to_string()
+                },
             )
         } else {
             match route {
@@ -1138,6 +1304,7 @@ impl Launcher {
                 ),
                 // Made for another build: it fits this one, and the build compiles it as usual.
                 Route::Fits { line } => ("tick-02", pal.success, tr("Fits this game").into(), line.clone()),
+                Route::Untested { line } => ("information-circle", pal.accent, native_mods::fit::untested().into(), line.clone()),
                 // It stays installed; the build leaves it out and says so.
                 Route::Unfit {
                     headline,
@@ -1454,9 +1621,62 @@ fn text_in(size: f32, color: Hsla) -> Div {
         .text_color(color)
 }
 
+/// Whether `failed`, the last build asked for, was instance `id`'s update `to`.
+fn failed_update(
+    failed: Option<&(String, Option<String>, native_mods::BackUp)>,
+    id: &str,
+    to: Option<&str>,
+) -> bool {
+    failed
+        .is_some_and(|(instance, base, _)| instance == id && to.is_some() && base.as_deref() == to)
+}
+
+/// Takes the mod file at `path` out of `home`, with what tracks that file and nothing else. A
+/// file nothing installed goes to the trash, so a wrong click can be undone.
+fn remove_mod_file(home: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    use horizon_launcher::{browser, desktop_seams, github_mods};
+    let _lock = browser::try_lock_home(home)
+        .ok_or_else(|| tr("Wait for the current operation to finish.").to_string())?;
+    let is_it = |file: &str| home.join(file) == path;
+    let list = browser::installed::Installed::load(home)?;
+    if let Some(entry) = list.entries.iter().find(|e| is_it(&e.file)) {
+        return browser::installed::remove_file(home, &entry.file).map(drop);
+    }
+    let from_github = native_status::untracked(home)
+        .into_iter()
+        .find(|row| is_it(&row.file) && row.origin.is_some());
+    match from_github {
+        Some(row) => github_mods::remove_installed(home, &row),
+        None => desktop_seams::to_trash(path),
+    }
+}
+
 #[cfg(test)]
 mod native_state_tests {
     use super::*;
+
+    /// #28585: the card said "Preparing your mods" at 15% for the whole compile.
+    #[test]
+    fn compiling_mods_says_so_and_moves_with_cargo() {
+        let bar = |line: &str| match native_mods::parse_cargo(line)[..] {
+            [native_mods::Cargo::Progress(done, total)] => {
+                native_mods::Step::PrebuiltMods(Some((done, total)))
+            }
+            ref other => panic!("{other:?}"),
+        };
+        let steps = [
+            native_mods::Step::PrebuiltMods(None),
+            bar("    Building [       ] 0/4: a"),
+            bar("    Building [===>   ] 2/4: b, c"),
+            bar("    Building [======>] 4/4"),
+        ];
+        assert!(steps.iter().all(|step| step.shown() == "Building mods"));
+        // No number before cargo gives one, then its share of the Build stage.
+        assert_eq!(
+            steps.map(|step| percent(Some(step.progress()))),
+            [None, Some(15), Some(55), Some(95)]
+        );
+    }
 
     #[test]
     fn a_late_build_status_cannot_replace_the_selected_instances_status() {
@@ -1539,5 +1759,20 @@ mod native_state_tests {
         assert_eq!(snap.mod_unbuilt("scripted"), Some(false));
         assert!(!snap.route_is_invalid("fast-ore"));
         assert!(snap.route_is_invalid("scripted"));
+    }
+
+    /// A refused update says to look at its mods again, so its card stays there to look at.
+    #[test]
+    fn only_an_updates_own_failure_keeps_its_card() {
+        let failed = |base: Option<&str>| {
+            let base = base.map(str::to_owned);
+            Some(("horizon".to_owned(), base, native_mods::BackUp::Ask))
+        };
+        let new = Some("nightly-2026-12-20-c666da0");
+        assert!(failed_update(failed(new).as_ref(), "horizon", new));
+        let old = Some("nightly-2026-12-13-7ec3f5b");
+        assert!(!failed_update(failed(old).as_ref(), "horizon", new));
+        assert!(!failed_update(failed(new).as_ref(), "other", new));
+        assert!(!failed_update(failed(None).as_ref(), "horizon", None));
     }
 }

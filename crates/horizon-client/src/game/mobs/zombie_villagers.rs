@@ -21,6 +21,7 @@ fn is_zombie(s: Species) -> bool {
         Species::Zombie
             | Species::Husk
             | Species::Drowned
+            | Species::Frostbite
             | Species::ZombieVillager
             | Species::ZombifiedPiglin
     )
@@ -98,6 +99,7 @@ impl Game<'_> {
         // replacement, so this copy wins over any join listener's values.
         self.transfer_conversion_identity(old.id, id);
         self.copy_conversion_attachments(old.id, id, "minecraft:zombie_villager");
+        self.portals.entities.remove(&old.id);
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(id);
@@ -184,6 +186,7 @@ impl Game<'_> {
         // pre-join copy loses to them.
         self.transfer_conversion_identity(old.id, vid);
         self.copy_conversion_attachments(old.id, vid, "minecraft:villager");
+        self.portals.entities.remove(&old.id);
         for rider in self.mobs.iter_mut() {
             if rider.extra.mount == Some(old.id) {
                 rider.extra.mount = Some(vid);
@@ -193,12 +196,7 @@ impl Game<'_> {
             self.position_riders();
         }
         for stack in drops {
-            self.spawn_item(
-                stack,
-                [old.position.x, old.position.y, old.position.z],
-                [0.0; 3],
-                10,
-            );
+            self.spawn_item_own(stack, [old.position.x, old.position.y, old.position.z], 10);
         }
         // `level.getPlayerByUUID(conversionStarter)`: the player who fed the
         // apple, if still in this level (the host or a server's guest).
@@ -273,8 +271,10 @@ impl Game<'_> {
     }
 }
 
-/// `Mob.convertTo` (`ConversionType.SINGLE`, keeping equipment and the
-/// pick-up-loot flag): what any converted mob carries over.
+/// `Mob.convertTo` (`ConversionType.SINGLE`, keeping equipment): what a
+/// converted mob carries over. Zombification sets the pick-up-loot flag from
+/// its villager source after this common state is copied. Curing keeps the
+/// fresh villager's spawn-time value.
 ///
 /// `copy_unfinalized_data` distinguishes vanilla's two conversion directions:
 /// - Zombification (`Zombie.killedEntity`) copies `VillagerDataFinalized`
@@ -305,7 +305,6 @@ fn carry_over(from: &Mob, to: &mut Mob, copy_unfinalized_data: bool) {
     to.custom_name_text = from.custom_name_text.clone();
     to.name_visible = from.name_visible;
     to.invisible = from.invisible;
-    to.extra.pick_up_loot = from.extra.pick_up_loot;
     // ConversionType.convertCommon: the flags a converted mob keeps.
     to.extra.left_handed = from.extra.left_handed;
     to.no_ai = from.no_ai;
@@ -372,6 +371,7 @@ fn carry_over(from: &Mob, to: &mut Mob, copy_unfinalized_data: bool) {
 /// stays a baby for good).
 pub(super) fn convert_to_zombie_villager(from: &Mob, to: &mut Mob) {
     carry_over(from, to, true);
+    to.extra.pick_up_loot = from.extra.pick_up_loot;
     to.extra.age = if from.is_baby() { i32::MIN / 2 } else { 0 };
 }
 /// A cured zombie villager becomes a villager again, queasy for 10 seconds
@@ -417,12 +417,7 @@ pub(super) fn convert_to_villager(
                 5 => 3,
                 _ => 0,
             };
-            let inventory = &mut villager::ext_mut(to).inventory;
-            if index < inventory.len() {
-                inventory[index] = stack;
-            } else {
-                inventory.push(stack);
-            }
+            villager::set_inventory_item(to, index, Some(stack));
         } else if drops::drop_chance(from, name) > 1.0 {
             drops_out.push(stack);
         }
@@ -532,11 +527,14 @@ mod tests {
         // grants (4 per level), over the amount clamped above.
         let mut thirsty = mob(5, "minecraft:villager", None);
         thirsty.absorption = 2.0;
-        thirsty.extra.effects.push(horizon_client::mobs::StoredEffect::new(
-            "minecraft:absorption",
-            600,
-            0,
-        ));
+        thirsty
+            .extra
+            .effects
+            .push(horizon_client::mobs::StoredEffect::new(
+                "minecraft:absorption",
+                600,
+                0,
+            ));
         let mut plain_zombie = mob(6, "minecraft:zombie_villager", None);
         convert_to_zombie_villager(&thirsty, &mut plain_zombie);
         assert_eq!(
@@ -553,11 +551,14 @@ mod tests {
         );
         let mut raised_zombie = mob(7, "minecraft:zombie_villager", Some(3.0));
         raised_zombie.absorption = 1.0;
-        raised_zombie.extra.effects.push(horizon_client::mobs::StoredEffect::new(
-            "minecraft:absorption",
-            600,
-            1,
-        ));
+        raised_zombie
+            .extra
+            .effects
+            .push(horizon_client::mobs::StoredEffect::new(
+                "minecraft:absorption",
+                600,
+                1,
+            ));
         let mut raised_villager = mob(8, "minecraft:villager", Some(3.0));
         convert_to_villager(
             &raised_zombie,
@@ -594,6 +595,7 @@ mod tests {
             Species::Zombie,
             Species::Husk,
             Species::Drowned,
+            Species::Frostbite,
             Species::ZombieVillager,
             Species::ZombifiedPiglin,
         ] {
@@ -640,6 +642,8 @@ mod tests {
                 water_slowdown: 0.8,
                 air_speed: 0.02,
                 baby_scale: 0.5,
+                always_baby: false,
+                experience_multiplier: 1.0,
                 head_rot_speed: 10.0,
                 max_head_x_rot: 40.0,
                 max_head_y_rot: 75.0,
@@ -675,7 +679,12 @@ mod tests {
         assert!(!zombie.silent && !zombie.no_ai && !zombie.extra.left_handed);
         assert_eq!(zombie.extra.mount, None);
         assert!(!zombie.extra.passenger);
-        convert_to_zombie_villager(&villager, &mut zombie);
+        for pickup in [true, false] {
+            villager.extra.pick_up_loot = pickup;
+            zombie.extra.pick_up_loot = !pickup;
+            convert_to_zombie_villager(&villager, &mut zombie);
+            assert_eq!(zombie.extra.pick_up_loot, pickup);
+        }
         assert!(zombie.silent);
         assert!(zombie.no_ai);
         assert!(zombie.no_gravity);
@@ -684,11 +693,14 @@ mod tests {
         assert_eq!(zombie.extra.mount, Some(99));
         assert!(zombie.extra.passenger);
         let mut cured = mob(3, Species::Villager, "minecraft:villager");
+        // A fresh villager has already received its spawn-time loot flag.
+        cured.extra.pick_up_loot = true;
         convert_to_villager(&zombie, &mut cured, true, &Enchantments::default());
         assert!(cured.silent);
         assert!(cured.no_ai);
         assert!(cured.no_gravity);
         assert!(cured.invulnerable_flag);
+        assert!(cured.extra.pick_up_loot);
         assert!(cured.extra.left_handed);
         assert_eq!(cured.extra.mount, Some(99));
         assert!(cured.extra.passenger);

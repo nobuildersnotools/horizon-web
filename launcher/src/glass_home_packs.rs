@@ -97,7 +97,7 @@ impl Launcher {
             Some(Err(e)) => body = body.child(danger_line(e)),
             None => {}
         }
-        if self.client.is_some() {
+        if self.game_running() {
             body = body.child(ui::list_head(tr(
                 "The game is running: change packs in its own menus, or here once it is closed.",
             )));
@@ -128,7 +128,7 @@ impl Launcher {
         let hovered = self.list_hover.as_ref() == Some(&key);
         let confirm = (pack.kind, pack.file.clone());
         let confirming = self.game_packs.confirm_remove.as_ref() == Some(&confirm);
-        let running = self.client.is_some();
+        let running = self.game_running();
         let hover = self.list_hover_listener(key.clone(), cx);
         let mut note = vec![match (pack.kind, pack.enabled) {
             (PackKind::Resource, true) => tr("Resource pack · on"),
@@ -146,6 +146,7 @@ impl Launcher {
                 danger_button(
                     format!("{key}-trash").into(),
                     tr("Click again to remove").into(),
+                    &t,
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let gone = gone.clone();
@@ -196,7 +197,7 @@ impl Launcher {
                 cx.notify();
             }))
         };
-        ui::list_row(key, hovered || confirming, hover, &t)
+        ui::list_row_static(key, hovered || confirming, hover, &t)
             .a11y_name(pack.title.clone())
             .child(picture(icon, "package-01"))
             .child(ui::list_text(pack.title.clone(), note.join(" · ")))

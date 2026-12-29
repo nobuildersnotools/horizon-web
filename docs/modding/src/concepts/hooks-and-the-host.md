@@ -95,7 +95,10 @@ installed. Every cancellable hook's event has a `cancelled` field: a mod without
 `false`, since it is not called once the event is cancelled. A mod that receives cancelled events and sets it back to
 `false` lets the game's behaviour run, and the mods after it are told again. An event the game hands over already
 cancelled reaches only mods that receive cancelled events. `receive_cancelled` on a hook without a cancel does not
-compile, and `#[listener]` is for a mod's hooks only: a part is called for its own thing, in no order.
+compile, and `#[listener]` is for a mod's hooks only: a part is called for its own thing, in no order. A native
+`serverbound_packet_body` listener can also carry `packets = [...]` to select the packet type ids it hears
+(`minecraft:sign_update` or `sign_update`); omitted means every packet, wasm mods cannot use it, and
+`serverbound_packet` listeners stay independent.
 
 A mod that records what happened (a block log, an audit) listens last, `#[listener(priority = i32::MIN)]`, without
 `receive_cancelled`: it is then told only of what every other mod let through, with their rewrites made, such as the
@@ -109,6 +112,22 @@ Only the edit's final blocks can be read then (the host reads the world as it is
 carry rather than reading back intermediate ones.
 
 Native and wasm mods use the same listener ordering and cancellation rules. Wasm subscription records carry the hook name, signed priority, and receive-cancelled flag through the shared-memory Wire boundary at load time. The event's `cancelled` field crosses with its other writable fields.
+
+## Who an event is about
+
+Newer hooks carry a handle (`EntityRef`, `LivingRef`, `PlayerRef`). Older ones carry an id, and the common ones among
+them turn it into a handle: `event.player_ref(host)` for a player, `event.entity_ref(host)` for an entity.
+
+```rust,ignore
+fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
+    let Some(entity) = event.entity_ref(host) else { return Flow::Continue };
+    // …
+}
+```
+
+Both answer `None` once the player or entity is gone, and `player_ref` also for a fake player. Ask inside the hook: an entity id can name another entity later, so
+a mod that needs it afterwards keeps the handle, not the event. For an event without them, use `host.player(uuid)` or
+`host.entity(id)`; a `LevelHost` has neither.
 
 ## Events and shared state
 
@@ -193,7 +212,16 @@ so check `is_loaded` first. It also answers tag and fluid questions without a `H
 `fluid_state(pos)` (`getFluidState`, `None` where the block read is),
 `state_fluid_state(state)` and `fluid_in_tag(fluid_name, tag)`. Fluid reads return `FluidState` with a
 `FluidKey`, amount, falling flag and engine-derived source flag; `is_empty()` and `is_source()` report
-those states without a registry lookup. `block_state_id(name)` parses a block and properties, and `block_state_default(block)` gives a block's default state, as on `Host`; both return `None` for invalid input or unavailable context. Tag reads are `None` when authoritative tags are unavailable, including on a client before its server's tags are applied. For item membership and member lists, use `Host::tags()`: resolve a `TagKey` with `Tags::key`, then call `Tags::is_in_tag`, `Tags::items` or `Tags::fluids`. Membership reads return `None` on clients until server-sent tags are applied, which `tags_updated` announces; they never substitute local resource-pack tags.
+those states without a registry lookup. `block_state_id(name)` parses a block and properties, and `block_state_default(block)` gives a block's default state, as on `Host`; both return `None` for invalid input or unavailable context.
+
+For [tag reads](registry-keys.md#item-values-and-tag-names), resolve a `TagKey` with `host.tags().key(&id)`.
+Use `lookup_items`, `lookup_blocks` or `lookup_fluids` to distinguish an unavailable snapshot,
+a missing tag and a bound list (possibly empty). `items`, `blocks` and `fluids` still give an
+empty list for a missing tag. Before the first tag update, list and membership reads return
+`None`. On a client, typed lookups for data pack tags return `Unavailable` until the server
+supplies that registry. The first applied tag update also makes locally generated
+`horizon:class/*` block tags readable, even if the server has yet to send block tags.
+The `tags_updated` notice announces each applied update.
 `default_components_bound` precedes `tags_updated` after item defaults are published and readable.
 Both notices carry `TagsUpdateCause`: `ServerDataLoad { reload }` for the server's initial data
 load or reload, and `ClientPacketReceived { integrated_server }` for a client's applied tags.
@@ -213,7 +241,7 @@ Client draws never advance the server's stream, so don't assume both sides draw 
 same value when predicting movement.
 
 `LevelRandomHost` provides vanilla's `Level.random` so
-mod draws come in vanilla's order. Damage listeners (`living_incoming_damage`, `living_damage_pre`, `living_damage_post`) can call `level.hit()` on their `LevelRandomHost` to borrow a `HitHost` with read-only live views of the victim (`HitHost::victim`) and causing entity (`HitHost::causing`) as `LivingView`s, plus read-only access to their attachments via `view.holder()` (writes refuse with `AttachmentError::ReadOnlyHolder`). On wasm, `level.hit()` returns `None`: live bodies cannot cross the guest boundary. `LevelTicksHost` adds scheduling through
+mod draws come in vanilla's order. Damage listeners (`living_incoming_damage`, `living_damage_pre`, `living_damage_post`) can call `level.hit()` on their `LevelRandomHost` to borrow a `HitHost` with read-only live views of the victim (`HitHost::victim`) and causing entity (`HitHost::causing`) as `LivingView`s, plus read-only access to their attachments via `view.holder()` (writes refuse with `AttachmentError::ReadOnlyHolder`). On wasm, `level.hit()` returns `None`: live bodies cannot cross the guest boundary. On a server, `level.hit_mut()` lends the same `HitHost` for writing in these hooks and `living_shield_block`: push an entity or set its velocity or invulnerable time, add or remove an effect, play a sound, send particles. They are queued, also when the hook cancels the hit: the hurt entity's own velocity and invulnerable time change before the hit goes on, the rest once it is over. `LevelTicksHost` adds scheduling through
 `schedule_block_tick` and `schedule_fluid_tick`, while
 `LevelWriteHost` adds random access, `set_block`, `set_block_property`, `play_sound` and
 `send_particles` and `level_event` (`levelEvent`, queued in order with the write's own events)
@@ -223,7 +251,7 @@ In a native `BlockPart::tick_block` callback, call `level.game_time()` on the
 since the world started, using the same clock as the scheduler. It returns
 `None` if a host has no level clock. This callback host read is native-only.
 
-The level host of `living_incoming_damage` also answers `hit_entity()` for the entity the hit is about: a read-only
+The level host of `living_incoming_damage` (a `LevelRandomHost`) also answers `hit_entity()` for the entity the hit is about: a read-only
 `HitEntity` snapshot of its id, position (`Entity.position`), health and maximum health
 (`LivingEntity.getHealth`/`getMaxHealth`), absorption hearts and whether it is alive. The hurt entity
 is in the middle of its own tick and the level does not own it, so the hook cannot take an entity or
@@ -232,7 +260,7 @@ listener can decide the hit on the victim's own state without queueing it to a l
 the damage by its health fraction, read `hit_entity()`, then change `event.container` as usual.
 Only that hook reads it, and only for its call in progress: `hit_entity()` is `None` in every other hook,
 the other damage hooks (`living_damage_pre`, `living_damage_post`, `living_knockback` and the rest)
-and block callbacks included.
+included.
 
 Outside a write, a `LevelRef` plays level events, and their global form for every player on the server
 ([Playing level events](../how-to/world/level-events.md)).

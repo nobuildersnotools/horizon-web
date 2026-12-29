@@ -473,6 +473,7 @@ pub(super) mod tests {
                 LevelShape::OVERWORLD,
                 None,
                 SaveCaches {
+                    lists: Lists::All,
                     palettes: Some(&budget),
                     provenance: false,
                     block_entities: None,
@@ -487,6 +488,7 @@ pub(super) mod tests {
             LevelShape::OVERWORLD,
             None,
             SaveCaches {
+                lists: Lists::All,
                 palettes: Some(&budget),
                 provenance: false,
                 block_entities: None,
@@ -507,6 +509,7 @@ pub(super) mod tests {
             LevelShape::OVERWORLD,
             None,
             SaveCaches {
+                lists: Lists::All,
                 palettes: Some(&budget),
                 provenance: false,
                 block_entities: None,
@@ -550,6 +553,7 @@ pub(super) mod tests {
                     LevelShape::OVERWORLD,
                     None,
                     SaveCaches {
+                        lists: Lists::All,
                         palettes: Some(&save.section_palettes),
                         provenance: false,
                         block_entities: None,

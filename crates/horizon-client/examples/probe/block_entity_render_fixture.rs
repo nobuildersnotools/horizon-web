@@ -400,9 +400,11 @@ pub fn main() -> Result<()> {
             },
             skull: &|_| None,
             glyph: &|c| atlas.glyph_cell(c),
-            glyphs: atlas.font.epoch(),
+            glyphs: (atlas.font.epoch(), horizon_client::lang::generation()),
             font: Some(&atlas.font),
             dynamic_visible: None,
+            submission: None,
+            simple_from: 0,
         };
         let mut verts = Vec::new();
         renderer.render_block(&scene, pos, state, Mat4::IDENTITY, packed, &mut verts);

@@ -79,8 +79,14 @@ impl ProfilesHost for ListsTarget<'_, '_> {
         }
     }
     fn reload_whitelist(&mut self) {
-        // PlayerList.reloadWhiteList.
-        let _ = self.lists.lock().unwrap().white.load();
+        // DedicatedPlayerList.loadWhiteList warns and lets the command finish.
+        let loaded = horizon_os::sync::lock(&self.lists).unwrap().white.reload();
+        if let Err(error) = loaded {
+            self.game.log_outside_rcon_reply(
+                "WARN",
+                &format!("Failed to load white-list. Keeping the previous white-list. {error}"),
+            );
+        }
     }
     fn using_whitelist(&self) -> bool {
         self.lists.lock().unwrap().use_whitelist
@@ -92,8 +98,7 @@ impl ProfilesHost for ListsTarget<'_, '_> {
         Game::kick_unlisted_players(self.game, &self.lists);
     }
     fn whitelist_names(&self) -> Vec<String> {
-        self.lists
-            .lock()
+        horizon_os::sync::lock(&self.lists)
             .unwrap()
             .white
             .entries()

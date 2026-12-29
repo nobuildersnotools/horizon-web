@@ -223,8 +223,7 @@ impl BlockEntityCache {
             .wrapping_mul(0x9E37_79B9)
             .wrapping_add((pos.1 as u32).wrapping_mul(0x85EB_CA6B))
             .wrapping_add((pos.2 as u32).wrapping_mul(0xC2B2_AE35));
-        self.shards[(hash >> 28) as usize % SHARDS]
-            .lock()
+        horizon_os::sync::lock(&self.shards[(hash >> 28) as usize % SHARDS])
             .unwrap_or_else(|e| e.into_inner())
     }
     /// The tag saved for `pos` at `revision` from the same inputs, if kept.

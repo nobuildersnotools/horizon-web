@@ -71,10 +71,12 @@ pub struct ModelInstance {
     /// Packed `0xAARRGGBB` multiplied into every face after baked colour and `tint`, alpha
     /// included. Default white (`0xFFFF_FFFF`) skips the multiply; an alpha below `0xFF` draws
     /// the copy translucent.
+    #[wire(since = 3, absent = 0xFFFF_FFFF)]
     pub color: u32,
     /// Bitmask of hidden faces, bits `0..=5` in `Direction` order (down, up, north, south, west,
     /// east). A face whose `cull` side is set is left out; a face with no `cull` side is always
     /// drawn.
+    #[wire(since = 3, absent = 0)]
     pub hidden_faces: u8,
 }
 
@@ -132,6 +134,7 @@ impl ModelInstance {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
+#[wire(before = 3, previous = crate::published_events::InstanceError)]
 pub enum InstanceError {
     /// The handle is stale or not a resolved standalone model.
     Model(crate::ModelError),
@@ -208,6 +211,7 @@ impl InstanceGroupRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
+#[wire(before = 3, previous = crate::published_events::GroupError)]
 pub enum GroupError {
     /// The group belongs to another mod, was destroyed, its owner was disabled,
     /// or its world/resources retired. Re-enabling or slot reuse cannot revive it.

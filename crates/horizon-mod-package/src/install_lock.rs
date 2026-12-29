@@ -125,8 +125,7 @@ fn acquire(home: &Path, blocking: bool) -> io::Result<Option<HomeLockGuard>> {
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
     }
-    reg.locks
-        .lock()
+    horizon_os::sync::lock(&reg.locks)
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(&guard.path)
         .expect("the guard reserves this home")

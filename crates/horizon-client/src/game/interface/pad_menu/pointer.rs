@@ -2,8 +2,8 @@
 //! buttons, wheel and clicks sent to the screen as the mouse events it
 //! already handles (a pure move out of `pad_menu.rs`; docs/controllers.md).
 use super::super::Game;
-use super::{StickScrolled, list_amount};
 use super::super::event_loop::EventLoopCtl;
+use super::{StickScrolled, list_amount};
 use horizon_client::gamepad::Button;
 use horizon_client::widgets::{self, Target};
 use horizon_os::time::Instant;
@@ -30,11 +30,14 @@ impl Game<'_> {
     }
 
     /// Send the window a pointer move to `at` (GUI pixels), as the mouse would.
-    pub(super) fn pad_pointer_to(&mut self, event_loop: &dyn EventLoopCtl, at: (f32, f32)) {
-        let (Some(window), Some(batch)) = (self.window.as_ref(), self.pointer_metrics()) else {
+    pub(in crate::game) fn pad_pointer_to(
+        &mut self,
+        event_loop: &dyn EventLoopCtl,
+        at: (f32, f32),
+    ) {
+        let (Some(id), Some(batch)) = (self.virtual_window_id(), self.pointer_metrics()) else {
             return;
         };
-        let id = window.id();
         let at = (
             at.0.clamp(0.0, batch.width - 1.0),
             at.1.clamp(0.0, batch.height - 1.0),
@@ -52,13 +55,13 @@ impl Game<'_> {
         self.pad.menu.pos = Some(self.cursor.input());
     }
 
-    pub(super) fn pad_pointer_button(
+    pub(in crate::game) fn pad_pointer_button(
         &mut self,
         event_loop: &dyn EventLoopCtl,
         right: bool,
         pressed: bool,
     ) {
-        let Some(id) = self.window.as_ref().map(|w| w.id()) else {
+        let Some(id) = self.virtual_window_id() else {
             return;
         };
         self.pad.menu.held[usize::from(right)] = pressed;
@@ -110,7 +113,12 @@ impl Game<'_> {
             || (!self.pad.menu.key_sends && !self.prompt_open() && self.mod_screen().is_some());
         let was = std::mem::replace(&mut self.pad.menu.synthetic, true);
         let heard = std::mem::replace(&mut self.pad.menu.hooks_hear, hear);
-        self.handle_window_event(event_loop, id, event, super::super::input_trace::InputOrigin::Game);
+        self.handle_window_event(
+            event_loop,
+            id,
+            event,
+            super::super::input_trace::InputOrigin::Game,
+        );
         self.pad.menu.synthetic = was;
         self.pad.menu.hooks_hear = heard;
         if let Some((i, pressed)) = button {
@@ -206,10 +214,10 @@ impl Game<'_> {
         self.pad.menu.step_scroll = false;
     }
 
-    pub(super) fn pad_wheel(&mut self, event_loop: &dyn EventLoopCtl, x: f32, y: f32) {
+    pub(in crate::game) fn pad_wheel(&mut self, event_loop: &dyn EventLoopCtl, x: f32, y: f32) {
         // Another row can scroll under the armed button's rect.
         self.pad.menu.armed = None;
-        let Some(id) = self.window.as_ref().map(|w| w.id()) else {
+        let Some(id) = self.virtual_window_id() else {
             return;
         };
         self.pad_synthetic_event(
@@ -245,7 +253,7 @@ impl Game<'_> {
     /// screens read as well as the physical keys, then put both back. The
     /// pad's only way to send Shift or Ctrl, so it can't fall out of step
     /// with what the keyboard sends.
-    pub(super) fn pad_with_modifier<T>(
+    pub(in crate::game) fn pad_with_modifier<T>(
         &mut self,
         key: KeyCode,
         f: impl FnOnce(&mut Self) -> T,

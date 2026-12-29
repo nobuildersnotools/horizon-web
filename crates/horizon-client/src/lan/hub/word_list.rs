@@ -10,9 +10,7 @@ use horizon_server_files::chat_guard::ChatGuard;
 pub type SharedChatGuard = std::sync::Arc<std::sync::Mutex<Box<dyn ChatGuard>>>;
 
 fn locked(guard: &SharedChatGuard) -> std::sync::MutexGuard<'_, Box<dyn ChatGuard>> {
-    guard
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    horizon_os::sync::lock(guard).unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Hub {

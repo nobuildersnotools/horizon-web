@@ -168,9 +168,7 @@ impl<T: Copy> PoiSections<T> {
 impl<T> PoiSections<T> {
     /// Drop classification compiled against a previous owning resource snapshot.
     pub fn clear(&self) {
-        let mut lists = self
-            .sections
-            .lock()
+        let mut lists = horizon_os::sync::lock(&self.sections)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         lists.by_column.clear();
         lists.len = 0;

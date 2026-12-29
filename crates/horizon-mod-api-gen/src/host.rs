@@ -23,6 +23,7 @@ pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "entity_eye_position",
     "entity_distance_to_sqr",
     "entity_on_ground",
+    "entity_creeper_swelling",
     "entity_horizontal_collision",
     "entity_vertical_collision",
     "entity_vertical_collision_below",
@@ -128,6 +129,8 @@ pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "living_bed_orientation",
     "mob_goals",
     "mob_target_goals",
+    "mob_find_path",
+    "mob_current_path",
     "mob_is_done",
     "mob_navigation_speed",
     "mob_pathfinding_malus",
@@ -425,7 +428,7 @@ pub(crate) mod access_refusals;
 pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
     let refusals = access_refusals::access_refusals(root)?;
     let mut code = String::from(
-        "use crate::game::Game;\nuse crate::game::api_values::{call_stack_write, call_state_write, call_write, TryIntoApi, TryIntoEngine};\nuse mod_api::*;\n",
+        "use crate::game::Game;\nuse crate::game::api_values::{call_stack_write, call_state_write, call_write, TryIntoApi, TryIntoEngine, TryIntoEnginePreservingCount};\nuse mod_api::*;\n",
     );
     for area in load(root)? {
         for (tier, entries) in &area.tiers {
@@ -453,6 +456,10 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                     return Err(format!("{name}: unknown access level {level}"));
                 }
                 let raw_text = entry.attrs.iter().any(|a| a.path().is_ident("raw_text"));
+                let display_counts = entry
+                    .attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("display_counts"));
                 let forward_api_inputs = entry
                     .attrs
                     .iter()
@@ -464,7 +471,7 @@ pub(super) fn game_forwarders(root: &Path) -> Result<String, String> {
                 let (setup, args, checked_write) = if forward_api_inputs {
                     (String::new(), signature_args(&entry.sig, name)?, false)
                 } else {
-                    boundary_arguments(&entry.sig, name, raw_text)?
+                    boundary_arguments(&entry.sig, name, raw_text, display_counts)?
                 };
                 let static_call = entry.attrs.iter().any(|a| a.path().is_ident("static_call"));
                 let args = if static_call {
@@ -793,6 +800,13 @@ fn handle_method(
     // them (arismoko/horizon#1077).
     if GOAL_VIEW_READS.contains(&name) {
         docs.push_str("///\n/// In a mob's goal tick ([`GoalContext::host`](crate::GoalContext::host)) this reads\n/// the active mob or a disjoint live mob when available; player reads use the\n/// game host. Other unsupported reads retain their typed refusal.\n");
+    }
+    if let Some(deprecated) = entry
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("deprecated"))
+    {
+        docs.push_str(&format!("{}\n", deprecated.to_token_stream()));
     }
     let backend = match (mutable, tier.client()) {
         (true, true) => "client_backend_mut_of",

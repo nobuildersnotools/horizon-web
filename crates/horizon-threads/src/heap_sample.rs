@@ -7,9 +7,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::eh::StackUnwinder;
 use crate::profile::{Aggregate, Key, State};
-use crate::sampler::{self, Regs, StackUnwinder};
-use crate::unwind::{self, MAX_FRAMES, StackBounds};
+use crate::sampler;
+use crate::unwind::{self, MAX_FRAMES, Regs, StackBounds};
 
 /// Bytes between samples on average when `HORIZON_HEAP_SAMPLE_KIB` is unset.
 pub const DEFAULT_INTERVAL: usize = 512 * 1024;
@@ -18,6 +19,8 @@ const SATURATED: u8 = u8::MAX;
 const TIME_EVERY: u64 = 16;
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// Set by [`stop_freeing`].
+static KEEP: AtomicBool = AtomicBool::new(false);
 static OWNED: AtomicBool = AtomicBool::new(false);
 static INTERVAL: AtomicUsize = AtomicUsize::new(0);
 static SESSION: AtomicU32 = AtomicU32::new(0);
@@ -46,6 +49,16 @@ pub fn ignore_this_thread() {
 
 /// mimalloc, sampling allocations while a [`Session`] runs.
 pub struct SamplingAllocator;
+
+/// The process is about to exit: from now on [`SamplingAllocator`]'s `dealloc` does nothing,
+/// for good. A `realloc` that moves its block still frees the old one.
+///
+/// Destructors still run, so every thread they join, write they wait for and file they close
+/// happens as before. Only the memory stays mapped until the process is gone, which takes the
+/// kernel far less time than freeing gigabytes block by block and returning each page.
+pub fn stop_freeing() {
+    KEEP.store(true, Relaxed);
+}
 
 #[inline(always)]
 fn bucket(ptr: usize) -> &'static AtomicU8 {
@@ -96,6 +109,9 @@ unsafe impl GlobalAlloc for SamplingAllocator {
     #[inline]
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         on_free(block);
+        if KEEP.load(Relaxed) {
+            return;
+        }
         // SAFETY: the caller's contract.
         unsafe { mimalloc::MiMalloc.dealloc(block, layout) }
     }
@@ -279,16 +295,16 @@ fn capture(out: &mut [usize]) -> usize {
     };
     if *FRAME_POINTERS.get().unwrap_or(&true) {
         let here = 0u8;
-        // SAFETY: the calling thread's own live stack; the address of a local is at or below every frame read.
-        return unsafe {
-            unwind::walk(
-                capture as *const () as usize,
-                unwind::frame_pointer(),
-                std::hint::black_box(&here) as *const u8 as usize,
-                bounds,
-                out,
-            )
-        };
+        return unwind::walk_native(
+            Regs {
+                pc: capture as *const () as usize,
+                fp: unwind::frame_pointer(),
+                sp: std::hint::black_box(&here) as *const u8 as usize,
+                lr: 0,
+            },
+            bounds,
+            out,
+        );
     }
     let mut unwinder = lock(&UNWINDER);
     let Some(unwinder) = unwinder.as_mut() else {

@@ -403,7 +403,7 @@ impl Game<'_> {
                     }
                 }
                 Event::ResetChat => {
-                    self.ui.chat.clear_with_history();
+                    self.clear_chat_for_new_session(true);
                     if let Some(r) = self.remote.as_mut() {
                         r.chat.clear();
                     }
@@ -489,6 +489,7 @@ impl Game<'_> {
                 Event::Disconnected {
                     reason,
                     key,
+                    component,
                     from_server,
                     exception,
                 } => {
@@ -510,6 +511,11 @@ impl Game<'_> {
                         })
                     });
                     if let Some((address, name, cookies)) = transfer {
+                        // The old connection is gone. A veto needs a normal disconnect,
+                        // including the pack cleanup and return to the server list.
+                        if self.veto_client_connect(&address, None) {
+                            return self.leave_server(None);
+                        }
                         self.leave_server_for_transfer()?;
                         self.connect_server_with_cookies(&address, &name, Some(cookies))?;
                         return Ok(());
@@ -520,7 +526,10 @@ impl Game<'_> {
                         self.store_disconnection_report(exception);
                     }
                     let plan = self.last_server.ended(&reason, key.as_deref(), from_server);
-                    self.leave_server(Some(Text::literal(reason)))?;
+                    let shown = component
+                        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+                        .map_or_else(|| Text::literal(reason), Text::from);
+                    self.leave_server(Some(shown))?;
                     horizon_client::last_server::offer(self.title.as_mut(), plan);
                     return Ok(());
                 }
@@ -707,6 +716,7 @@ mod tests {
             Event::Disconnected {
                 reason: String::from("test"),
                 key: None,
+                component: None,
                 from_server: true,
                 exception: None,
             },

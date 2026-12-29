@@ -12,8 +12,7 @@ use horizon_world::native_load_context::LoopContext;
 fn refuse_stack(hook: &str, item: &str, error: super::api_values::StackReadError) {
     static REFUSED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
-    if REFUSED
-        .lock()
+    if horizon_os::sync::lock(&REFUSED)
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert((hook.to_owned(), item.to_owned()))
     {

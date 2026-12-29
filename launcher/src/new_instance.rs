@@ -91,7 +91,7 @@ impl JavaChoice {
 /// `base`, or "base 2", "base 3"… when an instance already has it (names ignore case, as
 /// `instances::create` does).
 fn free_name(base: String, taken: &[&str]) -> String {
-    let free = |n: &String| !taken.iter().any(|t| t.eq_ignore_ascii_case(n));
+    let free = |n: &String| !taken.iter().any(|t| instances::folded_name_eq(t, n));
     if free(&base) {
         return base;
     }
@@ -335,17 +335,19 @@ impl Launcher {
                         .child(tr("No version matches.").to_string())
                         .into_any_element()
                 } else {
-                    div()
-                        .id("mc-versions")
-                        .flex()
-                        .flex_col()
-                        .h(px(6. * 32. + 8.))
-                        .p(px(4.))
-                        .overflow_y_scroll()
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .rounded(px(night::RADIUS_CONTROL))
-                        .children(rows)
-                        .into_any_element()
+                    crate::pad_nav::viewport_scope(
+                        div()
+                            .id("mc-versions")
+                            .flex()
+                            .flex_col()
+                            .h(px(6. * 32. + 8.))
+                            .p(px(4.))
+                            .overflow_y_scroll()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .rounded(px(night::RADIUS_CONTROL))
+                            .children(rows),
+                    )
+                    .into_any_element()
                 }
             }
         };
@@ -497,16 +499,18 @@ impl Launcher {
                 Some(l.version.clone()),
             )
         }));
-        div()
-            .id("loader-versions")
-            .flex()
-            .flex_col()
-            .h(px(4. * 28. + 8.))
-            .p(px(4.))
-            .overflow_y_scroll()
-            .rounded(px(night::RADIUS_CONTROL))
-            .children(rows)
-            .into_any_element()
+        crate::pad_nav::viewport_scope(
+            div()
+                .id("loader-versions")
+                .flex()
+                .flex_col()
+                .h(px(4. * 28. + 8.))
+                .p(px(4.))
+                .overflow_y_scroll()
+                .rounded(px(night::RADIUS_CONTROL))
+                .children(rows),
+        )
+        .into_any_element()
     }
 }
 
@@ -576,6 +580,15 @@ mod tests {
         assert_eq!(
             free_name("My Horizon".into(), &["my horizon", "My Horizon 2"]),
             "My Horizon 3"
+        );
+        assert_eq!(
+            free_name("Мой Horizon".into(), &["мой Horizon"]),
+            "Мой Horizon 2"
+        );
+        // Taken names include the removed instance's reserved name as well.
+        assert_eq!(
+            free_name("Мой Horizon".into(), &["мой Horizon", "МОЙ HORIZON 2"]),
+            "Мой Horizon 3"
         );
     }
 }

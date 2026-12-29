@@ -103,6 +103,8 @@ pub struct NativePack {
     pub jitter: bool,
     /// With kept resources, what lets a rebuild keep them (`carry`).
     kept: Option<super::native_post::kept::Signature>,
+    /// Whether its solid terrain takes the depth pre-pass, where it has one.
+    pub prepass: super::tune::Tune,
 }
 
 /// What the game reads of the running pack's manifest beside its executor
@@ -566,7 +568,10 @@ impl NativePack {
         // The blocks around the camera, for the post, compute and `[[before_world]]` passes whose
         // files name them: their groups take the grid as they are made, and the game feeds it.
         if report.stages.iter().any(CheckedStage::reads_blocks) {
-            frame.block_grid = Some(super::block_grid::BlockGrid::new(device));
+            frame.block_grid = Some(super::block_grid::BlockGrid::new(
+                device,
+                report.manifest.block_grid_size,
+            ));
         }
         let reach = report.manifest.kept.reach;
         frame.epochs = (kept.as_ref()).map(|_| super::native_post::kept::Epochs::new(reach));
@@ -588,6 +593,19 @@ impl NativePack {
                     );
                 }
                 compute_supported
+            })
+            // The grid's draw takes its count from the pick pass, so without indirect draws there
+            // is nothing to draw it with. The rest of the pack does without it: the terrain near
+            // the camera stays flat. Making its buffers anyway is a validation error, which would
+            // refuse the whole pack.
+            .filter(|_| {
+                if !terrain.indirect {
+                    log::warn!(
+                        "Horizon native shader: skipping [displacement] because indirect draws \
+                         are unsupported on this GPU/backend"
+                    );
+                }
+                terrain.indirect
             })
             .map(|d| {
                 // No more cells than the height maps have texels.
@@ -629,7 +647,7 @@ impl NativePack {
                     device,
                     terrain,
                     &frame,
-                    &s.solid_materials,
+                    (&s.solid_materials, report.shadow_source.as_deref()),
                     vertex,
                     constants,
                     grid,
@@ -869,6 +887,7 @@ impl NativePack {
             shadow,
             displacement,
             timing: None,
+            prepass: Default::default(),
         };
         Ok((pack, labels))
     }
@@ -1001,8 +1020,12 @@ impl NativePack {
             display,
             window,
             scene,
+            motion,
+            taa,
         } = post;
+        self.post.set_motion(motion);
         let scene = scene.and_then(|(scene, camera)| scene.traced(camera));
+        self.post.set_taa(taa);
         self.post.run_chain(
             device,
             encoder,
@@ -1021,6 +1044,11 @@ impl NativePack {
         );
     }
 
+    /// After `run_post`, where TAA resolves its picture: the views it reads and writes onto.
+    pub fn taa_source(&self) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
+        self.post.taa_source()
+    }
+
     /// The post stage's output after `run_post`: its tonemap onto the screen.
     pub fn run_output(&mut self, output: WorldOutput<'_>) {
         let WorldOutput {
@@ -1037,6 +1065,8 @@ impl NativePack {
     /// from the pack's install on (`replace_executor`).
     pub fn capabilities(&self) -> Capabilities {
         let engine_resolve = !self.post.chain() && !self.frame.linear;
+        // `[frame] antialiasing = "engine"`: TAA resolves the chain's picture instead of the world.
+        let chain_resolve = self.post.resolves_chain();
         Capabilities {
             shadow: self.shadow.is_some(),
             entity_shadow: self.shadow.as_ref().is_some_and(|s| s.entities),
@@ -1059,9 +1089,11 @@ impl NativePack {
             ray_looks: self.traces_looks(),
             looks: self.looks,
             engine_resolve,
-            engine_upscale: engine_resolve && self.post.upscalable(),
+            engine_upscale: engine_resolve && self.post.upscalable() || chain_resolve,
             // Where the renderer resolves the world, its TAA jitters it already.
             jitter: self.jitter && !engine_resolve,
+            motion: self.post.reads_motion(),
+            chain_resolve,
         }
     }
 
@@ -1128,13 +1160,13 @@ pub(in crate::gfx) mod tests {
         frame_inputs, reads_block_light, sky_turn, turned,
     };
     use horizon_shader_api::manifest::{OptionKind, PackOption, Reflection, Shadow};
+    use horizon_shader_api::{MANIFEST, Pack, check};
 
     /// The world before translucent terrain is copied only for a pack whose material, or the
     /// functions it calls, or its `displacement`, reads `opaque_depth` or `opaque_color` (#16124).
     #[test]
     fn the_opaque_copies_are_made_only_for_a_pack_that_reads_them() {
         let _gpu = crate::gfx::test_gpu::lock();
-        use horizon_shader_api::{MANIFEST, Pack, check};
         let reads = |material: &str, displacement: &str| {
             let manifest = "schema = 1
 id = \"t\"
@@ -1196,7 +1228,6 @@ file = \"material.wgsl\"
     #[test]
     fn the_block_light_grid_is_updated_only_for_a_pack_that_reads_it() {
         let _gpu = crate::gfx::test_gpu::lock();
-        use horizon_shader_api::{MANIFEST, Pack, check};
         let reads = |material: &str, displacement: &str| {
             let manifest = "schema = 1
 id = \"t\"
@@ -1246,8 +1277,6 @@ fn behind(position: vec3<f32>) -> vec4<f32> {{ return block_light_color(position
 
     #[test]
     fn disabled_passes_need_neither_opaque_copies_nor_the_ray_entity_layer() {
-        use horizon_shader_api::{MANIFEST, Pack, check};
-
         let manifest = r#"
 schema = 1
 id = "t"
@@ -1482,7 +1511,6 @@ reads = ["hits"]
     /// refuses the pack with its error, as the docs' limits say, and one with room builds it.
     #[test]
     fn sixteen_post_outputs_are_refused_by_a_device_with_sixteen_textures_a_stage() {
-        use horizon_shader_api::{MANIFEST, Pack, check};
         let _gpu = crate::gfx::test_gpu::lock();
         let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             return;
@@ -1539,7 +1567,6 @@ reads = ["hits"]
     /// the device's panicking handler (#18349).
     #[test]
     fn a_stage_opengl_cannot_translate_refuses_the_pack() {
-        use horizon_shader_api::{MANIFEST, Pack, check};
         // OpenGL, which `test_gpu::instance` leaves out on Windows: WGL instances made on many
         // test threads at once deadlocked NVIDIA's driver (#5238). The lock keeps this one alone.
         // CI's `WGPU_BACKEND=dx12` keeps GPU tests off Mesa's software drivers (ci.yml); honour it.
@@ -1781,7 +1808,6 @@ reads = ["hits"]
     /// `a_pack_the_backend_refuses_is_an_error_not_a_panic`.
     #[test]
     fn a_pack_whose_entities_read_the_atlas_maps_builds() {
-        use horizon_shader_api::{MANIFEST, Pack, check};
         use wgpu::util::DeviceExt;
         let _gpu = crate::gfx::test_gpu::lock();
         let instance = crate::gfx::test_gpu::instance();
@@ -1940,7 +1966,6 @@ reads = ["hits"]
 
     /// `pack` with `material`'s own file in place of the one that returns the albedo.
     fn pack_with(stages: &str, material: &str) -> horizon_shader_api::Report {
-        use horizon_shader_api::{MANIFEST, Pack, check};
         let manifest = format!(
             "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\
              [sky]\nfile = \"sky.wgsl\"\n{stages}"
@@ -2049,6 +2074,7 @@ reads = ["hits"]
             entity_maps: [None, None],
             looks: None,
             mesh: None,
+            indirect: true,
         }
     }
 
@@ -2086,7 +2112,6 @@ reads = ["hits"]
         textures: u32,
         post_targets: Option<u32>,
     ) -> Result<(NativePack, Vec<String>), String> {
-        use horizon_shader_api::{MANIFEST, Pack, check};
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -2261,6 +2286,56 @@ reads = ["hits"]
         );
     }
 
+    fn test_texture(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        layers: u32,
+        usage: wgpu::TextureUsages,
+    ) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    fn terrain_group(
+        device: &wgpu::Device,
+        globals: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        sampler: &wgpu::Sampler,
+        plain: &wgpu::TextureView,
+        array: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let resource = |binding: u32| match binding {
+            0 => uniform.as_entire_binding(),
+            2 | 4 => wgpu::BindingResource::Sampler(sampler),
+            3 | 12 => wgpu::BindingResource::TextureView(plain),
+            _ => wgpu::BindingResource::TextureView(array),
+        };
+        let entries: Vec<_> = (0..=12)
+            .map(|binding| wgpu::BindGroupEntry {
+                binding,
+                resource: resource(binding),
+            })
+            .collect();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: globals,
+            entries: &entries,
+        })
+    }
+
     /// A pack whose terrain takes the quads' looks (`TerrainShape::looks`): its material,
     /// shadow and `[displacement]` grid pipelines build with the looks' group, and its material
     /// and shadow terrain draw with a page's looks bound, all under wgpu's validation.
@@ -2278,26 +2353,12 @@ reads = ["hits"]
         }
         let (globals, empty) = terrain_layouts(&device);
         let looks = super::super::looks::layout(&device);
-        let texture = |format, layers, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: 4,
-                    height: 4,
-                    depth_or_array_layers: layers,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-        };
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
         let rgba = wgpu::TextureFormat::Rgba8Unorm;
-        let pbr = [texture(rgba, 2, sampled), texture(rgba, 2, sampled)];
+        let pbr = [
+            test_texture(&device, rgba, 2, sampled),
+            test_texture(&device, rgba, 2, sampled),
+        ];
         // The shadow pass's entity draw reads the entities' atlas.
         let entities = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -2324,24 +2385,44 @@ reads = ["hits"]
             looks: Some(&looks),
             entities: &entities,
             retained_entities: &retained,
+            indirect: flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION),
             ..terrain_shape(&globals, &empty)
         };
-        let report = pack("[material]\nfile = \"material.wgsl\"\n[shadow]\n[displacement]\n");
+        let manifest = "[material]\nfile = \"material.wgsl\"\n[shadow]\n[displacement]\n";
+        // Without indirect draws the pack loads too, its near terrain flat.
+        let flat = TerrainShape {
+            indirect: false,
+            ..shape
+        };
+        let (flat, _) = NativePack::new(
+            &device,
+            &queue,
+            &flat,
+            pack(manifest),
+            &[],
+            Default::default(),
+        )
+        .unwrap();
+        assert!(flat.terrain_layers().unwrap().displaced.is_none());
+        assert!(flat.shadow.as_ref().unwrap().displaced.is_none());
+        let report = pack(manifest);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let (pack, _) =
             NativePack::new(&device, &queue, &shape, report, &[], Default::default()).unwrap();
         assert!(pack.looks);
         let layers = pack.terrain_layers().unwrap();
         let shadow = pack.shadow.as_ref().unwrap();
-        assert!(layers.displaced.is_some() && shadow.displaced.is_some());
+        assert_eq!(layers.displaced.is_some(), shape.indirect);
+        assert_eq!(shadow.displaced.is_some(), shape.indirect);
         // Without `[material] translucent_surface` the translucent draws have the colour alone.
         assert!(layers.translucent_surface.is_none());
         // The terrain's group 0 (`terrain_layouts`) of blank resources.
-        let array = texture(rgba, 2, sampled).create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let plain = texture(rgba, 1, sampled).create_view(&Default::default());
+        let array =
+            test_texture(&device, rgba, 2, sampled).create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+        let plain = test_texture(&device, rgba, 1, sampled).create_view(&Default::default());
         let sampler = device.create_sampler(&Default::default());
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -2349,23 +2430,7 @@ reads = ["hits"]
             usage: wgpu::BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
-        let resource = |binding: u32| match binding {
-            0 => uniform.as_entire_binding(),
-            2 | 4 => wgpu::BindingResource::Sampler(&sampler),
-            3 | 12 => wgpu::BindingResource::TextureView(&plain),
-            _ => wgpu::BindingResource::TextureView(&array),
-        };
-        let entries: Vec<_> = (0..=12)
-            .map(|binding| wgpu::BindGroupEntry {
-                binding,
-                resource: resource(binding),
-            })
-            .collect();
-        let terrain = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &globals,
-            entries: &entries,
-        });
+        let terrain = terrain_group(&device, &globals, &uniform, &sampler, &plain, &array);
         // A page's looks: one quad's, at its four vertices' slots.
         let look = crate::mesher::QuadLook::new(0x80_c0ff, 0.8, 2, [1.0, 0.8, 0.6, 1.0]);
         let page_looks = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2396,13 +2461,19 @@ reads = ["hits"]
         let origins = buffer(bytemuck::cast_slice(&[0.0f32, 0.0, 0.0, 1.0]));
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let view = |t: wgpu::Texture| t.create_view(&Default::default());
-        let color = view(texture(rgba, 1, attachment));
-        let shadow_color = view(texture(
+        let color = view(test_texture(&device, rgba, 1, attachment));
+        let shadow_color = view(test_texture(
+            &device,
             super::super::native_post::INTERMEDIATE,
             1,
             attachment,
         ));
-        let depth = view(texture(wgpu::TextureFormat::Depth32Float, 1, attachment));
+        let depth = view(test_texture(
+            &device,
+            wgpu::TextureFormat::Depth32Float,
+            1,
+            attachment,
+        ));
         let mut encoder = device.create_command_encoder(&Default::default());
         // Each terrain pipeline in a pass of its targets, the page's looks bound.
         // The shadow's frame group, or the material's (`TerrainLayers::bind`).
@@ -2497,30 +2568,14 @@ reads = ["hits"]
         }
         let (globals, empty) = terrain_layouts(&device);
         let shape = terrain_shape(&globals, &empty);
-        let texture = |format, layers, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: 4,
-                    height: 4,
-                    depth_or_array_layers: layers,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-        };
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
         let rgba = wgpu::TextureFormat::Rgba8Unorm;
-        let array = texture(rgba, 2, sampled).create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let plain = texture(rgba, 1, sampled).create_view(&Default::default());
+        let array =
+            test_texture(&device, rgba, 2, sampled).create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+        let plain = test_texture(&device, rgba, 1, sampled).create_view(&Default::default());
         let sampler = device.create_sampler(&Default::default());
         // The terrain's globals: `view_proj` the identity, so a vertex is its own clip position.
         let mut globals_bytes = vec![0u8; 16384];
@@ -2531,23 +2586,7 @@ reads = ["hits"]
             contents: &globals_bytes,
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let resource = |binding: u32| match binding {
-            0 => uniform.as_entire_binding(),
-            2 | 4 => wgpu::BindingResource::Sampler(&sampler),
-            3 | 12 => wgpu::BindingResource::TextureView(&plain),
-            _ => wgpu::BindingResource::TextureView(&array),
-        };
-        let entries: Vec<_> = (0..=12)
-            .map(|binding| wgpu::BindGroupEntry {
-                binding,
-                resource: resource(binding),
-            })
-            .collect();
-        let terrain = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &globals,
-            entries: &entries,
-        });
+        let terrain = terrain_group(&device, &globals, &uniform, &sampler, &plain, &array);
         // One triangle over the whole target at `z`, instanced once at the origin.
         let quad = |z: f32| {
             let corner = |x: f32, y: f32| {
@@ -2570,8 +2609,8 @@ reads = ["hits"]
             usage: wgpu::BufferUsages::VERTEX,
         });
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let color = texture(rgba, 1, attachment).create_view(&Default::default());
-        let depth = texture(wgpu::TextureFormat::Depth32Float, 1, attachment)
+        let color = test_texture(&device, rgba, 1, attachment).create_view(&Default::default());
+        let depth = test_texture(&device, wgpu::TextureFormat::Depth32Float, 1, attachment)
             .create_view(&Default::default());
         // (the key's other settings, the smoothness the 0.6 quad stores)
         for (packed, smoothness) in [("", 0.6f32.to_bits()), ("surface_material = true\n", 153)] {
@@ -2690,23 +2729,6 @@ reads = ["hits"]
         }
         let (globals, empty) = terrain_layouts(&device);
         let looks = super::super::looks::layout(&device);
-        let texture = |format, layers, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: 4,
-                    height: 4,
-                    depth_or_array_layers: layers,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-        };
         let rgba = wgpu::TextureFormat::Rgba8Unorm;
         let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
         let shape = TerrainShape {
@@ -2714,11 +2736,12 @@ reads = ["hits"]
             ..terrain_shape(&globals, &empty)
         };
         // Group 0 with `view_proj` the identity (its first field), the rest blank.
-        let array = texture(rgba, 2, sampled).create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let plain = texture(rgba, 1, sampled).create_view(&Default::default());
+        let array =
+            test_texture(&device, rgba, 2, sampled).create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+        let plain = test_texture(&device, rgba, 1, sampled).create_view(&Default::default());
         let sampler = device.create_sampler(&Default::default());
         let mut words = vec![0.0f32; 4096];
         for i in 0..4 {
@@ -2729,23 +2752,7 @@ reads = ["hits"]
             contents: bytemuck::cast_slice(&words),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let resource = |binding: u32| match binding {
-            0 => uniform.as_entire_binding(),
-            2 | 4 => wgpu::BindingResource::Sampler(&sampler),
-            3 | 12 => wgpu::BindingResource::TextureView(&plain),
-            _ => wgpu::BindingResource::TextureView(&array),
-        };
-        let entries: Vec<_> = (0..=12)
-            .map(|binding| wgpu::BindGroupEntry {
-                binding,
-                resource: resource(binding),
-            })
-            .collect();
-        let terrain = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &globals,
-            entries: &entries,
-        });
+        let terrain = terrain_group(&device, &globals, &uniform, &sampler, &plain, &array);
         // A tinted look with uneven corner AO, and the fallback to vertex colour and unit
         // shade and AO. Both draws use the light level in the same vertices.
         let looked = crate::mesher::QuadLook::new(0x80_c0ff, 0.8, 4, [1.0, 0.2, 0.3, 0.6]);
@@ -2826,12 +2833,14 @@ reads = ["hits"]
             let (pack, _) =
                 NativePack::new(&device, &queue, &shape, report, &[], Default::default()).unwrap();
             let layers = pack.terrain_layers().unwrap();
-            let target = texture(
+            let target = test_texture(
+                &device,
                 rgba,
                 1,
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             );
-            let depth = texture(
+            let depth = test_texture(
+                &device,
                 wgpu::TextureFormat::Depth32Float,
                 1,
                 wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -2920,7 +2929,6 @@ reads = ["hits"]
     /// pack names `RAY_ENTITY`; one that doesn't trace is built once, as before.
     #[test]
     fn an_entity_stage_that_traces_is_built_against_the_scene() {
-        use horizon_shader_api::{MANIFEST, Pack, check};
         let ray_query = crate::gfx::rt::scene::entity_tests::ray_device;
         let Some((device, queue)) = ray_query() else {
             eprintln!("no GPU with ray queries: skipped");
@@ -2987,6 +2995,7 @@ reads = ["hits"]
             entity_maps: [None, None],
             looks: None,
             mesh: None,
+            indirect: true,
         };
         let build = |entity: &str| {
             let manifest = "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\

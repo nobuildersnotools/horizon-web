@@ -9,13 +9,11 @@
 //! and anonymous records (a command run `in` it) are told and kept at once, and an abort leaves them.
 //! While a root commit tells, whatever its listeners ask for waits behind it (`Committing`).
 //!
-//! Join numbers, not ids, name what a transaction added: every kind takes one as it is put in its
-//! list, the kinds whose id comes late too, so an aborted spawn just burns its id. Bolts and
-//! thrown potions have none and are kept by their lists' lengths. A traveller that arrived from
-//! another level inside the transaction is left where it arrived: travel is not journaled.
-use super::super::{Dim, Game, commands::Target};
+//! The resident store checkpoints additions independently of entity ids. A traveller that
+//! arrived from another level inside the transaction stays: travel is not journaled.
+use super::super::{Dim, Game, commands::Target, resident_state::JoinCheckpoint};
 use super::Level;
-use horizon_client::join_seq::{JoinSeq, Joined as _};
+use horizon_client::join_seq::JoinSeq;
 use mod_api::EntityRef;
 use std::collections::{HashMap, HashSet};
 
@@ -29,12 +27,7 @@ pub(in crate::game) type KeptAnon = (
 /// What a transaction did to entities, for its close.
 #[derive(Default)]
 pub(super) struct EntityJournal {
-    /// Below the join number of every entity added in the transaction (`JoinSeq::upcoming` as
-    /// it opened).
-    mark: JoinSeq,
-    /// How many bolts and thrown potions there were as it opened.
-    bolts: usize,
-    potions: usize,
+    joins: JoinCheckpoint,
     /// The travellers that arrived from another level, by the ids they arrived under.
     arrivals: HashSet<u32>,
     /// The removals asked for, in order: each runs at the root commit.
@@ -51,11 +44,11 @@ pub(super) struct EntityJournal {
 /// A removal waiting for the root commit.
 enum Removal {
     /// The mob is marked already; a killed one's effects that act on removal wait.
-    Mob {
-        id: u32,
-        killed: bool,
+    Mob { id: u32, killed: bool },
+    Other {
+        entity: EntityRef,
+        reason: mod_api::LeaveReason,
     },
-    Other(EntityRef),
 }
 
 /// What mods are told of entities joining and leaving, held while a transaction is open.
@@ -143,7 +136,7 @@ pub(super) fn open_in(transactions: &mut [Level], dimension: Dim) -> Option<&mut
 }
 
 impl EntityJournal {
-    /// A nested commit: the parent's mark is earlier and stays.
+    /// A nested commit keeps the parent's earlier checkpoint.
     pub(super) fn merge(&mut self, child: Self) {
         self.arrivals.extend(child.arrivals);
         self.removals.extend(child.removals);
@@ -190,9 +183,7 @@ impl Game<'_> {
     /// The journal a transaction opening now starts with.
     pub(super) fn entity_journal_open(&self) -> EntityJournal {
         EntityJournal {
-            mark: JoinSeq::upcoming(),
-            bolts: self.bolts.len(),
-            potions: self.potions.thrown.len(),
+            joins: self.join_checkpoint(),
             ..EntityJournal::default()
         }
     }
@@ -262,7 +253,7 @@ impl Game<'_> {
         let open = self.transactions.iter().any(|level| {
             level.dimension == Some(dimension)
                 && (level.lifetimes.removals.iter())
-                    .any(|removal| matches!(removal, Removal::Other(e) if Some(e.id()) == id))
+                    .any(|removal| matches!(removal, Removal::Other { entity, .. } if Some(entity.id()) == id))
         });
         // A commit's removals wait for its joins to be told: its entities read as gone until then.
         open || (self.transactions.committing.iter()).any(|commit| {
@@ -290,7 +281,14 @@ impl Game<'_> {
                 }
                 level.lifetimes.removals.push(Removal::Mob { id, killed });
             }
-            _ => level.lifetimes.removals.push(Removal::Other(entity)),
+            _ => level.lifetimes.removals.push(Removal::Other {
+                entity,
+                reason: if killed {
+                    mod_api::LeaveReason::Killed
+                } else {
+                    mod_api::LeaveReason::Discarded
+                },
+            }),
         }
         true
     }
@@ -309,7 +307,7 @@ impl Game<'_> {
         let removed: Vec<u32> = (journal.removals.iter())
             .map(|removal| match removal {
                 Removal::Mob { id, .. } => *id,
-                Removal::Other(entity) => entity.id(),
+                Removal::Other { entity, .. } => entity.id(),
             })
             .collect();
         let dimension = self.dim;
@@ -395,9 +393,14 @@ impl Game<'_> {
                     }
                     // As `remove_mob_now` does outside a transaction: the leave is told at
                     // the removal, here the root commit's.
-                    self.native_entity_left(id);
+                    let reason = if killed {
+                        mod_api::LeaveReason::Killed
+                    } else {
+                        mod_api::LeaveReason::Discarded
+                    };
+                    self.native_entity_left(id, reason);
                 }
-                Removal::Other(entity) => {
+                Removal::Other { entity, reason } => {
                     // The commit lists the entity as removed until now, so the handle resolves
                     // only while it is marked as being removed. `remove_target_now` records the
                     // removal (`persist.removals`) before any callback runs: what a callback
@@ -406,7 +409,7 @@ impl Game<'_> {
                     // this one set is put back as it was.
                     let outer = self.set_removing(Some(entity.id()));
                     if let Some(target) = self.native_entity_target(entity) {
-                        self.remove_target_now(entity, target);
+                        self.remove_target_now(entity, target, reason);
                     }
                     self.set_removing(outer);
                 }
@@ -421,71 +424,12 @@ impl Game<'_> {
                 mob.removed = was;
             }
         }
-        self.bolts.truncate(journal.bolts);
-        self.potions.thrown.truncate(journal.potions);
-        // One load when nothing joined anywhere since the transaction opened.
-        if JoinSeq::latest() >= journal.mark {
-            self.discard_joined_since(journal.mark, &journal.arrivals);
-        }
+        self.discard_joined_since(journal.joins, &journal.arrivals);
         // After the discard: forgetting an aborted entity reads nothing keyed by position.
         for kept in journal.anon {
             self.persist.put_back_anon(kept);
         }
         journal.arrivals
-    }
-    /// Takes every entity that joined at `mark` or later out of its list, but the `arrivals`,
-    /// with no hook (as a join a mod cancels), and forgets what was kept of it.
-    fn discard_joined_since(&mut self, mark: JoinSeq, arrivals: &HashSet<u32>) {
-        use super::super::entity::{Entity as _, with_entity};
-        let added = |id: u32, join: JoinSeq| join >= mark && !arrivals.contains(&id);
-        let mut gone = Vec::new();
-        for handle in self.entity_handles_rev() {
-            let (id, join) = with_entity!(self, handle, e => (e.id(), e.join_seq()));
-            if added(id, join) {
-                self.discard_entity(handle);
-                gone.push(id);
-            }
-        }
-        macro_rules! apart {
-            ($($list:expr),* $(,)?) => {$(
-                $list.retain(|e| {
-                    let out = added(e.id, e.join_seq());
-                    if out {
-                        gone.push(e.id);
-                    }
-                    !out
-                });
-            )*};
-        }
-        apart!(
-            self.crystals,
-            self.cushions,
-            self.paintings,
-            self.item_frames,
-            self.others,
-            self.breath_clouds,
-            self.fangs.list,
-            self.ominous_spawners,
-            self.resident_entities.knots,
-        );
-        if let Some(id) = (self.dragon.as_ref())
-            .filter(|dragon| added(dragon.id, dragon.join_seq()))
-            .map(|dragon| dragon.id)
-        {
-            self.discard_resident_dragon();
-            gone.push(id);
-        }
-        if let Some(id) = (self.hook.as_ref())
-            .filter(|hook| added(hook.id(), hook.join_seq()))
-            .map(|hook| hook.id())
-        {
-            self.hook.discard();
-            gone.push(id);
-        }
-        (self.native_lifecycle.pending_item_spawns).retain(|spawn| !gone.contains(&spawn.0));
-        for id in gone.into_iter().filter(|&id| id != 0) {
-            self.forget_entity(id);
-        }
     }
 }
 

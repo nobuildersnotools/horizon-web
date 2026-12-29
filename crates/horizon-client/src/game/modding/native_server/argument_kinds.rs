@@ -105,9 +105,7 @@ pub(super) fn resource_or_tag_parser(name: &str) -> Result<(&'static str, Value)
 /// received trees, so neither spends the other's budget.
 fn registry(name: &str) -> Result<&'static str, String> {
     static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
-    let mut names = NAMES
-        .get_or_init(Default::default)
-        .lock()
+    let mut names = horizon_os::sync::lock(NAMES.get_or_init(Default::default))
         .unwrap_or_else(|e| e.into_inner());
     registry_in(&mut names, name)
 }

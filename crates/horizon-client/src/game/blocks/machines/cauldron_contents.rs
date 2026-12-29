@@ -191,9 +191,8 @@ pub(in crate::game) fn current() -> Arc<CauldronContents> {
 
 /// Puts `contents`, a resource load's whole table, in place of the one there.
 pub(in crate::game) fn install(contents: CauldronContents) {
-    *CONTENTS
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(contents);
+    *horizon_os::sync::write(&CONTENTS).unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Arc::new(contents);
     BUILT.store(true, std::sync::atomic::Ordering::Release);
 }
 

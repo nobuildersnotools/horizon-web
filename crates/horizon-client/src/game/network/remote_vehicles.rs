@@ -218,10 +218,11 @@ impl Game<'_> {
     /// first and LeashFenceKnotEntity.interact takes the click. The fence block behind only ties
     /// the player's own mobs (LeadItem.useOn), it never takes one back.
     fn remote_knot_hit(&self) -> Option<(i32, f64, [f64; 3])> {
+        let in_chain = self.camera_chain();
         let (eye, dir) = self.aim()?;
         self.remote_knots
             .iter()
-            .filter(|&(&id, _)| !self.same_camera_vehicle_chain(id))
+            .filter(|&(&id, _)| !in_chain(id))
             .filter_map(|(&id, &block)| {
                 let (p, bounds) = knot_box(block);
                 ray_box(eye, dir, self.entity_interaction_range(), bounds)
@@ -234,8 +235,9 @@ impl Game<'_> {
     /// pick measures from the eye. This one starts at the minimum reach and
     /// can graze an entity by the item's margin, so it needs the boxes.
     pub(super) fn camera_object_boxes(&self, boxes: &mut Vec<(usize, Aabb)>) {
+        let in_chain = self.camera_chain();
         let mut offer = |id: u32, bounds: Aabb| {
-            if !self.same_camera_vehicle_chain(id) {
+            if !in_chain(id) {
                 boxes.push((id as usize, bounds));
             }
         };
@@ -263,7 +265,7 @@ impl Game<'_> {
         for c in self.crystals.iter().filter(|c| c.id != 0) {
             offer(c.id, self.client_crystal_bounds(c));
         }
-        if let Some(d) = self.dragon.as_ref().filter(|d| d.alive() && d.id != 0) {
+        for d in self.dragon.iter().filter(|d| d.alive() && d.id != 0) {
             for i in 0..8 {
                 offer(d.id + 1 + i as u32, d.part_geometry(i).1);
             }
@@ -304,7 +306,7 @@ impl Game<'_> {
             )
         });
         for (id, kind, b) in paintings.chain(frames) {
-            if self.same_camera_vehicle_chain(id) {
+            if in_chain(id) {
                 continue;
             }
             let mut canceled = false;
@@ -326,6 +328,7 @@ impl Game<'_> {
     /// The nearest pickable non-mob object within reach; also End crystals when attacking,
     /// and fence knots when using.
     pub(super) fn remote_object_hit(&self, attacking: bool) -> Option<ObjectHit> {
+        let in_chain = self.camera_chain();
         let (eye, dir) = self.aim()?;
         let at = |d: f64| {
             [
@@ -376,11 +379,16 @@ impl Game<'_> {
             let p = falling.position;
             hits.push((falling.id as i32, distance, [p.x, p.y, p.z]));
         }
+        if let Some((id, distance, origin)) =
+            self.general_entity_hit(self.entity_interaction_range())
+        {
+            hits.push((id, distance, origin));
+        }
         // Interaction.isPickable: an invisible box the server clicks through
         // to its scripts, for both uses and attacks.
         let reach = self.entity_interaction_range();
         for (&id, i) in &self.interactions {
-            if self.same_camera_vehicle_chain(id as u32) {
+            if in_chain(id as u32) {
                 continue;
             }
             let bounds = self.client_interaction_bounds(id as u32, i);
@@ -400,7 +408,7 @@ impl Game<'_> {
             for c in self
                 .crystals
                 .iter()
-                .filter(|c| c.id != 0 && !self.same_camera_vehicle_chain(c.id))
+                .filter(|c| c.id != 0 && !in_chain(c.id))
             {
                 let p = c.position;
                 let bounds = self.client_crystal_bounds(c);
@@ -488,6 +496,7 @@ impl Game<'_> {
             }
             r.passenger_vehicles
                 .retain(|_, seat| seat.vehicle != old_u32);
+            r.refresh_passenger_index();
             for tracked in r.entities.values_mut() {
                 if tracked.vehicle == Some(old_u32) {
                     tracked.vehicle = None;
@@ -845,10 +854,7 @@ impl Game<'_> {
                         && !m.no_ai
                         && m.extra.rider == Some(rider)
                         && self.mobs.iter().find(|r| r.id == rider).is_some_and(|r| {
-                            !self
-                                .res
-                                .mob_data()
-                                .entity_has("minecraft:non_controlling_rider", &r.kind.id)
+                            !self.entity_type_is("minecraft:non_controlling_rider", &r.kind.id)
                         })
                 };
             } else if self.boats.iter().any(|b| b.id == id) {
@@ -1286,6 +1292,9 @@ mod boat_boarding_tests;
 #[cfg(test)]
 #[path = "remote_vehicles/correction_tests.rs"]
 mod correction_tests;
+#[cfg(test)]
+#[path = "remote_vehicles/first_passenger_tests.rs"]
+mod first_passenger_tests;
 
 /// Avatar's VEHICLE attachment scales independently of the vehicle's seat.
 fn generic_player_seat(at: glam::DVec3, before: glam::DVec3, scale: f32) -> (Vec3, Vec3) {
@@ -1298,38 +1307,54 @@ fn generic_player_seat(at: glam::DVec3, before: glam::DVec3, scale: f32) -> (Vec
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Audio, execution_role::ExecutionRole};
+    use horizon_client::{items::ItemStack, motion::PlayerMotion};
+    use horizon_protocol::connection::Pipe;
+
     #[test]
-    fn local_player_on_block_display_and_interaction() {
-        for kind in ["minecraft:block_display", "minecraft:interaction"] {
-            let at = glam::DVec3::new(10.5, -59.5, 0.5);
-            let before = glam::DVec3::new(10.0, -59.0, 0.5);
-            let (seat, previous) = super::generic_player_seat(at, before, 1.0);
-            assert_eq!(
-                seat,
-                horizon_core::geometry::Vec3::new(10.5, -60.1, 0.5),
-                "{kind}"
-            );
-            assert_eq!(
-                previous,
-                horizon_core::geometry::Vec3::new(10.0, -59.6, 0.5),
-                "{kind}"
-            );
-            let (scaled, _) = super::generic_player_seat(at, before, 2.0);
-            assert_eq!(scaled.y, -60.7, "{kind}");
-        }
+    fn generic_player_seat_offsets_both_positions_and_scales() {
+        let at = glam::DVec3::new(10.5, -59.5, 0.5);
+        let before = glam::DVec3::new(10.0, -59.0, 0.5);
+        let (seat, previous) = super::generic_player_seat(at, before, 1.0);
+        assert_eq!(seat, horizon_core::geometry::Vec3::new(10.5, -60.1, 0.5));
+        assert_eq!(
+            previous,
+            horizon_core::geometry::Vec3::new(10.0, -59.6, 0.5)
+        );
+        let (scaled, _) = super::generic_player_seat(at, before, 2.0);
+        assert_eq!(scaled.y, -60.7);
     }
 
     use super::*;
     use horizon_client::mobs::MobTypes;
 
+    // Keep the loaded resources and the other end of the pipe alive through each ride.
+    macro_rules! connected_rider {
+        ($game:ident, $root:ident, $name:literal) => {
+            let (loaded, settings, mut options) =
+                crate::game::resource_load::test_server_setup(&$root);
+            options.execution_role = ExecutionRole::Client;
+            let mut $game = Game::new(
+                &loaded.resources,
+                loaded.pack,
+                loaded.gui.unwrap(),
+                options,
+                settings,
+                Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                    $root.clone(),
+                )),
+                None,
+            )
+            .unwrap();
+            let (client, _server) = Pipe::pair();
+            $game.connect_local(client, $name).unwrap();
+            $game.remote.as_mut().unwrap().joined = true;
+        };
+    }
+
     #[test]
     #[ignore = "requires prepared resources and the vanilla mount-control reference"]
     fn steering_mount_control_matches_vanilla() {
-        use super::super::{
-            Audio, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
-        };
-        use horizon_client::{items::ItemStack, motion::PlayerMotion};
-        use horizon_protocol::connection::Pipe;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
         // The harness supplies a fresh oracle result; ordinary ignored-test runs use
         // the same 26.3 oracle's recorded cases.
@@ -1338,38 +1363,7 @@ mod tests {
             .unwrap_or_else(|| include_bytes!("mount_control_reference.json").to_vec());
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&reference).unwrap();
         assert_eq!(rows.len(), 32, "missing vanilla control cases");
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            horizon_os::time::Instant::now(),
-            false,
-            crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!("no menu handoff"),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = ExecutionRole::Client;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "SteeringTest").unwrap();
-        game.remote.as_mut().unwrap().joined = true;
+        connected_rider!(game, root, "SteeringTest");
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 300.0, 0.5)).unwrap());
         let types = MobTypes::load(&root).unwrap();
         for row in rows {
@@ -1409,10 +1403,12 @@ mod tests {
                 let before = game.mobs[0].position;
                 assert!(game.remote_ride(Keys::default(), 0).unwrap());
                 let m = &game.mobs[0];
-                assert_eq!(
-                    f64::from(m.ai.zza),
-                    row["forward"].as_f64().unwrap(),
-                    "{row}"
+                // The input isn't kept on the mount: it shows in the step it took from rest, a
+                // tenth of its speed in the air (`getFlyingSpeed`).
+                let input = (m.position.z - before.z) / f64::from(m.ai.speed * 0.1);
+                assert!(
+                    (input - row["forward"].as_f64().unwrap()).abs() < 1e-6,
+                    "{row}: {input}"
                 );
                 assert!(m.position.z > before.z, "{row}: mount did not move forward");
                 match &game.remote_vehicle_packets()[0] {
@@ -1537,44 +1533,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_driven_horse_moves_on_the_riders_last_tick_input() {
-        use super::super::{
-            Audio, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
-        };
-        use horizon_client::{items::ItemStack, motion::PlayerMotion};
-        use horizon_protocol::connection::Pipe;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            horizon_os::time::Instant::now(),
-            false,
-            ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!("no menu handoff"),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = ExecutionRole::Client;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "RiderTest").unwrap();
-        game.remote.as_mut().unwrap().joined = true;
+        connected_rider!(game, root, "RiderTest");
         game.remote.as_mut().unwrap().first_passenger = true;
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 300.0, 0.5)).unwrap());
         let types = MobTypes::load(&root).unwrap();
@@ -1587,18 +1547,22 @@ mod tests {
             forward: true,
             ..Keys::default()
         };
-        let zza = |game: &mut Game, keys| {
+        // The input shows in the step the horse takes from rest: a tenth of its speed in the air.
+        let input = |game: &mut Game, keys| {
+            let from = game.mobs[0].position.z;
+            game.mobs[0].velocity.z = 0.0;
             assert!(game.remote_ride(keys, 0).unwrap());
-            game.mobs[0].ai.zza
+            let horse = &game.mobs[0];
+            ((horse.position.z - from) / f64::from(horse.ai.speed * 0.1)) as f32
         };
-        assert_eq!(zza(&mut game, forward), 0.0, "the press waits a tick");
-        assert_eq!(zza(&mut game, forward), 0.98, "modifyInput's 0.98");
+        assert_eq!(input(&mut game, forward), 0.0, "the press waits a tick");
+        assert_eq!(input(&mut game, forward), 0.98, "modifyInput's 0.98");
         assert_eq!(
-            zza(&mut game, Keys::default()),
+            input(&mut game, Keys::default()),
             0.98,
             "the release waits a tick"
         );
-        assert_eq!(zza(&mut game, Keys::default()), 0.0);
+        assert_eq!(input(&mut game, Keys::default()), 0.0);
     }
 
     /// The rider's client walks its horse (`Entity.move` runs there too, as
@@ -1608,44 +1572,8 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_driven_horse_leaves_its_steps_to_the_server() {
-        use super::super::{
-            Audio, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
-        };
-        use horizon_client::{items::ItemStack, motion::PlayerMotion};
-        use horizon_protocol::connection::Pipe;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            horizon_os::time::Instant::now(),
-            false,
-            ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!("no menu handoff"),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = ExecutionRole::Client;
-        let mut game = Game::new(
-            &loaded.resources,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "StepTest").unwrap();
-        game.remote.as_mut().unwrap().joined = true;
+        connected_rider!(game, root, "StepTest");
         game.remote.as_mut().unwrap().first_passenger = true;
         let stone = game
             .pack

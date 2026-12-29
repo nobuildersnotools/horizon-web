@@ -343,7 +343,7 @@ fn horizon_entity_own(in: horizon_entity_out) -> horizon_vanilla_Out {
     let tier = (in.flags >> 8u) & 0xffu;
     out.flat_data = vec4(
         (in.overlay & 0xffffu) | (cull << 16u) | (tier << 17u),
-        pack2x16unorm(in.wrap),
+        horizon_vanilla_pack_unorms(in.wrap),
         0u,
         0u,
     );
@@ -419,7 +419,7 @@ const GLINT: &str = "    if o == 7u || o == 8u || o == 33u {
         color = horizon_vanilla_glint_over(color, textureSample(horizon_vanilla_glint_tex,
             horizon_vanilla_glint_sampler, in.glint_uv));
         color.a = faded_alpha;
-    } else if o == 36u {
+    } else if o == 36u || o == horizon_vanilla_HURT_ARMOR_GLINT {
         color = horizon_vanilla_glint_over(color, textureSample(horizon_vanilla_glint_armor_tex,
             horizon_vanilla_glint_sampler, horizon_vanilla_armor_glint_uv(in.glint_uv)));
     }
@@ -676,6 +676,7 @@ pub(super) fn entity_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
 pub struct EntityPipelines {
     entities: wgpu::RenderPipeline,
     retained: wgpu::RenderPipeline,
+    retained_text: wgpu::RenderPipeline,
     /// Under `[entity] surface`: `entities` without the surface target, for the translucent
     /// items and particles, which draw where the pass has the colour alone.
     colour: Option<wgpu::RenderPipeline>,
@@ -854,6 +855,7 @@ impl NativeEntity {
         let pipeline =
             |vertex: &str,
              retained: Option<&wgpu::BindGroupLayout>,
+             blended: bool,
              target: EntityTarget,
              (format, constants): (wgpu::TextureFormat, &[(&str, f64)])| {
                 let mut groups: [Option<&wgpu::BindGroupLayout>; GROUP as usize + 1] =
@@ -873,9 +875,7 @@ impl NativeEntity {
                 };
                 let mut targets = vec![Some(wgpu::ColorTargetState {
                     format,
-                    blend: retained
-                        .is_none()
-                        .then_some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: blended.then_some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })];
                 if target == EntityTarget::Surface {
@@ -944,10 +944,18 @@ impl NativeEntity {
         };
         let frame_target = (format, &constants[..]);
         let built = EntityPipelines {
-            entities: pipeline("horizon_entity_vs", None, surface, frame_target),
+            entities: pipeline("horizon_entity_vs", None, true, surface, frame_target),
             retained: pipeline(
                 "horizon_entity_vs_static",
                 Some(retained),
+                false,
+                surface,
+                frame_target,
+            ),
+            retained_text: pipeline(
+                "horizon_entity_vs_static",
+                Some(retained),
+                true,
                 surface,
                 frame_target,
             ),
@@ -955,6 +963,7 @@ impl NativeEntity {
                 pipeline(
                     "horizon_entity_vs",
                     None,
+                    true,
                     EntityTarget::Colour,
                     frame_target,
                 )
@@ -962,6 +971,7 @@ impl NativeEntity {
             hand: pipeline(
                 "horizon_entity_vs",
                 None,
+                true,
                 EntityTarget::Colour,
                 (overlay, &hand_constants),
             ),
@@ -970,6 +980,7 @@ impl NativeEntity {
                 pipeline(
                     "horizon_entity_vs",
                     None,
+                    true,
                     EntityTarget::HandScene,
                     frame_target,
                 )
@@ -994,6 +1005,7 @@ impl super::native_pack::NativePack {
         Some(EntityLayers {
             entities: &stage.entities,
             retained: &stage.retained,
+            retained_text: &stage.retained_text,
             colour: stage.colour.as_ref().unwrap_or(&stage.entities),
             hand: (&stage.hand, stage.hand_format),
             hand_scene: stage

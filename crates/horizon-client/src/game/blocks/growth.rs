@@ -149,32 +149,22 @@ static LAST_BUILT: std::sync::Mutex<Option<Built>> = std::sync::Mutex::new(None)
 /// The feature registry for a world with `overrides`: the cached one when the
 /// last build had the same ones, else a fresh build (which is then cached).
 fn live_features_for(
-    options: &super::Options,
-    pack: &super::PackResources,
+    resources: &std::path::Path,
+    registry: &'static horizon_world::registry::BlockRegistry,
+    source: &horizon_assets::resource_source::ResourceSource,
     overrides: &horizon_world::worldgen::overrides::WorldgenOverrides,
 ) -> std::result::Result<Option<Arc<LiveFeatures>>, String> {
-    let mut last = LAST_BUILT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut last =
+        horizon_os::sync::lock(&LAST_BUILT).unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((dir, built_from, features)) = last.as_ref()
-        && *dir == options.resources
+        && *dir == resources
         && built_from == overrides
     {
         return Ok(Some(features.clone()));
     }
-    let built = build_live_features(
-        &options.resources,
-        pack.assets.registry,
-        &pack.data_changes,
-        overrides,
-    )?
-    .map(Arc::new);
+    let built = build_live_features(resources, registry, source, overrides)?.map(Arc::new);
     if let Some(features) = &built {
-        *last = Some((
-            options.resources.clone(),
-            overrides.clone(),
-            features.clone(),
-        ));
+        *last = Some((resources.to_owned(), overrides.clone(), features.clone()));
     }
     Ok(built)
 }
@@ -190,7 +180,13 @@ pub(super) fn install_live_features(
     overrides: &horizon_world::worldgen::overrides::WorldgenOverrides,
 ) {
     let started = horizon_os::time::Instant::now();
-    match live_features_for(options, pack, overrides) {
+    let built = live_features_for(
+        &options.resources,
+        pack.assets.registry,
+        &pack.data_changes,
+        overrides,
+    );
+    match built {
         Ok(Some(features)) => {
             res.behaviours().set_live_features(features);
             log::info!("Horizon: live features ready in {:?}", started.elapsed());
@@ -206,10 +202,27 @@ pub(super) fn install_live_features(
     }
 }
 
+/// Build a world's feature registry before the world opens, with the lists of the features that
+/// decode, which the command registries read then. An error is left for the opening to report.
+pub(super) fn preload_live_features(
+    resources: &std::path::Path,
+    registry: &'static horizon_world::registry::BlockRegistry,
+    source: &horizon_assets::resource_source::ResourceSource,
+    overrides: &horizon_world::worldgen::overrides::WorldgenOverrides,
+) {
+    if let Ok(Some(features)) = live_features_for(resources, registry, source, overrides) {
+        for registry in [
+            "minecraft:worldgen/feature",
+            "minecraft:worldgen/placed_feature",
+            "minecraft:worldgen/block_state_provider",
+        ] {
+            let _ = features.registry_ids(registry);
+        }
+    }
+}
+
 fn clear_last_built() {
-    *LAST_BUILT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    *horizon_os::sync::lock(&LAST_BUILT).unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
 /// Drop the cached feature registry on world close so its `Arc<LiveFeatures>`

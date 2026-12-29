@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use horizon_perf_format::v1::{Side, Stop};
+use horizon_perf_format::v1::{Capture, Side, Stop};
 
 use super::{Line, Section, SummaryOptions, megabytes, thousands};
 use crate::diff::{Diff, signed};
@@ -12,7 +12,21 @@ use crate::query::traffic::{self, PlayerRate};
 use crate::query::warning_text;
 use crate::view::{SpanRow, SpanTable, TickSpan, TickUnit, View, Window, is_megabytes};
 
-pub(super) const NOTE: &str = "note    chunk coordinates and entity/block type names are included; no names, UUIDs, addresses, seed or world name";
+/// What a reader may find in the file: a server side names its players in `net`.
+pub(super) fn note(capture: &Capture) -> String {
+    let named = capture
+        .net
+        .iter()
+        .any(|n| n.players.iter().any(|p| !p.name.is_empty()));
+    let names = if named {
+        "the net section holds player names, marks what was typed; no UUIDs"
+    } else {
+        "the net section holds no player names, marks what was typed; no UUIDs"
+    };
+    format!(
+        "note    chunk coordinates and entity/block type names are included; {names}, addresses, seed or world name"
+    )
+}
 
 const PHASE_ROWS: usize = 20;
 const CHILDREN_PER_SPAN: usize = 6;
@@ -320,9 +334,12 @@ fn rate(kib_s: f64) -> String {
     }
 }
 
-fn percentile(sorted: &[f64], q: f64) -> f64 {
-    let at = ((sorted.len() as f64 * q) as usize).min(sorted.len().saturating_sub(1));
-    sorted.get(at).copied().unwrap_or(0.0)
+fn percentile(sorted: &[f64], pct: usize) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = (pct * sorted.len()).div_ceil(100).clamp(1, sorted.len());
+    sorted[rank - 1]
 }
 
 fn net(view: &View, side: Side) -> Vec<Line> {
@@ -345,8 +362,8 @@ fn net(view: &View, side: Side) -> Vec<Line> {
         let sorted: Vec<f64> = ranked.iter().map(|r| r.0).collect();
         text.push_str(&format!(
             " · per player out p50 {} p95 {} max {} [{} max]",
-            rate(percentile(&sorted, 0.5)),
-            rate(percentile(&sorted, 0.95)),
+            rate(percentile(&sorted, 50)),
+            rate(percentile(&sorted, 95)),
             rate(max),
             ids::Id::new(ids::Kind::Player, format!("p{index}"))
         ));
@@ -404,6 +421,7 @@ fn memory(view: &View, side: Side) -> Vec<Line> {
                 |(_, rest)| rest.trim_end_matches(']'),
             );
             let change = first
+                .filter(|f| !f.unmeasured(last, path))
                 .map(|f| format!(" ({:+.0})", value - f.get(path).unwrap_or(0.0)))
                 .unwrap_or_default();
             format!(

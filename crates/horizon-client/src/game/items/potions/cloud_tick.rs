@@ -16,7 +16,7 @@ use super::super::dragon::Breath;
 use super::{Victim, mob_can_be_affected, mob_effect_id};
 use crate::game::Game;
 use crate::game::combat::PlayerCredit;
-use horizon_client::health::DamageLevel;
+use horizon_client::health::{Attack, DamageLevel};
 use horizon_client::join_seq::{JoinList, JoinSeq, ResidentList, RestoreOrder};
 use horizon_client::lan::playerdata::ints_uuid;
 use horizon_client::mobs::{Damage, Mob, Seen, Who, seen_grid::SeenGrid};
@@ -123,6 +123,12 @@ fn affect_mob(
                 (false, None)
             }
         }
+        // `AreaEffectCloud.serverTick` branches on
+        // `MobEffect.isInstantaneous` for mobs too (as `cloud_affect` does
+        // outside the loop): saturation and custom instantaneous effects
+        // apply once instead of landing as timed effects, and neither does
+        // anything to a mob here.
+        _ if horizon_client::brewing::effect(id).is_some_and(|d| d.instant) => (false, None),
         // `LivingEntity.addEffect` refuses what the mob cannot be affected by.
         _ => match mob_effect_id(id) {
             Some(name) if mob_can_be_affected(tags, &m.kind.id, id) => {
@@ -157,7 +163,11 @@ impl Game<'_> {
     /// The mobs a cloud doses in `area`: the living ones at least one of its
     /// effects can affect (`allEffects.stream().anyMatch(entity::canBeAffected)`),
     /// so the others neither become victims nor use up its radius.
-    pub(super) fn cloud_mob_candidates(&mut self, effects: &[Effect], area: Aabb) -> Vec<(u32, f64, f64)> {
+    pub(super) fn cloud_mob_candidates(
+        &mut self,
+        effects: &[Effect],
+        area: Aabb,
+    ) -> Vec<(u32, f64, f64)> {
         let effects = effects.to_vec();
         let candidates: Vec<(u32, String, f64, f64)> = self
             .mobs
@@ -202,6 +212,22 @@ impl Game<'_> {
             doses.held = true;
         }
         doses
+    }
+    /// The attack a cloud's doses land in, its owner's (`indirectMagic(cloud, owner)`), while
+    /// the mob loop holds `mobs`.
+    fn cloud_attack(&self, owner: Option<Who>, guest: Option<u32>, mobs: &[Mob]) -> Attack {
+        match owner {
+            Some(Who::Player) => self.attack_of(self.thrower_entity_id(guest).unwrap_or(0)),
+            Some(Who::Mob(id)) => {
+                let mut attack = self.attack_of(id as i32);
+                if !mod_api::__private::mods().is_empty() {
+                    let mob = mobs.iter().find(|m| m.id == id);
+                    attack.held[0] = mob.and_then(|m| m.extra.main_hand_stack().cloned());
+                }
+                attack
+            }
+            None => Attack::default(),
+        }
     }
     /// Before mob `at`'s turn in the mob loop: the doses of the clouds that
     /// joined before it. The loop holds `Game`'s mobs, so the dose works on the
@@ -274,6 +300,9 @@ impl Game<'_> {
                     let looks = (&p.hidden[..], &p.ambient[..], p.settings.duration_scale);
                     let (owner, guest, cloud_at) = (p.owner, p.guest, c.at);
                     let flip = inverted(tags, &mobs[j]);
+                    let attack = self.cloud_attack(owner, guest, mobs);
+                    let causing = crate::game::entity::player_body_of!(self, attack.attacker);
+                    let level = &mut level.reborrow().attacked_by(&attack).with_causing(causing);
                     for effect in &effects {
                         let m = &mut mobs[j];
                         let (hurt, told) = affect_mob(
@@ -394,7 +423,8 @@ impl Game<'_> {
         // callback unwound: the local list would drop them.
         if std::mem::take(&mut doses.held) {
             let clouds = std::mem::take(&mut doses.clouds);
-            self.breath_clouds.restore(clouds, RestoreOrder::SurvivorsFirst);
+            self.breath_clouds
+                .restore(clouds, RestoreOrder::SurvivorsFirst);
         }
         // A cloud a dose used up takes its `noPhysics` write with it.
         for id in std::mem::take(&mut doses.removed) {

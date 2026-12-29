@@ -23,22 +23,47 @@ pub enum Signature {
 /// `SHA1withRSA` over the property's value bytes, the signature base64
 /// decoded. No signature is unsigned; a signature no key vouches for —
 /// including while the keys are pending or missing, when the set is empty —
-/// is invalid, never signed on presence alone.
+/// is invalid, never signed on presence alone. The answer is remembered while `keys` stay the
+/// same: a frame asks for every mannequin in the level, and RSA costs far more than the rest.
 pub fn verify_property(value: &str, signature: Option<&str>, keys: &[RsaPublicKey]) -> Signature {
     let Some(signature) = signature else {
         return Signature::Unsigned;
     };
-    let Some(signature) = base64_decode(signature) else {
+    if keys.is_empty() {
         return Signature::Invalid;
-    };
-    if keys
-        .iter()
-        .any(|k| k.verify(SignatureHash::Sha1, value.as_bytes(), &signature))
-    {
-        Signature::Signed
-    } else {
-        Signature::Invalid
     }
+    let key = (value.to_owned(), signature.to_owned());
+    let known = VERIFIED.with_borrow_mut(|(by, known)| {
+        if by != keys {
+            *by = keys.to_vec();
+            *known = SkinMemo::default();
+        }
+        known.get(&key).copied()
+    });
+    if let Some(known) = known {
+        return known;
+    }
+    let state = match base64_decode(signature) {
+        Some(signature)
+            if keys
+                .iter()
+                .any(|k| k.verify(SignatureHash::Sha1, value.as_bytes(), &signature)) =>
+        {
+            Signature::Signed
+        }
+        _ => Signature::Invalid,
+    };
+    let bytes = key.0.capacity() + key.1.capacity();
+    VERIFIED.with_borrow_mut(|(_, known)| known.remember(key, state, bytes));
+    state
+}
+
+static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For a local-only client, use local skins and the normal missing-profile
+/// fallback without contacting the profile or texture services.
+pub fn disable_downloads() {
+    OFFLINE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 static PROPERTY_KEYS: std::sync::OnceLock<Vec<RsaPublicKey>> = std::sync::OnceLock::new();
@@ -48,6 +73,9 @@ static PROPERTY_KEYS_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new
 /// like the connection's chat keys: empty while the fetch is still out or
 /// failed, so a signed property verifies as invalid until they land.
 pub fn profile_property_keys() -> &'static [RsaPublicKey] {
+    if OFFLINE.load(std::sync::atomic::Ordering::Relaxed) {
+        return &[];
+    }
     PROPERTY_KEYS_STARTED.get_or_init(|| {
         let _ = horizon_os::thread::Builder::new()
             .name("Profile property keys".into())
@@ -123,7 +151,7 @@ pub const TEXTURE_URIS: [&str; 2] = [
 pub fn texture_uris() -> &'static [String] {
     static URIS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     URIS.get_or_init(|| {
-        crate::auth::discovery_overridden()
+        (!OFFLINE.load(std::sync::atomic::Ordering::Relaxed) && crate::auth::discovery_overridden())
             .then(|| crate::auth::discovery().ok())
             .flatten()
             .and_then(|doc| discovery_texture_uris(&doc))
@@ -207,6 +235,11 @@ thread_local! {
         std::cell::RefCell::default();
     static LOCATIONS: std::cell::RefCell<SkinMemo<(String, String), String>> =
         std::cell::RefCell::default();
+    /// What `verify_property` answered for a `(value, signature)`, and the keys it asked.
+    static VERIFIED: std::cell::RefCell<(
+        Vec<RsaPublicKey>,
+        SkinMemo<(String, String), Signature>,
+    )> = std::cell::RefCell::default();
 }
 
 /// [`unpack`] with [`texture_uris`], remembered by the payload. A frame resolves every drawn
@@ -520,6 +553,8 @@ struct Entry {
     touched: horizon_os::time::Instant,
     /// `None` while the fetch is in flight.
     resolved: Option<Option<ResolvedProfile>>,
+    /// The skin of `resolved` ([`Resolver::skin_for_game`]), once asked for.
+    skin: Option<Option<(String, String)>>,
 }
 /// `ProfileResolver.Cached`'s cache bounds.
 const MAX_PROFILES: usize = 256;
@@ -657,17 +692,50 @@ impl Resolver {
     pub fn state_for_game(&mut self, key: &NameOrId) -> Resolve {
         self.state_with(key, false)
     }
-    fn state_with(&mut self, key: &NameOrId, paced: bool) -> Resolve {
+    /// The skin's URL and atlas location of the profile `key` resolves to, `None` while it is
+    /// not resolved or has none. Worked out once a resolution: every head of the profile asks
+    /// every frame, and unpacking the property and checking its signature each time was most
+    /// of a frame with many heads.
+    pub fn skin_for_game(&mut self, key: &NameOrId) -> Option<(String, String)> {
+        self.housekeeping();
+        match self.entries.get_mut(key) {
+            Some(Entry {
+                touched,
+                resolved: Some(resolved),
+                skin,
+            }) => {
+                *touched = horizon_os::time::Instant::now();
+                skin.get_or_insert_with(|| {
+                    let (value, signature) = resolved.as_ref()?.textures(profile_property_keys())?;
+                    let url = unpack(&value, signature, texture_uris()).skin?;
+                    let location = skin_location(&texture_hash(&url)?);
+                    Some((url, location))
+                })
+                .clone()
+            }
+            // Starts the fetch, or takes in its answer for the next ask.
+            _ => {
+                self.state_for_game(key);
+                None
+            }
+        }
+    }
+    /// Takes in the fetches' answers and, every so often, drops the profiles nobody asked for.
+    fn housekeeping(&mut self) {
         while let Ok((key, resolved)) = self.done.try_recv() {
             self.entries.insert(
                 key,
                 Entry {
                     touched: horizon_os::time::Instant::now(),
                     resolved: Some(resolved),
+                    skin: None,
                 },
             );
         }
         self.sweep();
+    }
+    fn state_with(&mut self, key: &NameOrId, paced: bool) -> Resolve {
+        self.housekeeping();
         if let Some(entry) = self.entries.get_mut(key) {
             entry.touched = horizon_os::time::Instant::now();
             return match &entry.resolved {
@@ -675,9 +743,12 @@ impl Resolver {
                 None => Resolve::Pending,
             };
         }
-        // `fetchByName` refuses an invalid name without a fetch. Answer without
-        // caching: distinct invalid names must not fill the cache between sweeps.
-        if matches!(key, NameOrId::Name(name) if !valid_player_name(name)) {
+        // A local-only client can reuse a resolved profile but must never
+        // start a request. Invalid names also get a negative answer without
+        // filling the cache or reserving a fetch slot.
+        if OFFLINE.load(Ordering::Relaxed)
+            || matches!(key, NameOrId::Name(name) if !valid_player_name(name))
+        {
             return Resolve::Done(None);
         }
         // The browser has no services to ask (every request fails offline),
@@ -690,6 +761,7 @@ impl Resolver {
                 Entry {
                     touched: horizon_os::time::Instant::now(),
                     resolved: Some(None),
+                    skin: None,
                 },
             );
             return Resolve::Done(None);
@@ -707,6 +779,7 @@ impl Resolver {
             Entry {
                 touched: horizon_os::time::Instant::now(),
                 resolved: None,
+                skin: None,
             },
         );
         self.active.fetch_add(1, Ordering::Relaxed);
@@ -1260,6 +1333,9 @@ fn read_offline_skin(path: &std::path::Path, model: &str) -> Result<(Vec<u8>, bo
 /// `fetchProfile(id, true)`, so its `textures` property is signed), or empty
 /// without an answer. Blocks on the network.
 pub fn fetch_own_properties(id: u128) -> Vec<(String, String, Option<String>)> {
+    if OFFLINE.load(std::sync::atomic::Ordering::Relaxed) {
+        return Vec::new();
+    }
     crate::auth::discovery()
         .ok()
         .and_then(|doc| resolve_profile(&NameOrId::Id(id), &doc))
@@ -1407,7 +1483,6 @@ pub fn process_skin(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 
 /// The first answer of `processors` of the skin's 64×64 length; one that panics is asked no more.
 fn processed(processors: &[Processor], width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    use std::sync::atomic::Ordering;
     processors.iter().find_map(|p| {
         if p.failed.load(Ordering::Relaxed) {
             return None;
@@ -1692,6 +1767,9 @@ impl Downloader {
     /// How the download of `url` stands, starting it the first time. A
     /// failure is permanent for `retry_after`, then tried again.
     pub fn state(&mut self, kind: Kind, url: &str) -> Download {
+        if OFFLINE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Download::Failed;
+        }
         while let Ok((key, image)) = self.done.try_recv() {
             self.in_flight = self.in_flight.saturating_sub(1);
             let state = match image {
@@ -2927,6 +3005,7 @@ mod tests {
             super::Entry {
                 touched: std::time::Instant::now(),
                 resolved: None,
+                skin: None,
             },
         );
         assert_eq!(
@@ -2944,6 +3023,7 @@ mod tests {
                     name: "Tester".into(),
                     properties: vec![("textures".into(), textures_b64.into(), None)],
                 })),
+                skin: None,
             },
         );
         downloads.states.insert(
@@ -2994,9 +3074,7 @@ mod tests {
     }
 
     #[test]
-    fn sha1_and_base64() {
-        let hex: String = sha1(b"abc").iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hex, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    fn base64_and_texture_hash() {
         assert_eq!(base64_decode("aGk=").unwrap(), b"hi");
         assert_eq!(base64_decode("aGk").unwrap(), b"hi");
         assert!(base64_decode("a").is_none());
@@ -3078,7 +3156,7 @@ mod tests {
     #[test]
     fn a_textures_signature_verifies_against_the_property_keys() {
         use base64::Engine;
-        use horizon_protocol::rsa::{RsaPrivateKey, SignatureHash};
+        use horizon_protocol::rsa::RsaPrivateKey;
         let key = RsaPrivateKey::generate(1024).unwrap();
         let value = super::pack(&super::Textures {
             skin: Some("https://textures.minecraft.net/texture/skin1".into()),
@@ -3131,13 +3209,50 @@ mod tests {
         );
     }
 
+    /// The remembered answer belongs to the keys that gave it: other keys judge the same
+    /// property afresh, both ways.
+    #[test]
+    fn a_remembered_signature_does_not_outlive_its_keys() {
+        use base64::Engine;
+        use horizon_protocol::rsa::RsaPrivateKey;
+        let key = RsaPrivateKey::generate(1024).unwrap();
+        let other = RsaPrivateKey::generate(1024).unwrap();
+        let signature = base64::engine::general_purpose::STANDARD
+            .encode(key.sign(SignatureHash::Sha1, b"value").unwrap());
+        let key_again = key.public.clone();
+        for (keys, expected) in [
+            (vec![], super::Signature::Invalid),
+            (vec![key.public.clone()], super::Signature::Signed),
+            (vec![other.public.clone()], super::Signature::Invalid),
+            (vec![other.public, key.public], super::Signature::Signed),
+        ] {
+            for _ in 0..2 {
+                assert_eq!(
+                    super::verify_property("value", Some(&signature), &keys),
+                    expected
+                );
+            }
+        }
+        // A repeated question is answered from memory, without asking RSA again: plant an
+        // answer the check never gives for a signed property, and it comes back.
+        let keys = [key_again];
+        let ask = || super::verify_property("value", Some(&signature), &keys);
+        assert_eq!(ask(), super::Signature::Signed);
+        super::VERIFIED.with_borrow_mut(|(_, known)| {
+            let asked = ("value".to_owned(), signature.clone());
+            assert_eq!(known.get(&asked), Some(&super::Signature::Signed));
+            known.remember(asked, super::Signature::Unsigned, 0);
+        });
+        assert_eq!(ask(), super::Signature::Unsigned);
+    }
+
     /// A remote profile whose `textures` signature the property keys do not
     /// vouch for resolves to the default skin under a secure lookup, while
     /// the same payload validly signed resolves whole.
     #[test]
     fn a_forged_textures_signature_resolves_to_the_default_skin() {
         use base64::Engine;
-        use horizon_protocol::rsa::{RsaPrivateKey, SignatureHash};
+        use horizon_protocol::rsa::RsaPrivateKey;
         let key = RsaPrivateKey::generate(1024).unwrap();
         let other = RsaPrivateKey::generate(1024).unwrap();
         let value = super::pack(&super::Textures {
@@ -3311,7 +3426,6 @@ mod tests {
     #[ignore = "daily"]
     fn a_failed_download_is_retried_after_the_wait() {
         use std::io::{BufRead, BufReader, Write};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let body = png([1, 2, 3, 4]);
@@ -3675,8 +3789,6 @@ mod download_bound_tests {
 #[cfg(test)]
 mod processor_tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Answer(Option<usize>);
     impl mod_api::SkinProcessor for Answer {

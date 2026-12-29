@@ -56,7 +56,10 @@ fn hub_answered(uuids: &[u128], answer: Answer) -> (Hub, Vec<Receiver<Out>>) {
     let mut sync = SyncData::empty();
     sync.builtin.registries.insert(
         "minecraft:entity_type".into(),
-        horizon_protocol::registry::Ids::from_names(vec!["minecraft:player".into()]),
+        horizon_protocol::registry::Ids::from_names(vec![
+            "minecraft:player".into(),
+            "minecraft:snowball".into(),
+        ]),
     );
     let sync = std::sync::Arc::new(sync);
     let lan = crate::lan::Lan::start_with(sync.clone(), config).unwrap();
@@ -285,6 +288,39 @@ fn a_nether_area_is_sent_wrapped_in_a_plain_batch() {
         })
         .collect();
     assert_eq!(updates, vec![(NETHER_INDEX, [3, 64, 3])]);
+}
+
+/// A snowball that broke in its first tick, or joined after the tracking pass, is shown to the
+/// clients viewing its level from another as to the players in it: spawn, crumbs, removal.
+#[test]
+fn a_late_joining_entity_is_shown_to_a_viewing_client() {
+    let (mut hub, rx) = hub_with(&[1], 2);
+    hub.set_viewed_areas(1, "test:portal", nether(2)).unwrap();
+    hub.set_dimension(NETHER);
+    let mut world = lit_columns(3);
+    run_level(&mut hub, &mut world);
+    got(&rx[0]);
+    assert!(hub.level_tracked(), "nobody is in it, but it is viewed");
+    hub.note_joined(&[crate::lan::entity::EntityState {
+        id: 50,
+        uuid: 50,
+        kind: "minecraft:snowball".into(),
+        position: [0.5, 64.0, 0.5],
+        ..Default::default()
+    }]);
+    let viewers = hub.entity_event_viewers(50, || None);
+    hub.queued_entity_event(50, 3, viewers.as_ref());
+    run_level(&mut hub, &mut world);
+    let seen: Vec<_> = got(&rx[0])
+        .into_iter()
+        .filter_map(|g| match g {
+            Got::Wrapped { level, id, .. } => Some((level, id)),
+            _ => None,
+        })
+        .filter(|(_, id)| [ids::ADD_ENTITY, ids::ENTITY_EVENT, ids::REMOVE_ENTITIES].contains(id))
+        .collect();
+    let expected = [ids::ADD_ENTITY, ids::ENTITY_EVENT, ids::REMOVE_ENTITIES];
+    assert_eq!(seen, expected.map(|id| (NETHER_INDEX, id)));
 }
 
 /// A vanilla client (no capability answer, so 0 levels) gets no area in another level and
@@ -1013,7 +1049,7 @@ fn open_levels(hub: &mut Hub, ids: &[&'static str]) {
             shape: crate::chunk::LevelShape::OVERWORLD,
         })
         .collect();
-    hub.config.levels.extra = extra.leak();
+    hub.config.levels.set_extra(&extra);
 }
 
 /// Guest `i`'s client logged in now: it was told the levels open now.
@@ -1070,7 +1106,7 @@ fn a_viewed_level_keeps_its_login_index_after_a_level_before_it_closes() {
     let (mut hub, rx) = hub_with(&[1], 2);
     open_levels(&mut hub, &["test:a", "test:b"]);
     log_in_now(&mut hub, 0);
-    open_levels(&mut hub, &["test:b"]);
+    hub.config.levels.remove_extra("test:a");
     hub.close_views_of("test:a");
     let areas = vec![area("test:b", (0, 0), 1, ChunkAreaMode::Loaded)];
     hub.set_viewed_areas(1, "test:portal", areas).unwrap();

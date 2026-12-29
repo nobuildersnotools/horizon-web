@@ -135,6 +135,8 @@ impl TraceKind {
 /// Commands that only read. Polling them must not flood the ring or make an
 /// agent that is merely watching look like it acted.
 const READ_ONLY: &[&str] = &[
+    "hello",
+    "screenshot",
     "state",
     "status",
     "events",
@@ -142,6 +144,7 @@ const READ_ONLY: &[&str] = &[
     "input-log",
     "record-status",
     "record-list",
+    "observe",
     "looking-at",
     "entities",
     "block",

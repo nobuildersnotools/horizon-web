@@ -64,7 +64,9 @@ impl Game<'_> {
             },
             "minecraft:generic_9x1" => rows(1),
             "minecraft:generic_9x2" => rows(2),
-            "minecraft:generic_9x3" | "minecraft:shulker_box" => rows(3),
+            "minecraft:generic_9x3"
+            | "minecraft:shulker_box"
+            | horizon_client::containers::JUKEBOX_MENU => rows(3),
             "minecraft:generic_9x4" => rows(4),
             "minecraft:generic_9x5" => rows(5),
             "minecraft:generic_9x6" => rows(6),
@@ -78,7 +80,10 @@ impl Game<'_> {
             // HorseInventoryMenu: the saddle, the body armour, the chest,
             // then the inventory.
             m if m.starts_with(MOUNT_MENU) => {
-                let n = m[MOUNT_MENU.len()..].parse::<usize>().ok()?.checked_mul(3)?;
+                let n = m[MOUNT_MENU.len()..]
+                    .parse::<usize>()
+                    .ok()?
+                    .checked_mul(3)?;
                 match s {
                     0 => Some(super::super::mount_menu::SADDLE),
                     1 => Some(super::super::mount_menu::ARMOR),

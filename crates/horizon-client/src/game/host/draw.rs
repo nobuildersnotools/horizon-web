@@ -84,10 +84,26 @@ impl DrawContext for GameDrawContext<'_, '_> {
         self.game
             .native_triangles(&mut *self.surface, triangles, translation)
     }
+    fn sprite_triangles(&mut self, name: &str, triangles: &[[GuiTexturedVertex; 3]]) -> bool {
+        let translation = self.translation();
+        self.game
+            .native_sprite_triangles(&mut *self.surface, name, triangles, translation)
+    }
     fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
         let dst = self.translated_rect(dst);
         self.game
             .native_sprite(&mut *self.surface, name, src, dst, tint)
+    }
+    fn sprite_quad(
+        &mut self,
+        name: &str,
+        corners: [[f32; 2]; 4],
+        uv: [[f32; 2]; 4],
+        tint: Option<u32>,
+    ) -> bool {
+        let translation = self.translation();
+        self.game
+            .native_sprite_quad(&mut *self.surface, name, corners, uv, tint, translation)
     }
     fn item(&mut self, item: ItemKey, at: [f32; 2], size: f32) -> bool {
         let Some(item) = mod_api::__private::item_key_id(item) else {
@@ -279,6 +295,11 @@ impl DrawContext for GameDrawContext<'_, '_> {
     }
     fn blur_behind(&mut self) {
         self.game.native_blur_behind(&mut *self.surface)
+    }
+    fn blur_region(&mut self, rect: [f32; 4], corner_radius: f32, strength: Option<f32>) -> bool {
+        let rect = self.translated_rect(rect);
+        self.game
+            .native_blur_region(&mut *self.surface, rect, corner_radius, strength)
     }
     fn tiled_sprite(&mut self, sprite: &str, rect: [f32; 4], size: f32, argb: u32) -> bool {
         let rect = self.translated_rect(rect);
@@ -507,6 +528,13 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn model_frame(&mut self) -> bool {
         self.game.native_draw_model_frame(&mut *self.surface)
     }
+    fn shade_hand(
+        &mut self,
+        pipeline: RenderPipelineRef,
+    ) -> Result<(), mod_api::RenderPipelineError> {
+        self.game
+            .native_draw_shade_hand(&mut *self.surface, pipeline)
+    }
     fn quad(&mut self, sprite: &str, corners: [[f32; 3]; 4], uv: [f32; 4], tint: u32) -> bool {
         self.game
             .native_draw_quad(&mut *self.surface, sprite, corners, uv, tint)
@@ -625,8 +653,17 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         Ok(self.game.native_draw_text_width(&*self.surface, &text))
     }
     fn model_part(&mut self, part: &ModelPart, sprite: &str, tint: u32) -> bool {
+        self.model_part_with_hurt_overlay(part, sprite, tint, false)
+    }
+    fn model_part_with_hurt_overlay(
+        &mut self,
+        part: &ModelPart,
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
         self.game
-            .native_draw_model_part(&mut *self.surface, part, sprite, tint)
+            .native_draw_model_part(&mut *self.surface, part, sprite, tint, hurt)
     }
     fn kept_model(
         &mut self,
@@ -635,8 +672,18 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         sprite: &str,
         tint: u32,
     ) -> bool {
+        self.kept_model_with_hurt_overlay(model, parts, sprite, tint, false)
+    }
+    fn kept_model_with_hurt_overlay(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
         self.game
-            .native_draw_kept_model(&mut *self.surface, model, parts, sprite, tint)
+            .native_draw_kept_model(&mut *self.surface, model, parts, sprite, tint, hurt)
     }
     fn fluid_box(
         &mut self,
@@ -746,9 +793,9 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
         self.game
             .native_world_draw_model_instances(&mut *self.surface, model, instances)
     }
-    fn set_pack_uniform(&mut self, name: &str, value: PackUniformValue) {
+    fn set_pack_uniform(&mut self, name: &str, value: PackUniformValue) -> bool {
         self.game
-            .native_world_draw_set_pack_uniform(&mut *self.surface, name, value);
+            .native_world_draw_set_pack_uniform(&mut *self.surface, name, value)
     }
     fn pack_override_state(&self, pipeline: RenderPipelineRef) -> PackOverrideState {
         self.game.native_world_draw_pack_override_state(pipeline)

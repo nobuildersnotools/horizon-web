@@ -183,6 +183,7 @@ impl Game<'_> {
                     .iter()
                     .find(|a| a.id == id)
                     .and_then(|a| a.custom_name.clone()),
+                Target::General(id) => self.general_row(id)?.custom_name.clone(),
                 _ => None,
             };
         }
@@ -198,6 +199,7 @@ impl Game<'_> {
                 .iter()
                 .find(|a| a.id == id)
                 .and_then(|a| a.custom_name.clone()),
+            Target::General(id) => self.general_row(id)?.custom_name.clone(),
             Target::Frame(id) => self
                 .item_frames
                 .iter()
@@ -675,9 +677,8 @@ mod tests {
             );
 
             // Players have no custom name, and stale handles return None.
-            game.player = Some(
-                horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap(),
-            );
+            game.player =
+                Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             super::super::native_entity_refs::tests::bind_local_player(game, 20, 123);
             let player = game.entity(20).unwrap();
             assert_eq!(player.custom_name(game), Ok(None));

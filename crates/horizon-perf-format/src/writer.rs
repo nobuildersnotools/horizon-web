@@ -300,8 +300,7 @@ impl FieldSender {
 
     /// Definition fields currently queued waiting for channel room.
     pub fn pending_definitions(&self) -> usize {
-        self.pending_defs
-            .lock()
+        horizon_os::sync::lock(&self.pending_defs)
             .unwrap_or_else(|e| e.into_inner())
             .queue
             .len()
@@ -377,9 +376,7 @@ impl FieldSender {
         // Only this sender can remove entries. New live definitions belong
         // after this batch, even when the channel stays full for a long time.
         for _ in 0..self.pending_definitions() {
-            let field = self
-                .pending_defs
-                .lock()
+            let field = horizon_os::sync::lock(&self.pending_defs)
                 .unwrap_or_else(|e| e.into_inner())
                 .queue
                 .pop_front();
@@ -449,8 +446,7 @@ impl<W: Write + Send + 'static> WriterThread<W> {
                 }
                 thread_closed.store(true, Ordering::Release);
                 if result.is_err() {
-                    let mut pending = thread_pending_defs
-                        .lock()
+                    let mut pending = horizon_os::sync::lock(&thread_pending_defs)
                         .unwrap_or_else(|e| e.into_inner());
                     while let Some(field) = pending.queue.pop_front() {
                         let side = field.side();

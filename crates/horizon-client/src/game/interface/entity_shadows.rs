@@ -3,13 +3,16 @@
 //! Horizon keeps in their own lists. The quads are `horizon_client::shadows`.
 use super::Game;
 use glam::DVec3;
-use horizon_client::shadows::{mob_casters, shadow_params};
+use horizon_client::shadows::{Caster, mob_casters, shadow_params};
 use horizon_core::geometry::Vec3;
 
 impl Game<'_> {
     /// The casters with nothing hidden, for the tests.
     #[cfg(test)]
-    pub(super) fn entity_shadow_casters(&self, alpha: f64) -> Vec<(DVec3, f32, f32)> {
+    pub(in crate::game) fn entity_shadow_casters(
+        &self,
+        alpha: f64,
+    ) -> impl Iterator<Item = Caster> + '_ {
         self.entity_shadow_casters_hiding(alpha, Default::default())
     }
     /// `EntityRenderer.extractShadow`'s casters `alpha` into the tick: each at
@@ -20,7 +23,8 @@ impl Game<'_> {
     /// `AbstractMinecartRenderer` (0.7, every cart), `TntRenderer`,
     /// `FallingBlockRenderer`, `EndCrystalRenderer` and `EnderDragonRenderer`
     /// (0.5). The camera entity seen from its own eyes is never extracted
-    /// (`LevelRenderer`), so it casts none.
+    /// (`LevelRenderer`), so it casts none, nor does an entity that isn't living whose
+    /// `render_non_living_pre` was canceled.
     ///
     /// Without what a mod hides (No Render, `native_no_render`): hidden dropped items and orbs
     /// cast no shadow.
@@ -28,57 +32,68 @@ impl Game<'_> {
         &self,
         alpha: f64,
         hide: super::native_hooks::NativeNoRender,
-    ) -> Vec<(DVec3, f32, f32)> {
-        let lerp = |p: Vec3, q: Vec3| {
-            DVec3::new(
-                p.x + (q.x - p.x) * alpha,
-                p.y + (q.y - p.y) * alpha,
-                p.z + (q.z - p.z) * alpha,
-            )
-        };
-        let mut casters: Vec<(DVec3, f32, f32)> = mob_casters(&self.mobs, alpha).collect();
+    ) -> impl Iterator<Item = Caster> + '_ {
+        let lerp = move |p: Vec3, q: Vec3| DVec3::from_array(p.lerp(q, alpha).components());
         let item = shadow_params("minecraft:item");
-        casters.extend(
-            self.dropped
-                .iter()
-                .filter(|_| !hide.items_hidden)
-                .map(|i| (lerp(i.previous, i.position), item.0, item.1)),
-        );
+        let items = self
+            .dropped
+            .iter()
+            .filter(move |i| !hide.items_hidden && !self.render_canceled(i.id))
+            .map(move |i| Caster::new(lerp(i.previous, i.position), item.0, item.1));
         let orb = shadow_params("minecraft:experience_orb");
-        casters.extend(
-            self.orbs
-                .iter()
-                .filter(|_| !hide.orbs)
-                .map(|o| (lerp(o.previous, o.position), orb.0, orb.1)),
-        );
-        // Text, block and item displays (DisplayRenderer's shadow radius).
-        casters.extend(self.text_displays.values().filter_map(|d| d.shadow(alpha)));
-        let mut object = |id: u32, kind: &str, previous: Vec3, position: Vec3| {
-            if !self.hides_as_camera(id) {
-                let (radius, strength) = shadow_params(kind);
-                casters.push((lerp(previous, position), radius, strength));
+        let orbs = self
+            .orbs
+            .iter()
+            .filter(move |o| !hide.orbs && !self.render_canceled(o.id))
+            .map(move |o| Caster::new(lerp(o.previous, o.position), orb.0, orb.1));
+        let displays = self
+            .text_displays
+            .iter()
+            .filter(move |(id, _)| !self.render_canceled(**id as u32))
+            .filter_map(move |(_, d)| d.shadow(alpha))
+            .map(|(pos, radius, strength)| Caster::new(pos, radius, strength));
+        let object = move |id: u32, kind: &str, previous: Vec3, position: Vec3| {
+            if self.hides_as_camera(id) || self.render_canceled(id) {
+                return None;
             }
+            let (radius, strength) = shadow_params(kind);
+            Some(Caster::new(lerp(previous, position), radius, strength))
         };
-        for b in &self.boats {
-            object(b.id, "minecraft:boat", b.previous, b.position);
-        }
-        for c in &self.carts {
-            object(c.id, "minecraft:minecart", c.previous, c.position);
-        }
-        for t in &self.tnts {
-            object(t.id, "minecraft:tnt", t.previous, t.position);
-        }
-        for f in &self.falling {
-            object(f.id, "minecraft:falling_block", f.previous, f.position);
-        }
-        // An end crystal never moves itself (`EndCrystal.tick`): its old position is its own.
-        for c in &self.crystals {
-            object(c.id, "minecraft:end_crystal", c.position, c.position);
-        }
-        if let Some(d) = self.dragon.as_ref() {
-            object(d.id, "minecraft:ender_dragon", d.previous, d.position);
-        }
-        casters
+        let boats = self
+            .boats
+            .iter()
+            .filter_map(move |b| object(b.id, "minecraft:boat", b.previous, b.position));
+        let carts = self
+            .carts
+            .iter()
+            .filter_map(move |c| object(c.id, "minecraft:minecart", c.previous, c.position));
+        let tnt = self
+            .tnts
+            .iter()
+            .filter_map(move |t| object(t.id, "minecraft:tnt", t.previous, t.position));
+        let falling = self
+            .falling
+            .iter()
+            .filter_map(move |f| object(f.id, "minecraft:falling_block", f.previous, f.position));
+        // An end crystal never moves itself (`EndCrystal.tick`).
+        let crystals = self
+            .crystals
+            .iter()
+            .filter_map(move |c| object(c.id, "minecraft:end_crystal", c.position, c.position));
+        let dragons = self
+            .dragon
+            .iter()
+            .filter_map(move |d| object(d.id, "minecraft:ender_dragon", d.previous, d.position));
+        mob_casters(&self.mobs, alpha)
+            .chain(items)
+            .chain(orbs)
+            .chain(displays)
+            .chain(boats)
+            .chain(carts)
+            .chain(tnt)
+            .chain(falling)
+            .chain(crystals)
+            .chain(dragons)
     }
 }
 
@@ -107,37 +122,18 @@ mod tests {
             cart.previous = Vec3::new(10.0, 65.0, 0.0);
             game.carts.push(cart);
             let tnt_at = Vec3::new(20.0, 64.0, 0.0);
-            game.tnts.push(crate::game::tnt::PrimedTnt {
-                ticks: 0,
-                attachment_lifetime: Default::default(),
-                rotation: [0.0, 0.0],
-                id: 903,
-                position: tnt_at,
-                previous: tnt_at,
-                velocity: Vec3::ZERO,
-                fuse: 400,
-                on_ground: true,
-                support: Default::default(),
-                fall_distance: 0.0,
-                stuck: Vec3::ZERO,
-                in_water: false,
-                owner: None,
-                guest: None,
-                primer: None,
-                no_gravity: false,
-                power: 4.0,
-                used_portal: false,
-                block_state: None,
-                join: Default::default(),
-                size_answer: None,
-            });
+            let (mut tnt, _) = crate::game::tnt::PrimedTnt::new_with_uuid(903, tnt_at);
+            tnt.fuse = 400;
+            tnt.on_ground = true;
+            game.tnts.push(tnt);
             let sand = game
                 .pack
                 .assets
                 .registry
                 .default_state("minecraft:sand")
                 .unwrap();
-            game.falling.push(crate::game::FallingBlock {
+            game.falling.push(Box::new(crate::game::FallingBlock {
+                random: crate::game::FallingBlock::initial_random().0,
                 on_ground: false,
                 support: Default::default(),
                 attachment_lifetime: Default::default(),
@@ -155,10 +151,11 @@ mod tests {
                 drop_item: true,
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
+                touched_water: false,
                 damage: Default::default(),
                 saved: None,
                 size_answer: None,
-            });
+            }));
             game.crystals.push(crate::game::dragon::Crystal {
                 attachment_lifetime: Default::default(),
                 join: Default::default(),
@@ -178,7 +175,7 @@ mod tests {
             dragon.previous = Vec3::new(50.0, 82.0, 0.0);
             game.dragon.replace(dragon);
 
-            let casters = game.entity_shadow_casters(0.5);
+            let casters: Vec<_> = game.entity_shadow_casters(0.5).collect();
             for (pos, radius, what) in [
                 (DVec3::new(1.5, 64.0, 0.0), 0.8, "raft"),
                 (DVec3::new(10.0, 64.5, 0.0), 0.7, "tnt minecart"),
@@ -188,7 +185,7 @@ mod tests {
                 (DVec3::new(50.0, 81.0, 0.0), 0.5, "ender dragon"),
             ] {
                 assert!(
-                    casters.contains(&(pos, radius, 1.0)),
+                    casters.contains(&super::Caster::new(pos, radius, 1.0)),
                     "{what} casts a shadow of {radius} at {pos}: {casters:?}"
                 );
             }

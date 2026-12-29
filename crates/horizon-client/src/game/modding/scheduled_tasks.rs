@@ -174,9 +174,7 @@ pub(super) struct SharedTasks(Arc<Mutex<ScheduledTasks>>);
 
 impl SharedTasks {
     pub(super) fn lock(&self) -> MutexGuard<'_, ScheduledTasks> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        horizon_os::sync::lock(&self.0).unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     pub(super) fn schedule(
         &self,

@@ -103,6 +103,19 @@ pub(super) struct EntitySections {
 }
 
 impl EntitySections {
+    pub(super) fn transferred(
+        &mut self,
+        epoch: WorldEpoch,
+        level: DimensionKey,
+        id: u32,
+        at: [f64; 3],
+    ) {
+        if mod_api::__private::listened(mod_api::HookId::EntityEnteringSection) {
+            self.forget(id);
+            self.placed(Scope { epoch, level }, id, at);
+        }
+    }
+
     /// The table for `scope`'s world: another world's entries are dropped.
     fn table(&mut self, scope: Scope) -> &mut HashMap<u32, (DimensionKey, [i32; 3])> {
         if self.epoch != Some(scope.epoch) {
@@ -362,9 +375,7 @@ impl LiveSectionObserver {
     }
 
     fn tell(&mut self) {
-        let Some(mut batch) = self
-            .sections
-            .lock()
+        let Some(mut batch) = horizon_os::sync::lock(&self.sections)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .begin_telling()
         else {
@@ -387,9 +398,7 @@ impl LiveSectionObserver {
             );
         }
         batch.clear();
-        let mut sections = self
-            .sections
-            .lock()
+        let mut sections = horizon_os::sync::lock(&self.sections)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         sections.telling = batch;
         sections.busy = false;
@@ -404,8 +413,7 @@ impl crate::mobs::living::section_writes::WriteObserver for LiveSectionObserver 
         to: horizon_core::geometry::Vec3,
     ) {
         self.current = Some((id, [to.x, to.y, to.z]));
-        self.sections
-            .lock()
+        horizon_os::sync::lock(&self.sections)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .moved(
                 self.scope,
@@ -614,6 +622,7 @@ impl Game<'_> {
     }
 
     /// The projectiles tick ([`Game::tick_projectiles_now`]), and each one's move is filed.
+    #[cfg(test)]
     pub(super) fn tick_projectiles(&mut self) -> super::Result<()> {
         self.tick_projectiles_now()
     }

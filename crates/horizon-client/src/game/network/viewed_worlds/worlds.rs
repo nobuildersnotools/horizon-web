@@ -243,7 +243,8 @@ impl ViewedWorld {
         let merged = match (kind_name, tag) {
             (Some(kind), horizon_core::nbt::Tag::Compound(fields))
                 if kind == declared
-                    && horizon_client::block_entity_types::valid(block_name, kind) == Some(true) =>
+                    && horizon_client::block_entity_types::valid(block_name, kind)
+                        == Some(true) =>
             {
                 Some(fields)
             }
@@ -401,6 +402,7 @@ impl ViewedWorlds {
     ) {
         use horizon_client::block_entity_anim::{ShulkerStatus, Ticker};
         for (_, view) in self.worlds.values_mut() {
+            view.entities.ticks = view.entities.ticks.saturating_add(1);
             let mut lids = std::mem::take(&mut view.world.shulkers);
             lids.retain(|&pos, lid| {
                 let [x, y, z] = pos;

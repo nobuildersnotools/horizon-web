@@ -5,13 +5,13 @@
 //! A job carries only what the mesher reads (`Mesher::mesh_reusing`): of the 3x3 columns, the
 //! section it meshes and those right above and below it, with their biomes and light.
 use super::MeshSettings;
-#[cfg(target_arch = "wasm32")]
-use crate::mesher::ModelData;
 use crate::{
     chunk::{Chunk, ColumnLayout, FullLight, Light, NibbleRows, Section},
     graphics::LeafCullingMode,
     mesher::{Region, SectionMesh},
 };
+#[cfg(target_arch = "wasm32")]
+use crate::{ghost_blocks::DrawnRegion, mesher::ModelData};
 use bytemuck::Pod;
 use horizon_core::{
     biome::BiomeZoom,
@@ -145,10 +145,18 @@ fn light(input: &mut In) -> Option<Light> {
 }
 
 /// Whether a helper can mesh this: jobs don't carry a shader pack's block layers, a table of every
-/// state, nor mods' block entity data.
+/// state, nor mods' block entity data. Many ghost blocks would be drawn into the region on the
+/// page's thread first.
 #[cfg(target_arch = "wasm32")]
-pub(super) fn carries(settings: &MeshSettings, model_data: &ModelData) -> bool {
-    !settings.shader_pack && settings.translucent_layers.is_empty() && model_data.is_empty()
+pub(super) fn carries(
+    settings: &MeshSettings,
+    model_data: &ModelData,
+    region: &DrawnRegion,
+) -> bool {
+    !settings.shader_pack
+        && settings.translucent_layers.is_empty()
+        && model_data.is_empty()
+        && region.drawn_inline()
 }
 
 /// Appends `kind`, then a job's bytes for [`read_job`].
@@ -169,6 +177,10 @@ pub(super) fn write_job(
         u8::from(settings.shader_pack_lighting),
         u8::from(settings.separate_ao),
         u8::from(settings.looks),
+        u8::from(settings.ray_looks),
+        u8::from(settings.defer),
+        u8::from(settings.distant),
+        u8::from(settings.merge_distant),
         u8::from(settings.smooth_lighting),
         u8::from(settings.cutout_leaves),
         u8::from(settings.opaque_ice),
@@ -190,6 +202,8 @@ pub(super) fn write_job(
         u8::from(crate::mesher::grouping_parts()),
         u8::from(crate::mesher::greedy_meshing()),
         u8::from(crate::mesher::packed::greedy_decodable()),
+        u8::from(crate::mesher::narrow::narrowing()),
+        u8::from(crate::mesher::narrow::sourcing()),
     ]);
     for chunk in region.iter().flatten() {
         let Some(chunk) = chunk else {
@@ -220,6 +234,8 @@ pub(super) struct Switches {
     grouped: bool,
     greedy: bool,
     greedy_decodable: bool,
+    narrow: bool,
+    sourced: bool,
 }
 impl Switches {
     pub fn set(self) {
@@ -228,6 +244,8 @@ impl Switches {
         crate::mesher::group_parts(self.grouped);
         crate::mesher::set_greedy_meshing(self.greedy);
         crate::mesher::packed::set_greedy_decodable(self.greedy_decodable);
+        crate::mesher::narrow::narrow_quads(self.narrow);
+        crate::mesher::narrow::source_quads(self.sourced);
     }
 }
 
@@ -256,17 +274,25 @@ pub(super) fn read_job(bytes: &[u8]) -> Option<MeshJob> {
         shader_pack_lighting,
         separate_ao,
         looks,
+        ray_looks,
+        defer,
+        distant,
+        merge_distant,
         smooth_lighting,
         cutout_leaves,
         opaque_ice,
         grass,
-    ] = input.get::<[u8; 8]>()?;
+    ] = input.get::<[u8; 12]>()?;
     let settings = MeshSettings {
         nether: nether != 0,
         shader_pack_lighting: shader_pack_lighting != 0,
         separate_ao: separate_ao != 0,
         shader_pack: false,
         looks: looks != 0,
+        ray_looks: ray_looks != 0,
+        defer: defer != 0,
+        distant: distant != 0,
+        merge_distant: merge_distant != 0,
         zoom,
         blend_radius,
         smooth_lighting: smooth_lighting != 0,
@@ -283,13 +309,23 @@ pub(super) fn read_job(bytes: &[u8]) -> Option<MeshJob> {
         block_layers: Arc::default(),
         leaf_culling: *LeafCullingMode::ALL.get(usize::from(input.get::<u8>()?))?,
     };
-    let [packing, meshlets, grouped, greedy, greedy_decodable] = input.get::<[u8; 5]>()?;
+    let [
+        packing,
+        meshlets,
+        grouped,
+        greedy,
+        greedy_decodable,
+        narrow,
+        sourced,
+    ] = input.get::<[u8; 7]>()?;
     let switches = Switches {
         packing: packing != 0,
         meshlets: meshlets != 0,
         grouped: grouped != 0,
         greedy: greedy != 0,
         greedy_decodable: greedy_decodable != 0,
+        narrow: narrow != 0,
+        sourced: sourced != 0,
     };
     let mut region = Region::default();
     for slot in region.iter_mut().flatten() {
@@ -324,11 +360,18 @@ pub(super) fn write_mesh(id: u32, mesh: &SectionMesh) -> Vec<u8> {
     let mut out = Out(Vec::with_capacity(
         256 + size_of_val(&mesh.solid[..])
             + size_of_val(&mesh.translucent[..])
-            + size_of_val(&mesh.packed[..]),
+            + size_of_val(&mesh.packed[..])
+            + size_of_val(&mesh.translucent_packed[..]),
     ));
     out.put(id);
     out.put(mesh.visibility);
-    out.put([u8::from(mesh.packed_far), u8::from(mesh.keep)]);
+    out.put([
+        u8::from(mesh.packed_far),
+        u8::from(mesh.keep),
+        u8::from(mesh.deferred),
+        u8::from(mesh.narrow),
+        u8::from(mesh.narrow_sourced),
+    ]);
     let bounds = mesh.bounds.map(|b| b.map(|v| v.to_array()));
     out.put(u8::from(bounds.is_some()));
     out.put(bounds.unwrap_or_default());
@@ -340,6 +383,8 @@ pub(super) fn write_mesh(id: u32, mesh: &SectionMesh) -> Vec<u8> {
     out.list(&mesh.solid_looks);
     out.list(&mesh.translucent_looks);
     out.list(&mesh.packed);
+    out.list(&mesh.narrow_looks);
+    out.list(&mesh.translucent_packed);
     out.list(&mesh.meshlets);
     out.list(&mesh.sprite_layers);
     for blocks in [&mesh.block_entities, &mesh.lights] {
@@ -362,8 +407,9 @@ pub(super) fn read_mesh(bytes: &[u8], recycled: SectionMesh) -> Option<SectionMe
     let mut mesh = recycled;
     input.get::<u32>()?;
     mesh.visibility = input.get()?;
-    let [packed_far, keep] = input.get::<[u8; 2]>()?;
-    (mesh.packed_far, mesh.keep) = (packed_far != 0, keep != 0);
+    let [packed_far, keep, deferred, narrow, sourced] = input.get::<[u8; 5]>()?;
+    (mesh.packed_far, mesh.keep, mesh.deferred) = (packed_far != 0, keep != 0, deferred != 0);
+    (mesh.narrow, mesh.narrow_sourced) = (narrow != 0, sourced != 0);
     let bounded = input.flag()?;
     let bounds = input.get::<[[f32; 3]; 2]>()?;
     mesh.bounds = bounded.then(|| bounds.map(glam::Vec3::from_array));
@@ -375,9 +421,13 @@ pub(super) fn read_mesh(bytes: &[u8], recycled: SectionMesh) -> Option<SectionMe
     input.list_into(&mut mesh.solid_looks)?;
     input.list_into(&mut mesh.translucent_looks)?;
     input.list_into(&mut mesh.packed)?;
+    input.list_into(&mut mesh.narrow_looks)?;
+    input.list_into(&mut mesh.translucent_packed)?;
     input.list_into(&mut mesh.meshlets)?;
     input.list_into(&mut mesh.sprite_layers)?;
     mesh.solid_tints.clear();
+    mesh.solid_greedy.clear();
+    mesh.merge = false;
     for blocks in [&mut mesh.block_entities, &mut mesh.lights] {
         blocks.clear();
         for _ in 0..input.get::<u32>()? {

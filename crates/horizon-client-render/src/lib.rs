@@ -46,6 +46,7 @@ pub mod core_shader;
 pub mod crash;
 pub mod custom_sky;
 pub mod datapack;
+pub mod distant_decorations;
 pub mod dynamic_light;
 pub mod dynamic_resolution;
 pub mod effects;
@@ -59,6 +60,7 @@ pub mod fog;
 pub mod font;
 pub mod fusion;
 pub mod gfx;
+pub mod ghost_blocks;
 pub mod graphics;
 pub mod graphics_style;
 pub mod graphics_ui;
@@ -72,9 +74,12 @@ pub mod java_text;
 mod jei_sprites;
 pub mod jigsaw_block;
 pub mod keypad;
+pub(crate) mod pvp_ui;
 pub mod terrain_model;
 pub mod terrain_tiers;
 pub use horizon_world::json_folder;
+#[cfg(test)]
+mod bundled_text;
 pub mod dimension_transition;
 pub mod fluid_models;
 #[cfg(test)]

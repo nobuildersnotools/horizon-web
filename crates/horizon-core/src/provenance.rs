@@ -413,6 +413,11 @@ pub trait Sink: Send + Sync {
     /// Drain changes to the held-ID set. The first call supplies saved holds.
     fn standing(&self, _out: &mut Vec<(StackId, bool)>) {}
     fn flush(&self, why: Flush);
+
+    /// How long the last provenance checkpoint took to write on disk, if measured.
+    fn last_checkpoint_write(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 #[non_exhaustive]
@@ -426,6 +431,21 @@ pub enum Loaded {
 pub type Loader = fn(server_toml: &str, world_dir: &Path) -> Loaded;
 
 static LOADER: OnceLock<Loader> = OnceLock::new();
+/// Starts reading what [`Loader`] will need, ahead of it.
+pub type Preloader = fn(server_toml: &str, world_dir: &Path);
+static PRELOADER: OnceLock<Preloader> = OnceLock::new();
+
+pub fn register_preloader(preloader: Preloader) -> bool {
+    PRELOADER.set(preloader).is_ok()
+}
+
+/// Lets a loader that asked for it read ahead for a later [`load`] of the same world. Writes
+/// nothing and reports nothing: [`load`] stays the one that opens, and fails.
+pub fn preload(server_toml: &str, world_dir: &Path) {
+    if let Some(preloader) = PRELOADER.get() {
+        preloader(server_toml, world_dir);
+    }
+}
 
 pub fn register_loader(loader: Loader) -> bool {
     LOADER.set(loader).is_ok()

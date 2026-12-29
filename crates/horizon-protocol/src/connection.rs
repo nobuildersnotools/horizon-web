@@ -19,6 +19,8 @@ use std::{
     },
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+mod dial;
 mod memory;
 pub use memory::Pipe;
 
@@ -286,12 +288,14 @@ pub struct ConnWriter {
 /// `InetAddress.getByName` under Java's default `java.net.preferIPv6Addresses=false`: IPv4
 /// addresses first, whatever order the system resolver gives (macOS lists IPv6 first). Vanilla
 /// connects to that first address only; the rest stay here as fallbacks.
+#[cfg(not(target_arch = "wasm32"))]
 fn ipv4_first(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     addrs.sort_by_key(SocketAddr::is_ipv6);
     addrs
 }
 /// RFC 8305's connection attempt delay: how long an address has alone before the next
 /// one is tried beside it.
+#[cfg(not(target_arch = "wasm32"))]
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 /// Both halves before the split.
 pub struct Connection {
@@ -371,64 +375,17 @@ impl Connection {
     /// start, alongside those still trying, and the first to connect wins: a dead address
     /// in a round-robin set costs 250 ms instead of the whole timeout.
     fn connect_addresses(host: &str, addrs: Vec<SocketAddr>, timeout: Duration) -> Result<Self> {
-        Self::connect_addresses_with(host, addrs, timeout, |addr, timeout| {
-            TcpStream::connect_timeout(&addr, timeout)
-        })
-    }
-    fn connect_addresses_with<F>(
-        host: &str,
-        addrs: Vec<SocketAddr>,
-        timeout: Duration,
-        connect: F,
-    ) -> Result<Self>
-    where
-        F: Fn(SocketAddr, Duration) -> std::io::Result<TcpStream> + Clone + Send + 'static,
-    {
-        let addrs = ipv4_first(addrs);
-        let (send, recv) = std::sync::mpsc::channel();
-        let mut errors: Vec<Option<std::io::Error>> = addrs.iter().map(|_| None).collect();
-        let (mut started, mut pending) = (0, 0);
-        loop {
-            if let Some(&addr) = addrs.get(started) {
-                let (send, index) = (send.clone(), started);
-                let connect = connect.clone();
-                let spawned = horizon_os::thread::Builder::new()
-                    .name("horizon-connect".into())
-                    .spawn(move || {
-                        let _ = send.send((index, connect(addr, timeout)));
-                    });
-                match spawned {
-                    Ok(_) => pending += 1,
-                    Err(e) => errors[index] = Some(e),
-                }
-                started += 1;
-            }
-            if pending == 0 {
-                if started < addrs.len() {
-                    continue;
-                }
-                break;
-            }
-            let reply = if started < addrs.len() {
-                match horizon_os::sync::recv_timeout(&recv, ATTEMPT_DELAY) {
-                    Ok(reply) => reply,
-                    Err(_) => continue,
-                }
-            } else {
-                horizon_os::sync::recv(&recv).expect("a sender is held here")
-            };
-            pending -= 1;
-            match reply {
-                (_, Ok(stream)) => return Self::from_stream(stream),
-                (index, Err(e)) => errors[index] = Some(e),
-            }
+        if addrs.is_empty() {
+            return Err(Error::unknown_host(host, None));
         }
-        // Report the first address's failure: it is the one vanilla tries, and the IPv6
-        // fallbacks after it often fail only because the client has no IPv6 route.
-        match errors.into_iter().flatten().next() {
-            Some(e) => Err(Error::new(format!("Connection refused: {e}"))),
-            None => Err(Error::unknown_host(host, None)),
-        }
+        // The page has no TCP: `connect_web` came first.
+        #[cfg(target_arch = "wasm32")]
+        return Err(Error::new(format!("no TCP to {host} within {timeout:?}")));
+        #[cfg(not(target_arch = "wasm32"))]
+        let stream = dial::connect(addrs, timeout)
+            .map_err(|e| Error::new(format!("Connection refused: {e}")))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::from_stream(stream)
     }
     /// The page has no TCP: a WebSocket to the server's port instead.
     #[cfg(target_arch = "wasm32")]
@@ -553,6 +510,14 @@ impl Connection {
     /// The older release this connection's client is on ([`Self::serve_older`]), `None` for the pinned one.
     pub fn older_client(&self) -> Option<crate::adapter::ServerVersion> {
         self.reader.older_client.as_ref().map(|s| s.version)
+    }
+    /// `SessionCommonInfo.protocolVersion`: both ends make the login's keys with the protocol number the
+    /// handshake stated, so with an older release at the other end it is that release's.
+    pub fn session_protocol(&self) -> i32 {
+        self.older_server()
+            .or(self.older_client())
+            .unwrap_or_default()
+            .protocol()
     }
     /// `Connection.isMemoryConnection`: through a [`Pipe`] rather than a socket.
     pub fn is_memory(&self) -> bool {

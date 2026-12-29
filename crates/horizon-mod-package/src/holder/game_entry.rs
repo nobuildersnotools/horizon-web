@@ -272,7 +272,7 @@ mod tests {
             return;
         }
 
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::runtime_leases::real_tempdir();
         let data = root.path().join("data");
         let install = data.join("target/fast");
         horizon_os::fs::create_dir_all(&install).unwrap();
@@ -488,7 +488,7 @@ mod tests {
         if crate::runtime_leases::isolated_test() {
             return;
         }
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::runtime_leases::real_tempdir();
         let install = root.path().join("versions/game");
         horizon_os::fs::create_dir_all(&install).unwrap();
         horizon_os::fs::write(install.join(".installed"), b"").unwrap();
@@ -680,7 +680,7 @@ mod tests {
         if crate::runtime_leases::isolated_test() {
             return;
         }
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::runtime_leases::real_tempdir();
         let install = root.path().join("install");
         horizon_os::fs::create_dir(&install).unwrap();
         horizon_os::fs::write(install.join(".installed"), b"").unwrap();

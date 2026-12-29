@@ -18,8 +18,7 @@ static NATIVE_COMPONENT_TYPES: std::sync::RwLock<Vec<String>> = std::sync::RwLoc
 
 /// Record the native-mod component names so the live decoder accepts them too.
 pub fn register_native_component_types<'a>(names: impl IntoIterator<Item = &'a str>) {
-    let mut known = NATIVE_COMPONENT_TYPES
-        .write()
+    let mut known = horizon_os::sync::write(&NATIVE_COMPONENT_TYPES)
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for name in names {
         if !known.iter().any(|entry| entry == name) {
@@ -156,9 +155,7 @@ fn decode_patch(patch: &Compound, persistent: bool, reg: &Registries) -> Result<
                         )
                         .ok_or("Not a number")?;
                         if !(0..=255).contains(&slot_number) {
-                            return Err(format!(
-                                "Value must be within range [0;255]: {slot_number}"
-                            ));
+                            return Err(format!("Value {slot_number} outside of range [0:255]"));
                         }
                         slot.get("item").ok_or_else(|| no_key("item", slot))?;
                         map_fields(slot, |key, field| {

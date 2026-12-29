@@ -29,6 +29,8 @@ horizon-gameplay = { path = "../horizon-gameplay" }
 horizon-client-gameplay = { path = "../horizon-client-gameplay" }
 horizon-assets = { path = "../horizon-assets" }
 horizon-client-core = { path = "../horizon-client-core" }
+# The generated Wasm internals table needs a direct dependency to walk the F3 types.
+horizon-client-debug = { path = "../horizon-client-debug" }
 horizon-client-input = { path = "../horizon-client-input" }
 horizon-client-render = { path = "../horizon-client-render" }
 horizon-command = { path = "../horizon-command" }
@@ -61,7 +63,6 @@ horizon-narrator = { path = "../horizon-narrator" }
 # client-lib builds/tests unify the same dependency set and reuse compiled artifacts.
 horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["index", "junction"] }
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "metal", "wgsl", "naga-ir"] }
-winit = "0.30.13"
 pollster = "0.4"
 bytemuck = { version = "1.24", features = ["derive"] }
 glam = "0.30"
@@ -100,6 +101,8 @@ unicode-bidi = "0.3.18"
 # files are horizon_os's own, with no symlinks, and it runs no mod processes.
 cap-std = "3"
 cap-fs-ext = "3"
+# Steam's virtual pads and their rumble; the browser's Gamepad API needs none of it.
+sdl3 = { version = "0.23.0", default-features = false, features = ["build-from-source-static", "build-from-source-unix-console", "static-link"], optional = true }
 horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["runtime-process"] }
 # HTTPS to the Minecraft services (online-mode session join).
 # Not in the browser, which has no HTTP client for it: `horizon-ureq-web` stands in there.
@@ -107,6 +110,13 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 # `LevelStorageAccess.estimateDiskSpace`: usable disk space, without unsafe code on Windows.
 fs4 = { version = "1.1.0", default-features = false, features = ["sync"] }
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+winit = "0.30.13"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# winit 0.30.13 with an embedded mode, under the same library name (ios/THIRD_PARTY_NOTICES.md).
+horizon-winit-ios = { path = "../../ios/rust/winit" }
 
 [target.'cfg(unix)'.dependencies]
 # The server thread's CPU time per tick (`HORIZON_SPIKES`, spans.rs).
@@ -123,12 +133,12 @@ wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }
 # `above_menu_bar`); all already in the tree through winit and wgpu.
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSWindow", "NSScreen"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSObjCRuntime", "NSProcessInfo", "NSString"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "0.30.13", features = ["android-native-activity"] }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
 # OpenGL (WGL on Windows, EGL on Linux), the last fallback, for GPUs with no Vulkan or
 # DirectX 12 driver (`graphicsApi`, graphics.rs).
 wgpu = { version = "31.0.1", default-features = false, features = ["gles"] }
@@ -158,7 +168,7 @@ state-digest = []
 audio = ["horizon-client-render/audio", "horizon-client-lib/audio"]
 # Controllers: gilrs, and the DualSense's and Xbox One's own output. Without it only `horizon-ctl pad`'s
 # virtual pad.
-controllers = ["horizon-client-lib/controllers", "dep:gilrs", "dep:horizon-dualsense", "horizon-client-input/controllers"]
+controllers = ["horizon-client-lib/controllers", "dep:gilrs", "dep:sdl3", "dep:horizon-dualsense", "horizon-client-input/controllers"]
 # Horizon's own extras over the vanilla game, for a fork that wants them out (docs/forking.md):
 # cosmetics and emotes, the "Horizon player" presence, the official server added to
 # the server list, the Horizon Settings and Mods pages and Play with Friends. Players always get
@@ -215,13 +225,15 @@ required-features = ["structures-reach-bench"]
 workspace = true
 
 [dev-dependencies]
+# `#[test]`, which can leave the daily tests out of the build (`HORIZON_SKIP_DAILY_TESTS`).
+horizon-test-macros = { path = "../horizon-test-macros" }
 socket2 = "0.5"
 # The word list `text_allowed` answers from in a unit test, as the game installs it
 # (`horizon_server_files::chat_guard`).
 horizon-chat-filter = { path = "../horizon-chat-filter" }
 horizon-antidupe = { path = "../horizon-antidupe" }
 horizon-client-core = { path = "../horizon-client-core", features = ["test-language-publication"] }
-horizon-client-lib = { path = "../horizon-client-lib", default-features = false, features = ["test-account-status", "test-anticheat-clock", "test-payload-probe", "test-publication-scope", "test-residency-observer"] }
+horizon-client-lib = { path = "../horizon-client-lib", default-features = false, features = ["test-account-status", "test-anticheat-clock", "test-failing-writes", "test-payload-probe", "test-publication-scope", "test-residency-observer"] }
 horizon-mod-wasm = { path = "../horizon-mod-wasm", features = ["runtime-fixture", "listener-fixture", "test-copy-probe"] }
 wat = "1.261"
 tempfile = "3"
@@ -233,6 +245,7 @@ horizon-client-render = { path = "../horizon-client-render", features = ["test-s
 horizon-items = { path = "../horizon-items", features = ["test-support"] }
 horizon-gameplay = { path = "../horizon-gameplay", features = ["test-support"] }
 horizon-perf = { path = "../horizon-perf" }
+horizon-pregen-runner = { path = "../horizon-pregen-runner" }
 # Every WGSL shader translated as wgpu's DirectX 12 backend does (gfx.rs tests).
 naga = { version = "31.0.1", features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }
 

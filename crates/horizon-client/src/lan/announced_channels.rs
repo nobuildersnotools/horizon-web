@@ -49,8 +49,7 @@ impl AnnouncedChannels {
     }
     /// The channels, in announcement order.
     pub fn list(&self) -> Vec<String> {
-        self.0
-            .lock()
+        horizon_os::sync::lock(&self.0)
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }

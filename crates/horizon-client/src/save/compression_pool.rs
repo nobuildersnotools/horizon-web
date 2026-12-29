@@ -12,7 +12,7 @@ use std::{
 use horizon_core::nbt::Limits;
 use horizon_world::{compression::Compression, region::ChunkRecord};
 
-use super::Record;
+use super::{Folder, Record};
 
 /// Minimum chunk count where multithreading amortizes synchronization overhead.
 /// Matches the original `CHUNKS_PER_HELPER` threshold on main.
@@ -163,11 +163,8 @@ impl Drop for CallerCleanup<'_> {
             *self.batch.work.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         if self.batch.participants.fetch_sub(1, Ordering::AcqRel) > 1 {
-            let mut finished = self
-                .batch
-                .done_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut finished =
+                horizon_os::sync::lock(&self.batch.done_lock).unwrap_or_else(|e| e.into_inner());
             while !*finished {
                 finished = self
                     .batch
@@ -190,11 +187,8 @@ impl Drop for ParticipantGuard<'_> {
         // `Arc::try_unwrap` on captured state sees strong count 1 on return.
         drop(self.work.take());
         if self.batch.participants.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let mut finished = self
-                .batch
-                .done_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut finished =
+                horizon_os::sync::lock(&self.batch.done_lock).unwrap_or_else(|e| e.into_inner());
             *finished = true;
             self.batch.done.notify_all();
         }
@@ -276,6 +270,22 @@ pub fn compress_records_with_pool(
     timestamp: u32,
     pool: &CompressionPool,
 ) -> Vec<io::Result<Option<ChunkRecord>>> {
+    compress_with_pool(records, timestamp, pool, Folder::Region)
+}
+
+pub(super) fn compress_entity_records(
+    records: &[((i32, i32), &Record)],
+    timestamp: u32,
+) -> Vec<io::Result<Option<ChunkRecord>>> {
+    compress_with_pool(records, timestamp, pool(), Folder::Entities)
+}
+
+fn compress_with_pool(
+    records: &[((i32, i32), &Record)],
+    timestamp: u32,
+    pool: &CompressionPool,
+    folder: Folder,
+) -> Vec<io::Result<Option<ChunkRecord>>> {
     let count = records.len();
     if count == 0 {
         return Vec::new();
@@ -284,10 +294,9 @@ pub fn compress_records_with_pool(
     let compress = move |record: &Record| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             record.ensure_saveable()?;
-            record
-                .tag()
-                .map(|tag| ChunkRecord::from_nbt(&tag, compression, timestamp, Limits::saved()))
-                .transpose()
+            record.with_bytes(Limits::chunks(), folder, |bytes| {
+                ChunkRecord::from_bytes(bytes, compression, timestamp)
+            })
         }))
         .unwrap_or_else(|_| Err(io::Error::other("chunk compression worker panicked")))
     };

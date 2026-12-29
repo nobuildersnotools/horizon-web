@@ -113,8 +113,7 @@ pub fn version() -> String {
 /// player's name scrubbed wherever they appear. No log lines.
 pub fn crash_item(report: &crate::crash::Report) -> Item {
     let mut scrubber = Scrubber::new();
-    for name in PLAYER_NAMES
-        .lock()
+    for name in horizon_os::sync::lock(&PLAYER_NAMES)
         .unwrap_or_else(|e| e.into_inner())
         .iter()
     {

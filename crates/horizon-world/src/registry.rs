@@ -1,21 +1,20 @@
 //! Runtime block-state IDs imported from a version-pinned registry data export.
 //! This supplies identities and default properties, not block behavior.
 mod data;
+mod state_set;
+pub use state_set::StateSet;
 mod facts;
 mod intern;
 mod json;
+mod saved_cache;
 pub(crate) mod snapshot;
-use horizon_core::fast_hash::FxHashMap;
 pub use json::BlockStateJsonCodec;
 pub(crate) use json::java_integer;
 use std::{
     collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     io,
-    sync::{
-        RwLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use {
     crate::{DATA_VERSION, chunk::BlockState, compression::invalid},
@@ -42,15 +41,21 @@ pub struct BlockRegistry {
     /// Saved palette entries by the NBT they came from ([`Self::saved_state_id`]).
     /// A saved area repeats the same dozen states in every section of every
     /// column; this outlives one column, unlike the cache it replaces.
-    saved_states: RwLock<FxHashMap<Tag, Option<BlockStateId>>>,
+    saved_states: saved_cache::SavedStates,
 }
 // Bound retained cache entries across all registries, even registries leaked by
 // asset loading. Slots are not reclaimed when a registry is dropped.
 static SAVED_STATE_SLOTS: AtomicUsize = AtomicUsize::new(0);
 
+const MAX_SAVED_STATES: usize = 8192;
+
+fn saved_state_slots_left() -> bool {
+    SAVED_STATE_SLOTS.load(Ordering::Relaxed) < MAX_SAVED_STATES
+}
+
 fn reserve_saved_state_slot() -> bool {
     let mut count = SAVED_STATE_SLOTS.load(Ordering::Relaxed);
-    while count < 8192 {
+    while count < MAX_SAVED_STATES {
         match SAVED_STATE_SLOTS.compare_exchange_weak(
             count,
             count + 1,
@@ -62,6 +67,10 @@ fn reserve_saved_state_slot() -> bool {
         }
     }
     false
+}
+
+fn release_saved_state_slot() {
+    SAVED_STATE_SLOTS.fetch_sub(1, Ordering::Relaxed);
 }
 
 // Bound both the count and size of cached keys. Unusual or oversized NBT is
@@ -141,7 +150,7 @@ impl BlockRegistry {
                 Ok((name, i64::from(*id)))
             })
             .collect::<io::Result<_>>()?;
-        Self::from_states(states, defaults)
+        Self::from_states(states, defaults, BTreeMap::new())
     }
 
     /// The registry of a resources `facts.json` (`{"states": [[..., ..., ...,
@@ -178,10 +187,17 @@ impl BlockRegistry {
     fn from_facts(facts: facts::Facts) -> io::Result<(Self, Vec<(bool, bool)>)> {
         let flags = facts.states.iter().map(|r| (r.air, r.fluid)).collect();
         let states = facts.states.into_iter().map(|r| r.state).collect();
-        Ok((Self::from_states(states, facts.defaults)?, flags))
+        Ok((
+            Self::from_states(states, facts.defaults, facts.templates)?,
+            flags,
+        ))
     }
 
-    fn from_states(states: Vec<BlockState>, defaults: BTreeMap<String, i64>) -> io::Result<Self> {
+    fn from_states(
+        states: Vec<BlockState>,
+        defaults: BTreeMap<String, i64>,
+        templates: BTreeMap<String, String>,
+    ) -> io::Result<Self> {
         if states.is_empty() || states.len() > i32::MAX as usize {
             return Err(invalid("invalid registry size"));
         }
@@ -190,6 +206,7 @@ impl BlockRegistry {
             ids: HashMap::with_capacity(states.len()),
             collided: BTreeMap::new(),
             defaults: BTreeMap::new(),
+            templates,
         };
         // The states' property names and values: a few hundred strings, shared.
         let mut strings = crate::block_state_properties::SharedStrings::default();
@@ -245,7 +262,7 @@ impl BlockRegistry {
             mod_worker_resource: std::sync::OnceLock::new(),
             code_block_owners: std::sync::OnceLock::new(),
             structure_block_entity_transform: std::sync::OnceLock::new(),
-            saved_states: RwLock::new(FxHashMap::default()),
+            saved_states: Default::default(),
         })
     }
     /// An identity for caching derived data from this immutable numeric state table.
@@ -253,6 +270,10 @@ impl BlockRegistry {
         std::sync::Arc::downgrade(&self.data) as std::sync::Weak<dyn Send + Sync>
     }
 
+    /// The vanilla block whose class `name` has: a mod block's template, else `name` itself.
+    pub fn template<'a>(&'a self, name: &'a str) -> &'a str {
+        self.data.templates.get(name).map_or(name, String::as_str)
+    }
     pub fn len(&self) -> usize {
         self.data.states.len()
     }
@@ -286,21 +307,12 @@ impl BlockRegistry {
     /// spellings of one string) simply get their own entries with the same id.
     pub fn saved_state_id(&self, tag: &Tag) -> Option<BlockStateId> {
         let cacheable = cacheable_saved_state(tag);
-        if cacheable
-            && let Some(&hit) = self
-                .saved_states
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(tag)
-        {
+        if cacheable && let Some(hit) = self.saved_states.get(tag) {
             return hit;
         }
         let id = self.tolerant_state_id_from_nbt(tag);
         if cacheable {
-            let mut cache = self.saved_states.write().unwrap_or_else(|e| e.into_inner());
-            if !cache.contains_key(tag) && reserve_saved_state_slot() {
-                cache.insert(tag.clone(), id);
-            }
+            self.saved_states.insert(tag, id);
         }
         id
     }
@@ -507,6 +519,66 @@ impl<'t, 'r> BlockTable<'t, 'r> {
     }
 }
 
+/// Whether `payload`, a compound's, is `state` spelled the way [`BlockState::to_nbt`] writes
+/// it: its `id`, its `properties` if it has any, in any order, and nothing else. `false` for
+/// any other spelling, which may still read as `state`.
+fn spells_state(payload: &[u8], state: &BlockState) -> bool {
+    fn string<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (len, after) = rest.split_first_chunk::<2>()?;
+        let (text, after) = after.split_at_checked(usize::from(u16::from_be_bytes(*len)))?;
+        *rest = after;
+        // Past ASCII, and at NUL, modified UTF-8 differs from a `String`'s bytes.
+        (text.is_ascii() && !text.contains(&0)).then_some(text)
+    }
+    /// Reads the properties up to the compound's end.
+    fn properties(rest: &mut &[u8], state: &BlockState) -> Option<bool> {
+        let mut seen = 0u64;
+        loop {
+            let (&kind, after) = rest.split_first()?;
+            *rest = after;
+            if kind == 0 {
+                return Some(seen.count_ones() as usize == state.properties.len());
+            }
+            let (key, value) = (string(rest)?, (kind == 8).then(|| string(rest))??);
+            let at = state
+                .properties
+                .iter()
+                .position(|(k, v)| k.as_bytes() == key && v.as_bytes() == value)?;
+            let bit = 1u64.checked_shl(at as u32)?;
+            if seen & bit != 0 {
+                return Some(false);
+            }
+            seen |= bit;
+        }
+    }
+    fn read(mut rest: &[u8], state: &BlockState) -> Option<bool> {
+        let (mut named, mut listed) = (false, false);
+        loop {
+            let (&kind, after) = rest.split_first()?;
+            rest = after;
+            if kind == 0 {
+                return Some(rest.is_empty() && named && (listed || state.properties.is_empty()));
+            }
+            match (kind, string(&mut rest)?) {
+                (8, b"id") if !named => {
+                    named = string(&mut rest)? == state.name.as_bytes();
+                    if !named {
+                        return Some(false);
+                    }
+                }
+                (10, b"properties") if !listed => {
+                    listed = properties(&mut rest, state)?;
+                    if !listed {
+                        return Some(false);
+                    }
+                }
+                _ => return Some(false),
+            }
+        }
+    }
+    read(payload, state).unwrap_or(false)
+}
+
 /// A per-state table read from its file with its state identities checked
 /// while reading, so they never exist as a tree: for 190,000 states (a big
 /// modpack) that tree took 300-600 MB per table.
@@ -528,7 +600,16 @@ impl<'r> BlockTableFile<'r> {
                 return Err(states.error("table registry size mismatch"));
             }
             let mut id = 0u32;
-            while let Some(tag) = states.next_element()? {
+            loop {
+                if let Some(state) = registry.state(BlockStateId(id))
+                    && states.skip_if(|kind, payload| kind == 10 && spells_state(payload, state))
+                {
+                    id += 1;
+                    continue;
+                }
+                let Some(tag) = states.next_element()? else {
+                    break;
+                };
                 let state =
                     BlockState::from_nbt(&tag).map_err(|_| states.error("invalid table state"))?;
                 if registry.state(BlockStateId(id)) != Some(&state) {
@@ -649,6 +730,97 @@ mod tests {
             ),
         ]))
         .unwrap()
+    }
+
+    /// A table's bytes with `last` in place of its last state, `test:door`
+    /// facing north and open: the payload of a compound, without its end.
+    fn table_ending_in(last: &[u8]) -> Vec<u8> {
+        let registry = registry();
+        let mut bytes = vec![10, 0, 0, 9, 0, 6];
+        bytes.extend(b"states");
+        bytes.push(10);
+        bytes.extend((registry.len() as i32).to_be_bytes());
+        for id in 0..registry.len() as u32 - 1 {
+            let state = registry.state(BlockStateId(id)).unwrap();
+            bytes.extend(field(8, "id", &text(&state.name)));
+            if !state.properties.is_empty() {
+                let properties: Vec<u8> = state
+                    .properties
+                    .iter()
+                    .flat_map(|(k, v)| field(8, k, &text(v)))
+                    .collect();
+                bytes.extend(field(10, "properties", &properties));
+                bytes.push(0);
+            }
+            bytes.push(0);
+        }
+        bytes.extend(last);
+        bytes.extend([0, 0]);
+        bytes
+    }
+    fn text(text: &str) -> Vec<u8> {
+        [&(text.len() as u16).to_be_bytes(), text.as_bytes()].concat()
+    }
+    fn field(kind: u8, name: &str, payload: &[u8]) -> Vec<u8> {
+        [&[kind], &text(name)[..], payload].concat()
+    }
+
+    #[test]
+    fn a_table_accepts_every_spelling_of_its_states_and_no_other_state() {
+        let registry = registry();
+        let id = || field(8, "id", &text("test:door"));
+        let property = |key: &str, value: &str| field(8, key, &text(value));
+        let door = |properties: &[Vec<u8>]| {
+            let list = field(10, "properties", &properties.concat());
+            [id(), list, vec![0]].concat()
+        };
+        let (north, open) = (property("facing", "north"), property("open", "true"));
+        let extra = field(3, "extra", &7i32.to_be_bytes());
+        let read = |last: &[u8]| {
+            BlockTableFile::read(&table_ending_in(last), &registry)
+                .and_then(|file| file.table("test").map(|_| ()))
+        };
+        for (case, last) in [
+            ("as written", door(&[north.clone(), open.clone()])),
+            ("another order", door(&[open.clone(), north.clone()])),
+            (
+                "an ignored key",
+                [door(&[north.clone(), open.clone()]), extra].concat(),
+            ),
+            (
+                "the last of two values",
+                door(&[property("open", "false"), north.clone(), open.clone()]),
+            ),
+        ] {
+            assert!(read(&last).is_ok(), "{case}: {:?}", read(&last));
+        }
+        for (case, last) in [
+            (
+                "another value",
+                door(&[north.clone(), property("open", "false")]),
+            ),
+            ("one property twice", door(&[north.clone(), north.clone()])),
+            ("a property missing", door(std::slice::from_ref(&north))),
+            ("no properties", id()),
+            (
+                "one property more",
+                door(&[north.clone(), open.clone(), property("lit", "true")]),
+            ),
+            (
+                "no id",
+                field(10, "properties", &[&north[..], &open, &[0]].concat()),
+            ),
+            (
+                "another block",
+                [
+                    field(8, "id", &text("test:gate")),
+                    field(10, "properties", &[&north[..], &open, &[0]].concat()),
+                ]
+                .concat(),
+            ),
+        ] {
+            assert!(read(&last).is_err(), "{case}");
+        }
     }
 
     fn materialized(name: &str, properties: &[(&str, Tag)]) -> Tag {
@@ -840,7 +1012,17 @@ mod tests {
     #[test]
     fn saved_cache_is_bounded_and_registry_local_under_concurrency() {
         let registry = registry();
-        horizon_os::thread::scope(|scope| {
+        // Retained entries answer for their own NBT only.
+        for _ in 0..2 {
+            for (axis, id) in [("x", 2), ("y", 3), ("z", 4)] {
+                assert_eq!(
+                    registry.saved_state_id(&state("test:log", &[("axis", axis)])),
+                    Some(BlockStateId(id))
+                );
+            }
+        }
+        assert_eq!(registry.saved_states.len(), 3);
+        std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
                     for i in 0..8300 {
@@ -854,7 +1036,7 @@ mod tests {
                 });
             }
         });
-        assert!(registry.saved_states.read().unwrap().len() <= 8192);
+        assert!(registry.saved_states.len() <= 8192);
         assert!(SAVED_STATE_SLOTS.load(Ordering::Relaxed) <= 8192);
         let oversized = state(&"x".repeat(129), &[]);
         assert!(!cacheable_saved_state(&oversized));

@@ -364,7 +364,9 @@ fn driven_mount_tracks_relative_targets_through_corrections() {
         );
         assert_eq!(game.mobs[0].position.x, 0.5);
         game.remote_ride(Keys::default(), 7).unwrap();
-        assert!((game.mobs[0].position.x - 1.5).abs() < 1.0e-6);
+        // `InterpolationData.advance`: two three-tick steps left over three ticks walk two of the
+        // first step's three, 0.5 + 3.0 * 2 / 3.
+        assert!((game.mobs[0].position.x - 2.5).abs() < 1.0e-6);
         // A far teleport calls setPos, not interpolation.cancel(). The
         // immediate reply still carries the outstanding destination.
         game.handle_packet(teleport(65.0, 0.0, 0.0)).unwrap();
@@ -463,6 +465,45 @@ fn driven_boat_eases_while_reporting_the_destination() {
             };
             assert_eq!(report.position, [3.5, 64.0, 0.5]);
             assert_eq!((report.yaw, report.pitch), (60.0, 15.0));
+        }
+    });
+}
+
+/// The rider predicts its horse's motion between server updates. A later
+/// packet for another attribute must not reset its gravity.
+#[test]
+#[ignore = "daily"]
+fn gravity_updates_change_the_mount_move_the_rider_sends() {
+    with_driven_horse(|game, _| {
+        for (name, base, modifiers) in [
+            (
+                "minecraft:gravity",
+                0.125,
+                vec![play::AttributeModifier {
+                    id: "test:half".into(),
+                    amount: -0.5,
+                    operation: 1,
+                }],
+            ),
+            ("minecraft:max_health", 32.0, vec![]),
+        ] {
+            let attribute = game.motion.attributes.id(name).unwrap().registry_id();
+            game.handle_packet(C::UpdateAttributes(play::UpdateAttributes {
+                id: 7,
+                values: vec![play::AttributeSnapshot {
+                    attribute,
+                    base,
+                    modifiers,
+                }],
+            }))
+            .unwrap();
+        }
+        for expected in [64.0, 64.0 - 0.0625 * f64::from(0.98f32)] {
+            game.drive_mount(0, horizon_client::sprint::Keys::default(), 0.0);
+            let S::MoveVehicle(moved) = &game.remote_vehicle_packets()[0] else {
+                panic!("missing driven mount report");
+            };
+            assert_eq!(moved.position[1], expected);
         }
     });
 }

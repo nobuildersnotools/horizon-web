@@ -202,8 +202,9 @@ impl Game<'_> {
         }
         let provenance_on = self.provenance_on();
         let anticheat_on = hub.is_some_and(|hub| hub.anticheat_command_level().is_some());
-        let reserved =
-            |name: &str| (name == "antidupe" && provenance_on) || (name == "anticheat" && anticheat_on);
+        let reserved = |name: &str| {
+            (name == "antidupe" && provenance_on) || (name == "anticheat" && anticheat_on)
+        };
         let (tree, levels, problems, rejected) = command_tree_for(
             &usages,
             BaseTree::Merged {
@@ -291,7 +292,11 @@ impl Game<'_> {
 
     /// Restore mod nodes after vanilla rebuilds the session's command tree.
     pub(in crate::game) fn restore_native_commands(&mut self) {
-        if let Some(level) = self.lan.as_ref().and_then(|h| h.hub.anticheat_command_level()) {
+        if let Some(level) = self
+            .lan
+            .as_ref()
+            .and_then(|h| h.hub.anticheat_command_level())
+        {
             crate::game::commands::anticheat::register(
                 Arc::make_mut(&mut self.ui.dispatcher.0),
                 level,
@@ -302,6 +307,16 @@ impl Game<'_> {
                 Arc::make_mut(&mut self.ui.dispatcher.0),
                 sink.alert_level(),
                 sink.policy().quarantine,
+            );
+        }
+        if let Some(ac) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.anticheat.as_deref())
+        {
+            crate::game::commands::anticheat::register(
+                Arc::make_mut(&mut self.ui.dispatcher.0),
+                ac.config.alert_level,
             );
         }
         if let Some(commands) = &self.native_commands.registered {

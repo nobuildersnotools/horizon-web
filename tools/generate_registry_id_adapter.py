@@ -32,6 +32,7 @@ most of its properties.
 import argparse
 import json
 import re
+import zipfile
 from pathlib import Path
 
 try:
@@ -84,13 +85,14 @@ PINNED_NAMES = {
         flow_armor_trim_smithing_template furnace host_armor_trim_smithing_template
         raiser_armor_trim_smithing_template rib_armor_trim_smithing_template saddle
         sentry_armor_trim_smithing_template shaper_armor_trim_smithing_template
-        silence_armor_trim_smithing_template smithing_table smoker snout_armor_trim_smithing_template
+        silence_armor_trim_smithing_template smithing_table smoker snout_armor_trim_smithing_template snowball
         spire_armor_trim_smithing_template stonecutter tide_armor_trim_smithing_template
         vex_armor_trim_smithing_template ward_armor_trim_smithing_template
         wayfinder_armor_trim_smithing_template wild_armor_trim_smithing_template
     """.split(),
     "particle_type": """
-        dragon_breath effect entity_effect explosion explosion_emitter flash instant_effect
+        bubble_column_up current_down dragon_breath effect entity_effect explosion explosion_emitter flash
+        instant_effect item
     """.split(),
     # None selects every entry of the registry, in id order: the whole data component table, so a
     # version that registers more components needs no edit here.
@@ -121,6 +123,39 @@ SUBSTITUTES = [
     (("minecraft:sound_event",), r"entity\.cushion\.(break|place)", r"block.wool.\1"),
     (("minecraft:sound_event",), r"entity\.cushion\.\w+", "block.wool.step"),
     (("minecraft:sound_event",), r"block\.shelf_mushroom\.(\w+)", r"block.fungus.\1"),
+    # 26.4's winter content. White sets for snow, pale stone for calcite, prismarine's blue for packed ice.
+    (BLOCKS, r"snow_bricks", "snow_block"),
+    (BLOCKS, r"snow_brick_(slab|stairs)", r"smooth_quartz_\1"),
+    (BLOCKS, r"snow_brick_wall", "diorite_wall"),
+    (BLOCKS, r"polished_calcite_bricks", "quartz_bricks"),
+    (BLOCKS, r"polished_calcite_brick_(slab|stairs)", r"quartz_\1"),
+    (BLOCKS, r"calcite_pillar", "quartz_pillar"),
+    (BLOCKS, r"(polished_)?calcite_(slab|stairs)", r"polished_diorite_\2"),
+    (BLOCKS, r"polished_calcite", "polished_diorite"),
+    (BLOCKS, r"(polished_calcite_brick|polished_calcite|calcite)_wall", "diorite_wall"),
+    (BLOCKS, r"packed_ice_bricks", "prismarine_bricks"),
+    (BLOCKS, r"packed_ice_brick_(slab|stairs)", r"prismarine_brick_\1"),
+    (BLOCKS, r"packed_ice_brick_wall", "prismarine_wall"),
+    # As slippery as its bricks in 26.4 (not at all), unlike packed ice.
+    (BLOCKS, r"chiseled_packed_ice", "prismarine_bricks"),
+    (BLOCKS, r"chiseled_soulshale", "chiseled_polished_blackstone"),
+    (BLOCKS, r"brittle_ice", "ice"),
+    (BLOCKS, r"ice_crystal", "amethyst_cluster"),
+    (BLOCKS, r"icicle", "pointed_dripstone"),
+    (("minecraft:item", "minecraft:entity_type"), r"ice_ball", "snowball"),
+    # A frostbite is a zombie, and its entity data is a zombie's.
+    (("minecraft:entity_type",), r"frostbite", "husk"),
+    (("minecraft:item",), r"frostbite_spawn_egg", "husk_spawn_egg"),
+    (("minecraft:item",), r"music_disc_flurry", "music_disc_13"),
+    (("minecraft:particle_type",), r"freezing", "snowflake"),
+    (("minecraft:sound_event",), r"block\.(?:blue_ice|brittle_ice|frosted_ice|ice|ice_crystal|icicle|packed_ice)"
+                                 r"\.(break|fall|hit|place|step)", r"block.glass.\1"),
+    (("minecraft:sound_event",), r"entity\.frostbite\.(ambient|death|hurt|step)", r"entity.husk.\1"),
+    (("minecraft:sound_event",), r"entity\.ice_ball\.throw", "entity.snowball.throw"),
+    (("minecraft:sound_event",), r"entity\.frostbite\.throw", "entity.snowball.throw"),
+    (("minecraft:sound_event",), r"(entity\.ice_ball|block\.brittle_ice)\.(break|crack)", "block.glass.break"),
+    (("minecraft:sound_event",), r"block\.ice_crystal\.ambient", "block.amethyst_block.chime"),
+    (("minecraft:sound_event",), r"block\.icicle\.land", "block.pointed_dripstone.land"),
     (("minecraft:sound_event",), r"block\.\w+\.(break|fall|hit|place|step)", r"block.grass.\1"),
 ]
 # Registries that get substitutes, as the Substitutes fields name them.
@@ -137,6 +172,23 @@ def substitute(registry, name, has):
             if has(found):
                 return found
     return None
+
+
+def lacked_names(old_reg, new_reg, lang):
+    """(pinned item id or -1, translation key, English name) for the items and mobs the older version lacks: what
+    it is told an entry's name is, where it has no translation of its own."""
+    out = []
+    old_items, old_entities = entries(old_reg, "minecraft:item"), entries(old_reg, "minecraft:entity_type")
+    for name, i in sorted(entries(new_reg, "minecraft:item").items(), key=lambda kv: kv[1]):
+        path = name.split(":", 1)[1]
+        key = next((k for k in (f"item.minecraft.{path}", f"block.minecraft.{path}") if k in lang), None)
+        if name not in old_items and key:
+            out.append((i, key, lang[key]))
+    for name, _ in sorted(entries(new_reg, "minecraft:entity_type").items(), key=lambda kv: kv[1]):
+        key = "entity.minecraft." + name.split(":", 1)[1]
+        if name not in old_entities and key in lang:
+            out.append((-1, key, lang[key]))
+    return out
 
 
 def substitutes(registry, old, new):
@@ -174,10 +226,30 @@ def state_substitutes(old_blocks, new_blocks):
     return out
 
 
-def entries(report, registry):
+def predates_registry(version, registry):
+    version = {"1.20.4": "1.20.3", "1.20.5": "1.20.6", "1.21": "1.21.1"}.get(version, version)
+    # Earlier releases have no ids at all for these registries.
+    if version in ("1.20.2", "1.20.3") and registry in (
+            "minecraft:data_component_type", "minecraft:map_decoration_type"):
+        return True
+    if version in ("1.20.2", "1.20.3", "1.20.6") and registry == "minecraft:enchantment_effect_component_type":
+        return True
+    return version in ("1.20.2", "1.20.3", "1.20.6", "1.21.1") and registry in (
+        "minecraft:slot_display", "minecraft:recipe_display", "minecraft:recipe_book_category",
+        "minecraft:consume_effect_type",
+    )
+
+
+def entries(report, registry, version=None):
     """{name: id} of one registry, checked to number its entries 0..n."""
-    found = {name: e["protocol_id"] for name, e in report.get(registry, {}).get("entries", {}).items()}
-    assert sorted(found.values()) == list(range(len(found))), registry
+    if registry not in report and predates_registry(version, registry):
+        return {}
+    raw = report.get(registry, {}).get("entries")
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"missing or empty registry: {registry}")
+    found = {name: e.get("protocol_id") for name, e in raw.items()}
+    if any(type(i) is not int for i in found.values()) or sorted(found.values()) != list(range(len(found))):
+        raise ValueError(f"invalid protocol ids in {registry}")
     return found
 
 
@@ -186,10 +258,15 @@ def states(blocks, renames=None):
     renames = renames or {}
     found = {}
     for name, block in blocks.items():
+        if not block.get("states"):
+            raise ValueError(f"missing block states: {name}")
         for state in block["states"]:
             key = (renames.get(name, name), tuple(sorted(state.get("properties", {}).items())))
-            found[key] = state["id"]
-    assert sorted(found.values()) == list(range(len(found)))
+            if key in found:
+                raise ValueError(f"duplicate block state: {key}")
+            found[key] = state.get("id")
+    if not found or any(type(i) is not int for i in found.values()) or sorted(found.values()) != list(range(len(found))):
+        raise ValueError("missing or invalid block state ids")
     return found
 
 
@@ -270,6 +347,24 @@ def rust_table(name, values):
     return lines
 
 
+def rust_names(name, names, canonical=None):
+    declaration = f"pub const {name}_NAMES: &[&str] = "
+    # Only dense item registries have the same wire indices as the cooldown table.
+    if canonical is not None and len(names) == len(canonical):
+        if names == canonical:
+            return [declaration + "ITEM_NAMES;"]
+        lines = [declaration + "&{",
+                 f"    let mut names = *ITEM_NAMES.as_array::<{len(names)}>().unwrap();"]
+        for index, value in enumerate(names):
+            if value != canonical[index]:
+                lines.append(f"    names[{index}] = {json.dumps(value)};")
+        return lines + ["    names", "};"]
+    lines = ["#[rustfmt::skip]", declaration + "&["]
+    for i in range(0, len(names), 6):
+        lines.append("    " + ", ".join(json.dumps(value) for value in names[i:i + 6]) + ",")
+    return lines + ["];"]
+
+
 def const_name(registry):
     return registry.split(":", 1)[1].upper()
 
@@ -325,9 +420,13 @@ def main():
                         help="another prepared version: reuse its generated tables when registry ids match")
     parser.add_argument("--substitutes", action="store_true",
                         help="also write the stand-ins for pinned entries the older version lacks")
+    parser.add_argument("--lacked-names", action="store_true",
+                        help="also emit the English names of the pinned items and mobs the older version lacks")
     parser.add_argument("--rename", action="append", default=[], metavar="REGISTRY:OLD=NEW",
                         help="an entry the pinned version knows by another name, e.g. "
                              "minecraft:command_argument_type:minecraft:color=minecraft:team_color")
+    parser.add_argument("--shared-rename", action="append", default=[], metavar="REGISTRY:OLD=NEW",
+                        help="as --rename, but also applied when generating the inherited module")
     parser.add_argument("--reassign", action="append", default=[], metavar="REGISTRY:OLD=NEW",
                         help="an old registry meaning moved to a new name while its old name was reused")
     parser.add_argument("--state-alias", action="append", default=[], metavar="OLD_STATE=NEW_STATE",
@@ -351,17 +450,29 @@ def main():
         lines.extend(pinned_constants(new_reg, PINNED_NAMES))
         out.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return
-    renames = {}
-    reassign = {}
-    for specs, destination in ((args.rename, renames), (args.reassign, reassign)):
-        for spec in specs:
-            head, new = spec.split("=", 1)
-            registry, old_path = head.rsplit(":", 1)
-            registry, old_ns = registry.rsplit(":", 1)
-            destination.setdefault(registry, {})[f"{old_ns}:{old_path}"] = new
     old_reports = args.old / "datagen/reports"
     old_info = lab.version_info(args.old / "jars/client.jar")
     old_reg = json.loads((old_reports / "registries.json").read_text())
+    renames = {}
+    reassign = {}
+    changed = set()
+    for specs, destination, shared in ((args.rename, renames, False), (args.shared_rename, renames, True),
+                                       (args.reassign, reassign, False)):
+        for spec in specs:
+            head, sep, new = spec.partition("=")
+            parts = head.rsplit(":", 2)
+            if not sep or len(parts) != 3 or parts[0] not in REGISTRIES:
+                parser.error(f"invalid registry assignment: {spec}")
+            registry, namespace, path = parts
+            old = f"{namespace}:{path}"
+            if old in renames.get(registry, {}) or old in reassign.get(registry, {}):
+                parser.error(f"duplicate registry assignment: {head}")
+            if (old not in old_reg.get(registry, {}).get("entries", {})
+                    or new not in new_reg.get(registry, {}).get("entries", {})):
+                parser.error(f"registry assignment is absent from the reports: {spec}")
+            destination.setdefault(registry, {})[old] = new
+            if not shared:
+                changed.add(registry)
     inherited_reg = None
     inherited_states = None
     inherited_module = None
@@ -371,7 +482,7 @@ def main():
         inherited_reports = args.inherit / "datagen/reports"
         inherited_reg = json.loads((inherited_reports / "registries.json").read_text())
         inherited_states = states(json.loads((inherited_reports / "blocks.json").read_text()),
-                                  renames.get("minecraft:block"))
+                                  renames.get("minecraft:block") if "minecraft:block" not in changed else None)
     module = "v" + old_info["id"].replace(".", "_") + "_ids"
     out = args.out or ROOT / f"crates/horizon-protocol/src/adapter/{module}.rs"
     lines = [
@@ -382,7 +493,11 @@ def main():
     ]
     old_blocks = json.loads((old_reports / "blocks.json").read_text())
     new_blocks = json.loads((new_reports / "blocks.json").read_text())
-    old_states = states(old_blocks, renames.get("minecraft:block"))
+    block_renames = renames.get("minecraft:block", {}) | reassign.get("minecraft:block", {})
+    for old, new in block_renames.items():
+        if old not in old_blocks or new not in new_blocks:
+            parser.error(f"block assignment is absent from the blocks reports: {old}={new}")
+    old_states = states(old_blocks, block_renames)
     new_states = states(new_blocks)
     state_up, state_down = {}, {}
     for spec in args.state_alias:
@@ -391,7 +506,7 @@ def main():
             parser.error(f"state alias is absent from the reports: {spec}")
         state_up.setdefault(old, new)
         state_down.setdefault(new, old)
-    inherit_states = old_states == inherited_states and not args.state_alias
+    inherit_states = old_states == inherited_states and not args.state_alias and "minecraft:block" not in changed
     if not inherit_states:
         lines.append(f"/// Block states: {len(old_states)} in {old_info['id']}, {len(new_states)} pinned.")
         lines.append(f"pub const OLD_STATES: u32 = {len(old_states)};")
@@ -401,8 +516,9 @@ def main():
     same = []
     inherited = []
     for registry in REGISTRIES:
-        o, n = entries(old_reg, registry), entries(new_reg, registry)
-        if inherited_reg is not None and o == entries(inherited_reg, registry) and not reassign.get(registry):
+        o, n = entries(old_reg, registry, old_info["id"]), entries(new_reg, registry)
+        if (inherited_reg is not None and o == entries(inherited_reg, registry, inherited_info["id"])
+                and registry not in changed):
             inherited.append(registry)
             continue
         if o == n and not reassign.get(registry):
@@ -416,14 +532,12 @@ def main():
         lines.extend(rust_table(f"{name}_UP", table(o, n, forward, forced)))
         reverse = reverse_table(o, n, forward, forced) if forced else table(n, o, backward)
         lines.extend(rust_table(f"{name}_DOWN", reverse))
+    canonical = None
     if args.item_names:
-        names = item_names(entries(old_reg, "minecraft:item"), entries(new_reg, "minecraft:item"),
-                           renames.get("minecraft:item"))
-        lines.extend(["/// Canonical item identifiers for item-based cooldowns, indexed by old id.",
-                      "#[rustfmt::skip]", "pub const ITEM_NAMES: &[&str] = &["])
-        for i in range(0, len(names), 6):
-            lines.append("    " + ", ".join(json.dumps(name) for name in names[i:i + 6]) + ",")
-        lines.append("];")
+        canonical = item_names(entries(old_reg, "minecraft:item"), entries(new_reg, "minecraft:item"),
+                               renames.get("minecraft:item"))
+        lines.append("/// Canonical item identifiers for item-based cooldowns, indexed by old id.")
+        lines.extend(rust_names("ITEM", canonical))
     for spec in dict.fromkeys(args.registry_names):
         registry, _, override = spec.partition("=")
         name = override or const_name(registry)
@@ -432,23 +546,18 @@ def main():
         if name == "ITEM" and args.item_names:
             parser.error("--item-names already emits ITEM_NAMES")
         names = registry_names(entries(old_reg, registry))
-        lines.extend([f"/// `{registry}` identifiers, indexed by old id (before registry sync).",
-                      "#[rustfmt::skip]", f"pub const {name}_NAMES: &[&str] = &["])
-        for i in range(0, len(names), 6):
-            lines.append("    " + ", ".join(json.dumps(name) for name in names[i:i + 6]) + ",")
-        lines.append("];")
+        lines.append(f"/// `{registry}` identifiers, indexed by old id (before registry sync).")
+        lines.extend(rust_names(name, names, canonical if registry == "minecraft:item" else None))
     if args.name_aliases:
         lines.append("/// Explicit old/current registry spellings for legacy NBT name lookups.")
         lines.append("pub const NAME_ALIASES: &[(&str, &str, &str)] = &[")
         for registry in sorted(renames.keys() | reassign.keys()):
             aliases = renames.get(registry, {}) | reassign.get(registry, {})
-            source, target = entries(old_reg, registry), entries(new_reg, registry)
             for old, new in sorted(aliases.items()):
-                if old in source and new in target:
-                    lines.append("    (" + ", ".join(json.dumps(v) for v in (registry, old, new)) + "),")
+                lines.append("    (" + ", ".join(json.dumps(v) for v in (registry, old, new)) + "),")
         lines.append("];")
     # Data components the pinned version no longer has: the item readers read their values past and drop them.
-    old_components = entries(old_reg, "minecraft:data_component_type")
+    old_components = entries(old_reg, "minecraft:data_component_type", old_info["id"])
     new_components = entries(new_reg, "minecraft:data_component_type")
     known = renames.get("minecraft:data_component_type", {})
     dropped = sorted((i, name) for name, i in old_components.items()
@@ -460,6 +569,15 @@ def main():
         lines.append("pub const DROPPED_COMPONENTS: &[(u16, &str)] = &[")
         lines.extend(f'    ({i}, "{name}"),' for i, name in dropped)
         lines.append("];")
+    # An inherited module numbers its particles otherwise, so every version lists its own.
+    old_particles = entries(old_reg, "minecraft:particle_type")
+    new_particles = entries(new_reg, "minecraft:particle_type")
+    known = renames.get("minecraft:particle_type", {})
+    lines.append(f"/// Particle types {old_info['id']} has and the pinned version lacks, by their {old_info['id']} id.")
+    lines.append("pub const DROPPED_PARTICLES: &[(u16, &str)] = &[")
+    lines.extend(f'    ({i}, "{name}"),' for name, i in sorted(old_particles.items(), key=lambda e: e[1])
+                 if name not in new_particles and name not in known)
+    lines.append("];")
     if args.substitutes:
         lines.append(f"/// Stand-ins for pinned block states {old_info['id']} lacks, in the pinned numbering.")
         lines.extend(rust_table("BLOCK_STATE_SUBSTITUTES", state_substitutes(old_blocks, new_blocks)))
@@ -472,10 +590,21 @@ def main():
             lacking = [by_id[i] for i, v in enumerate(table_) if v == NONE and by_id[i] not in o]
             if lacking:
                 print(f"{registry}: no stand-in for", ", ".join(lacking))
+    if args.lacked_names:
+        jar = args.new / "jars/client.jar" if args.new else lab.GAME / "jars/client.jar"
+        with zipfile.ZipFile(jar) as archive:
+            lang = json.loads(archive.read("assets/minecraft/lang/en_us.json"))
+        lines.append(f"/// The pinned items and mobs {old_info['id']}, the oldest release that may join, lacks: (pinned item id")
+        lines.append("/// or -1 for a mob, translation key, English name).")
+        lines.append("pub const LACKED_NAMES: &[(i32, &str, &str)] = &[")
+        lines.extend(f"    ({i}, {json.dumps(key)}, {json.dumps(name)}),"
+                     for i, key, name in lacked_names(old_reg, new_reg, lang))
+        lines.append("];")
     lines.append(f"/// Every table above, as the adapter reads them.")
     lines.append("pub const IDS: super::ids::Ids = super::ids::Ids {")
     if not inherit_components:
         lines.append("    dropped_components: DROPPED_COMPONENTS,")
+    lines.append("    dropped_particles: DROPPED_PARTICLES,")
     if args.substitutes:
         lines.append("    substitutes: super::ids::Substitutes {")
         lines.append("        block_state: BLOCK_STATE_SUBSTITUTES,")

@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn extra_buttons_survive_rebinding_and_report_independent_edges() {
+    use Button::{C, GL, GR, L4, L5, R4, R5};
+    let mut settings = PadSettings::default();
+    let mut state = PadState::default();
+    let mut edges = Edges::default();
+    for (i, button) in [C, GL, GR, L4, L5, R4, R5].into_iter().enumerate() {
+        settings.bind(&format!("key.hotbar.{}", i + 1), Some(button));
+        state.set(button, true);
+        assert_eq!(edges.update(&state.by_letter(), 0.5), [(button, true)]);
+    }
+    let restored = PadSettings::parse(&settings.serialize());
+    for (i, button) in [C, GL, GR, L4, L5, R4, R5].into_iter().enumerate() {
+        let action = format!("key.hotbar.{}", i + 1);
+        assert_eq!(restored.binding(&action), Some(button));
+        state.set(button, false);
+        assert_eq!(edges.update(&state, 0.5), [(button, false)]);
+    }
+}
+
+#[test]
 fn every_bindable_action_reaches_the_game() {
     for (action, _) in ACTIONS {
         assert!(route(action).is_some(), "{action} has nowhere to go");
@@ -219,6 +239,7 @@ fn settings_round_trip_and_store_only_changes() {
     s.bind("key.drop", None);
     s.bind("key.sneak", Some(Button::RightStick));
     s.invert_y = true;
+    s.mixed_input = true;
     s.look_sensitivity = 0.75;
     s.glyphs = GlyphStyle::PlayStation;
     s.nintendo_letters = !s.nintendo_letters;
@@ -1347,6 +1368,8 @@ fn glyphs_follow_the_vendor() {
     assert_eq!(of(0x20d6, 0xa711), GlyphStyle::Nintendo);
     // Valve's virtual pad, Microsoft's, nothing known, nothing reported.
     assert_eq!(of(0x28de, 0x11ff), GlyphStyle::Xbox);
+    // The Steam Deck's own controls, outside Steam.
+    assert_eq!(of(0x28de, 0x1205), GlyphStyle::Steam);
     assert_eq!(of(0x045e, 0x0b12), GlyphStyle::Xbox);
     assert_eq!(of(0x1234, 0x5678), GlyphStyle::Xbox);
     assert_eq!(GlyphStyle::of_device(None, None), GlyphStyle::Xbox);

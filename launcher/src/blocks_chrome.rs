@@ -231,7 +231,7 @@ impl Launcher {
 
     /// The sidebar, from the top of the window: the wordmark, Horizon and the imported modpacks,
     /// the player's servers, then the launcher's own update, the community links and its version.
-    pub(crate) fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let n = t.night;
         self.load_packs();
@@ -411,14 +411,6 @@ impl Launcher {
                 self.links.discord.clone(),
             ));
         }
-        if !self.links.roadmap.is_empty() {
-            foot = foot.child(link(
-                "roadmap",
-                tr("Roadmap"),
-                "map",
-                self.links.roadmap.clone(),
-            ));
-        }
         if !self.links.docs.is_empty() {
             foot = foot.child(link(
                 "docs",
@@ -458,19 +450,21 @@ impl Launcher {
                         .child(tr("Horizon Launcher")),
                 )
         });
-        shell::sidebar_plate(&t)
-            .id("sidebar")
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(theme::SIDEBAR))
-            .h_full()
-            .px(px(10.))
-            .pb(px(12.))
-            .overflow_y_scroll()
-            .children(brand)
-            .child(list)
-            .child(foot)
+        crate::pad_nav::viewport_scope(
+            shell::sidebar_plate(&t)
+                .id("sidebar")
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(theme::SIDEBAR))
+                .h_full()
+                .px(px(10.))
+                .pb(px(12.))
+                .overflow_y_scroll()
+                .children(brand)
+                .child(list)
+                .child(foot),
+        )
     }
 
     /// Whether `event` is the press that just closed a menu from outside it (on the menu's
@@ -535,7 +529,6 @@ impl Launcher {
                     cx.notify();
                 }));
             let follows = horizon_launcher::nightly::latest_for(
-                instance.channel,
                 &self.installed,
                 self.settings.selected.as_deref(),
             );

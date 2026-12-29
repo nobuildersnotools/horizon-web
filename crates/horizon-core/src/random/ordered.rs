@@ -148,11 +148,7 @@ impl Gate {
     pub(super) fn take(&mut self) -> (u64, Option<f64>) {
         self.draws.wait_for_turn(self.lane, self.item);
         self.held = true;
-        *self
-            .draws
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        *horizon_os::sync::lock(&self.draws.state).unwrap_or_else(PoisonError::into_inner)
     }
     pub(super) fn held(&self) -> bool {
         self.held
@@ -174,11 +170,8 @@ impl LegacyRandom {
         if let Some(gate) = self.gate.as_deref_mut()
             && gate.held
         {
-            *gate
-                .draws
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = (self.state, self.gaussian);
+            *horizon_os::sync::lock(&gate.draws.state).unwrap_or_else(PoisonError::into_inner) =
+                (self.state, self.gaussian);
             gate.held = false;
         }
     }

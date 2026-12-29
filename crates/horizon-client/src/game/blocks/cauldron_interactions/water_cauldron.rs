@@ -16,7 +16,7 @@ use std::sync::Mutex;
 const DATA: &str = "test:bottle";
 const POISON: &str = r#"{id:"minecraft:splash_potion",count:1,components:{
     "minecraft:potion_contents":{potion:"minecraft:poison",custom_color:1973535,
-        custom_effects:[{id:"minecraft:poison",duration:123,amplifier:1,show_particles:0b,show_icon:0b}],
+        custom_effects:[{id:"minecraft:poison",duration:123,amplifier:1b,show_particles:0b,show_icon:0b}],
         custom_name:"cauldron_probe"},"minecraft:custom_data":{proof:42}}}"#;
 const TOP_UP: &str = r#"{id:"minecraft:lingering_potion",count:1,components:{
     "minecraft:potion_contents":{potion:"minecraft:poison",custom_color:1973536}}}"#;
@@ -39,8 +39,7 @@ impl BlockEntityPart for CauldronPart {
         host: &dyn mod_api::ClientHost,
         event: &mut BlockEntityDataReceivedEvent<'_>,
     ) {
-        self.0
-            .lock()
+        horizon_os::sync::lock(&self.0)
             .unwrap()
             .push(event.entity.data(host).unwrap());
     }

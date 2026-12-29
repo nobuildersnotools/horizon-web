@@ -833,6 +833,8 @@ impl Ledger {
 
     pub(crate) fn open(config: Config, world: &Path) -> io::Result<Self> {
         let dir = world.join("horizon-antidupe");
+        // Before anything below reads the store: what it reads can't change under it.
+        let lock = wal::lock(&dir)?;
         // Before the open writes anything: the files as the last shutdown left them, and the
         // crash state with whether the store still continues the save it was written with.
         let found = wal::binding(&dir);
@@ -842,8 +844,14 @@ impl Ledger {
                 (doubt, continued)
             })
         });
+        // Taken only when it decoded the very bytes `found` names.
+        let ahead = wal::take_ahead(&dir).filter(|ahead| {
+            found
+                .as_ref()
+                .is_ok_and(|found| ahead.matches(found, config.instance))
+        });
         let (mut state, allocator, writer, post_crash) =
-            wal::open_with_config(&dir, config.instance, &config)?;
+            wal::open_with_config(&dir, config.instance, &config, lock, ahead)?;
         let carried = carried_doubt(post_crash, found, sidecar);
         // A clean start that carries an earlier crash's doubt keeps it to the places it names.
         let carried_only = carried.is_some() && !post_crash;
@@ -982,6 +990,11 @@ impl Ledger {
     }
 }
 
+/// [`wal::read_ahead`] for the ledger [`Ledger::open`] will open in `world`.
+pub(crate) fn preload(config: &Config, world: &Path) {
+    wal::start_ahead(world.join("horizon-antidupe"), config.instance);
+}
+
 /// The doubt an earlier process kept at its clean shutdown, when it is still this store's
 /// ([`wal::Binding`], `found` before this open wrote anything). After a new crash it adds to the
 /// doubt recomputed in full, while the store still continues that save ([`wal::continues`]). One
@@ -1083,12 +1096,12 @@ impl Inner {
     fn recovery_ambiguous(&self, id: u64) -> bool {
         self.before_crash(id)
             && !self.compacted(id)
-            && (self.restoring
-                || self.in_restored_place(id)
-                || (!self.carried_only
-                    && (self.unrecorded(id)
-                        || self.recovered.contains(&id)
-                        || self.unsure.contains(&id))))
+            && (self.restoring || self.restored_ids.contains_key(&id) || self.other_doubt(id))
+    }
+
+    fn other_doubt(&self, id: u64) -> bool {
+        !self.carried_only
+            && (self.unrecorded(id) || self.recovered.contains(&id) || self.unsure.contains(&id))
     }
 
     /// Whether a place the crash's disk gave back in this process showed `id` at that load, and
@@ -1102,12 +1115,7 @@ impl Inner {
     /// Whether `id`'s crash doubt is only that a restored place showed it (see
     /// [`Self::recovery_ambiguous`]): that place's save ends it.
     fn only_in_restored_place(&self, id: u64) -> bool {
-        self.in_restored_place(id)
-            && !self.restoring
-            && (self.carried_only
-                || !(self.unrecorded(id)
-                    || self.recovered.contains(&id)
-                    || self.unsure.contains(&id)))
+        self.in_restored_place(id) && !self.restoring && !self.other_doubt(id)
     }
 
     /// Whether `id` was issued before the crash this process opened after.
@@ -2300,14 +2308,14 @@ impl Sink for Ledger {
                 // Missing: a census of the stack's home missed it. Apart from those, the IDs an
                 // unclean open found no save confirming (UNCONFIRMED), which by design stay
                 // marked until next seen; counted as missing they read like mass loss.
-                let mut missing = BTreeMap::<Arc<str>, usize>::new();
+                let mut missing = BTreeMap::<&str, usize>::new();
                 let mut unconfirmed = 0usize;
                 let mut mod_held = 0usize;
                 for entry in inner.state.active.values() {
                     match entry.missing_since_tick {
                         Some(UNCONFIRMED) => unconfirmed += 1,
                         Some(MOD_HELD) => mod_held += 1,
-                        Some(_) => *missing.entry(entry.item.clone()).or_default() += 1,
+                        Some(_) => *missing.entry(entry.item.as_ref()).or_default() += 1,
                         None => {}
                     }
                 }
@@ -2600,6 +2608,11 @@ impl Sink for Ledger {
             Flush::Shutdown => inner.save(true),
             _ => {}
         }
+    }
+
+    fn last_checkpoint_write(&self) -> Option<std::time::Duration> {
+        let inner = self.inner.lock().unwrap();
+        inner.writer.save_costs().1.map(|cost| cost.write)
     }
 }
 

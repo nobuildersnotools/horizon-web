@@ -2,13 +2,15 @@
 """Ratchet code-health counts against a baseline so they can only shrink.
 
 Per crate (crates/<crate>/, launcher/, xtask/) this tracks:
-- `allows`: individual lint names in `#[allow(...)]` / `#![allow(...)]`;
+- `allows`: individual lint names in `#[allow(...)]` / `#![allow(...)]`, including
+  unconditional `#[cfg_attr(all(), allow(...))]` spellings;
 - `oversized_files`: Rust files over `max_file_lines` lines, with exact counts;
 - `paint_only_buttons`: `screen_draw::button(` / `graphics_style::button(` calls;
-- `ignored_tests`: non-`daily` `#[ignore]` attributes (bare, or a reason other than `"daily"`);
+- `ignored_tests`: non-`daily` `#[ignore]` attributes (bare, or a reason other than `"daily"`),
+  including unconditional `#[cfg_attr(all(), ignore)]` spellings;
 - `ignored_daily_tests`: `#[ignore = "daily"]` attributes (tracked only).
 
-Option A split: `allows`, `paint_only_buttons`, non-daily `ignored_tests`, and newly
+Without --base: `allows`, `paint_only_buttons`, non-daily `ignored_tests`, and newly
 oversized files are hard failures when they grow. `ignored_daily_tests` and line-count
 growth inside a file that was already oversized at the comparison base are tracked /
 report-only and never fail. Once a legacy oversized file drops to `max_file_lines` or
@@ -25,11 +27,15 @@ tools/health_baseline.json.
     python3 tools/check_health.py --report   # print current totals (always exits 0 if it can scan)
     python3 tools/check_health.py --base origin/main  # pure PR delta since the merge base
 
-With --base the check is a pure PR delta: only .rs files changed since the merge base
-are compared with their merge-base contents, so unrelated drift on main away from
-tools/health_baseline.json never fails a PR. If the baseline file itself changed, it
+With --base (CI on pull requests, and tools/pr_ready.py) the check is a pure PR delta:
+only .rs files changed since the merge base are compared with their merge-base
+contents, so unrelated drift on main away from tools/health_baseline.json never fails
+a PR. There a file crossing `max_file_lines` is only a warning, so a small fix never
+has to split a file first. If the baseline file itself changed, it
 may still only shrink in its hard counts (max_file_lines may not rise, no hard count
-may grow or appear, no new oversized path); tracked-only entries may refresh. If the
+may grow or appear, no new oversized path); tracked-only entries may refresh. Deleting
+the baseline, or lowering a hard count below what the tree still contains, also fails:
+a shrink is only real once the code actually dropped. If the
 merge base cannot be resolved, --base falls back to the full baseline comparison.
 
 --update never raises a hard baseline count: if any hard count is above the baseline
@@ -65,6 +71,7 @@ _STRING_TOKEN_RE = re.compile(r"\\|\"")
 _BLANK_RE = re.compile(r"[^\n]")
 _ALLOW_RE = re.compile(r"#\s*(?:!)?\s*\[\s*allow\s*\((.*?)\)\s*\]", re.S)
 _IGNORE_RE = re.compile(r"#\s*\[\s*ignore(?=[\s\]=])")
+_CFG_ATTR_RE = re.compile(r"#\s*(!)?\s*\[\s*cfg_attr\s*\(")
 _RAW_STRING_RE = re.compile(r'r(#*)"|"')
 _PAINT_RE = re.compile(r"\b(?:screen_draw|graphics_style)\s*::\s*button\s*\(")
 _FN_BEFORE_RE = re.compile(r"\bfn\s*$")
@@ -143,7 +150,8 @@ def mask_rust(text):
     return "".join(pieces)
 
 
-def _split_top_level(inner):
+def _split_top_level_spans(inner):
+    """[(start, part)] for `inner` split on commas outside any (), [] or {} nesting."""
     parts, depth, start = [], 0, 0
     for index, char in enumerate(inner):
         if char in "([{":
@@ -151,21 +159,126 @@ def _split_top_level(inner):
         elif char in ")]}":
             depth = max(0, depth - 1)
         elif char == "," and depth == 0:
-            parts.append(inner[start:index])
+            parts.append((start, inner[start:index]))
             start = index + 1
-    parts.append(inner[start:])
+    parts.append((start, inner[start:]))
     return parts
+
+
+def _split_top_level(inner):
+    return [part for _start, part in _split_top_level_spans(inner)]
+
+
+def _matching_close(text, open_index):
+    """Index of the bracket closing the one at `open_index`, or None. Masked text only:
+    brackets inside comments and literals are already blanked there."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    stack = [pairs[text[open_index]]]
+    for index in range(open_index + 1, len(text)):
+        char = text[index]
+        if char in pairs:
+            stack.append(pairs[char])
+        elif char in ")]}":
+            if char != stack[-1]:
+                return None
+            stack.pop()
+            if not stack:
+                return index
+    return None
+
+
+def _attr_args(attr, name):
+    """The inside of `name(...)` when `attr` is exactly that attribute, else None."""
+    match = re.match(name + r"\s*\(", attr)
+    if not match:
+        return None
+    open_index = match.end() - 1
+    close = _matching_close(attr, open_index)
+    if close is None or attr[close + 1:].strip():
+        return None
+    return attr[open_index + 1:close]
+
+
+def _cfg_truth(condition):
+    """True/False when a cfg predicate is decided whatever the cfgs are, else None.
+
+    `all()` is unconditionally true and `any()` unconditionally false, so
+    `#[cfg_attr(all(), allow(...))]` is just `#[allow(...)]` to rustc and must count
+    the same here; likewise the boolean literals `true`/`false` (also nested, e.g.
+    `not(false)`). A real condition (`test`, `feature = "..."`, `all(test)`) is None.
+    """
+    condition = condition.strip()
+    if condition in ("true", "false"):
+        return condition == "true"
+    match = re.match(r"(all|any|not)\s*\(", condition)
+    if not match:
+        return None
+    open_index = match.end() - 1
+    if _matching_close(condition, open_index) != len(condition) - 1:
+        return None
+    values = [_cfg_truth(part) for _start, part in _split_top_level_spans(condition[open_index + 1:-1])
+              if part.strip()]
+    if match.group(1) == "not":
+        return None if len(values) != 1 or values[0] is None else not values[0]
+    if match.group(1) == "all":
+        return False if False in values else (True if all(value is True for value in values) else None)
+    return True if True in values else (False if all(value is False for value in values) else None)
+
+
+def _collect_cfg_attrs(inner, offset, inner_attr, attrs):
+    """Append (attribute text, offset in masked text, is-inner) for each attribute a
+    `cfg_attr(<condition>, ...)` with `inner` args unconditionally applies."""
+    parts = _split_top_level_spans(inner)
+    if not parts or _cfg_truth(parts[0][1]) is not True:
+        return
+    for start, part in parts[1:]:
+        attr = part.strip()
+        if not attr:
+            continue
+        attr_offset = offset + start + (len(part) - len(part.lstrip()))
+        nested = _attr_args(attr, "cfg_attr")
+        if nested is not None:  # #[cfg_attr(all(), cfg_attr(all(), allow(...)))]
+            _collect_cfg_attrs(nested, attr_offset + attr.index("(") + 1, inner_attr, attrs)
+        else:
+            attrs.append((attr, attr_offset, inner_attr))
+
+
+def _unconditional_cfg_attrs(masked):
+    """Attributes applied by unconditional cfg_attr (e.g. `all()`), as in _collect_cfg_attrs.
+
+    The scan jumps past each whole cfg_attr, so a nested one is only reached through
+    its outer condition, never counted on its own under a real outer condition.
+    """
+    attrs, pos = [], 0
+    while True:
+        match = _CFG_ATTR_RE.search(masked, pos)
+        if not match:
+            return attrs
+        open_index = match.end() - 1
+        close = _matching_close(masked, open_index)
+        if close is None:
+            return attrs
+        _collect_cfg_attrs(masked[open_index + 1:close], open_index + 1, bool(match.group(1)), attrs)
+        pos = close + 1
+
+
+def _count_allow_inner(counts, inner):
+    for part in _split_top_level(inner):
+        token = "".join(part.split())
+        if not token or "=" in token:  # blanked `reason = "..."` and friends
+            continue
+        if _LINT_RE.fullmatch(token):
+            counts[token] += 1
 
 
 def _allow_lints_masked(masked):
     counts = collections.Counter()
     for match in _ALLOW_RE.finditer(masked):
-        for part in _split_top_level(match.group(1)):
-            token = "".join(part.split())
-            if not token or "=" in token:  # blanked `reason = "..."` and friends
-                continue
-            if _LINT_RE.fullmatch(token):
-                counts[token] += 1
+        _count_allow_inner(counts, match.group(1))
+    for attr, _offset, _inner in _unconditional_cfg_attrs(masked):
+        inner = _attr_args(attr, "allow")
+        if inner is not None:
+            _count_allow_inner(counts, inner)
     return counts
 
 
@@ -272,8 +385,13 @@ def _is_daily_ignore(text, pos):
 def _count_ignored_masked(masked, original=None):
     """(non-daily, daily) #[ignore] counts in masked text, classified via `original`."""
     non_daily = daily = 0
-    for match in _IGNORE_RE.finditer(masked):
-        if original is not None and _is_daily_ignore(original, match.end()):
+    ends = [match.end() for match in _IGNORE_RE.finditer(masked)]
+    for attr, offset, inner_attr in _unconditional_cfg_attrs(masked):
+        match = None if inner_attr else re.match(r"ignore(?=[\s=]|$)", attr)
+        if match:
+            ends.append(offset + match.end())
+    for end in ends:
+        if original is not None and _is_daily_ignore(original, end):
             daily += 1
         else:
             non_daily += 1
@@ -517,9 +635,66 @@ def compare_baselines(current, base):
     return problems
 
 
+def baseline_gutted_problems(current, base, scanned, baseline_path=BASELINE_PATH):
+    """Problems if baseline `current` claims a hard-count shrink the tree has not made.
+
+    compare_baselines only sees a lowered count as a shrink, so zeroing the baseline
+    passed --base mode while the code (and the full check) still had every count. A
+    hard count lowered since `base` must still cover the scanned tree; counts the
+    baseline did not touch keep the pure-delta tolerance for drift already on the
+    base, and a file that crossed `max_file_lines` in the PR stays a warning unless
+    the baseline dropped its entry or lowered the limit past it. Tracked-only entries
+    (`ignored_daily_tests`, legacy oversized line counts) may refresh either way.
+    """
+    try:
+        limit_lowered = _baseline_limit(current) < _baseline_limit(base)
+    except ValueError:
+        return []  # compare_baselines already reports the bad limit
+    current_crates, base_crates, scanned_crates = _crates_of(current), _crates_of(base), _crates_of(scanned)
+    problems = []
+    for crate in sorted(set(base_crates) | set(scanned_crates)):
+        cur = current_crates.get(crate, {})
+        before = base_crates.get(crate, {})
+        actual = scanned_crates.get(crate, {})
+        for lint in sorted(set(before.get("allows", {})) | set(actual.get("allows", {}))):
+            claimed = cur.get("allows", {}).get(lint, 0)
+            was = before.get("allows", {}).get(lint, 0)
+            now = actual.get("allows", {}).get(lint, 0)
+            if claimed < was and claimed < now:
+                problems.append(f"{crate}: baseline allows[{lint}] lowered {was} -> {claimed} in "
+                                f"{baseline_path} but the tree still has {now}. Remove the "
+                                f"#[allow({lint})]s first; the baseline only shrinks to counts "
+                                f"the tree actually reached")
+        for key in ("paint_only_buttons", "ignored_tests"):
+            claimed = int(cur.get(key) or 0)
+            was = int(before.get(key) or 0)
+            now = int(actual.get(key) or 0)
+            if claimed < was and claimed < now:
+                problems.append(f"{crate}: baseline {key} lowered {was} -> {claimed} in "
+                                f"{baseline_path} but the tree still has {now}. Fix the code "
+                                f"first; the baseline only shrinks to counts the tree actually reached")
+        for path in sorted(set(before.get("oversized_files", {})) | set(actual.get("oversized_files", {}))):
+            if path in actual.get("oversized_files", {}) and path not in cur.get("oversized_files", {}) \
+                    and (path in before.get("oversized_files", {}) or limit_lowered):
+                problems.append(f"{crate}: baseline oversized_files[{path}] dropped in {baseline_path} "
+                                f"but the file still has {actual['oversized_files'][path]} lines. "
+                                f"Split the file first; the baseline only shrinks to counts the "
+                                f"tree actually reached")
+    return problems
+
+
 def _run_git(root, *arguments):
-    return subprocess.run(["git", *arguments], capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", cwd=root)
+    """git's result as text, byte for byte: no newline translation, and bytes that aren't UTF-8 stay recognizable."""
+    result = subprocess.run(["git", *arguments], capture_output=True, cwd=root)
+    result.stdout = result.stdout.decode("utf-8", "surrogateescape")
+    result.stderr = result.stderr.decode("utf-8", "replace")
+    return result
+
+
+def _log_line(text):
+    """`text` as one plain log line. File names and baseline keys come from the pull request, and GitHub reads `::` at
+    the start of a line and `##[` anywhere in one as a command."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text).replace("##[", "## [")
 
 
 def resolve_merge_base(base, root=ROOT):
@@ -537,7 +712,10 @@ def _baseline_at_sha(sha, root=ROOT, relative_path=BASELINE_PATH):
         return None
     shown = _run_git(root, "show", f"{sha}:{relative_path}")
     if shown.returncode != 0:
-        return None
+        listed = _run_git(root, "ls-tree", sha, "--", relative_path)
+        if listed.returncode != 0 or listed.stdout:
+            raise OSError(f"cannot read {relative_path} at {sha}: {shown.stderr.strip()}")
+        return None  # there was no baseline yet
     try:
         data = json.loads(shown.stdout)
     except ValueError:
@@ -561,17 +739,21 @@ def _is_scanned_rs(relative):
 
 
 def changed_rs_files(merge_base_sha, root=ROOT):
-    """[(old_path or None, new_path)] for .rs files changed since `merge_base_sha`.
+    """[(old_path or None, new_path or None)] for .rs files changed since `merge_base_sha`.
 
     `git diff -M --name-status -z <merge_base>` captures committed, staged and
     unstaged changes against the merge base (with rename detection `-M`); untracked
     non-ignored .rs files are added on top. Restricted to the scanned crate roots.
-    Returns None when git cannot answer (callers fall back to a baseline comparison).
+    Raises OSError when git cannot answer.
     """
     root = Path(root)
     diff = _run_git(root, "diff", "-M", "--name-status", "-z", merge_base_sha)
     if diff.returncode != 0:
-        return None
+        raise OSError(f"git diff against {merge_base_sha} failed: {diff.stderr.strip()}")
+    untracked = _run_git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    if untracked.returncode != 0:
+        raise OSError(f"git ls-files failed: {untracked.stderr.strip()}")
+    untracked_paths = dict.fromkeys(filter(None, untracked.stdout.split("\x00")))
     entries, seen = [], set()
 
     def add(old_path, new_path):
@@ -581,6 +763,10 @@ def changed_rs_files(merge_base_sha, root=ROOT):
             new_path = None
         if old_path is None and new_path is None:
             return
+        for path in (old_path, new_path):
+            # A line break in a name could write its own lines, even workflow commands, into CI's log.
+            if path is not None and not path.isprintable():
+                raise OSError(f"rename {ascii(path)}: its name has control characters or isn't UTF-8")
         key = (old_path, new_path)
         if key not in seen:
             seen.add(key)
@@ -598,22 +784,27 @@ def changed_rs_files(merge_base_sha, root=ROOT):
             index += 3
         elif index + 1 < len(tokens):
             path = tokens[index + 1]
-            add(None if status.startswith("A") else path, path)
+            if status.startswith("D"):
+                # A staged deletion may leave the working file untracked. Match it to its original path once.
+                add(path, path if path in untracked_paths else None)
+                untracked_paths.pop(path, None)
+            else:
+                add(None if status.startswith("A") else path, path)
             index += 2
         else:
             break
-    untracked = _run_git(root, "ls-files", "--others", "--exclude-standard", "-z")
-    if untracked.returncode != 0:
-        return None
-    for path in untracked.stdout.split("\x00"):
-        if path:
-            add(None, path)
+    for path in untracked_paths:
+        add(None, path)
     return entries
 
 
 def _text_at_sha(sha, relative_path, root):
+    """A changed file's text at `sha`. A read that fails (CI's blobless clone fetches old contents on demand) is an
+    error: read as empty, it would charge every old count in the file to the pull request."""
     shown = _run_git(root, "show", f"{sha}:{relative_path}")
-    return shown.stdout if shown.returncode == 0 else ""
+    if shown.returncode != 0:
+        raise OSError(f"cannot read {relative_path} at {sha}: {shown.stderr.strip()}")
+    return shown.stdout
 
 
 def _file_metrics(text):
@@ -629,22 +820,23 @@ def _blank_metrics():
 
 
 def pr_delta_problems(merge_base_sha, root=ROOT, max_file_lines=MAX_FILE_LINES):
-    """(problems, notes) comparing only .rs files changed since `merge_base_sha`.
+    """(problems, warnings, notes) comparing only .rs files changed since `merge_base_sha`.
 
     Per touched crate, the net change in allows / paint-only buttons / non-daily
     ignored tests between the working tree and the merge base must not grow (so a
-    pure move of an existing #[allow] within a crate nets to 0 and passes). A changed
-    file now over `max_file_lines` fails only when it was at or under the limit (or
-    absent) at the merge base; a file already over the limit there is report-only.
-    Returns None when the changed-file set cannot be discovered.
+    pure move of an existing #[allow] within a crate nets to 0 and passes), unless the
+    other crates lose as many: code moved between crates brings its old counts along. A changed
+    file now over `max_file_lines` is a warning, as (path, message), when it was at or
+    under the limit (or absent) at the merge base; one already over it is only a note.
+    Raises OSError when git cannot list the changed files or read their old contents.
     """
     root = Path(root)
     changes = changed_rs_files(merge_base_sha, root=root)
-    if changes is None:
-        return None
     # crate -> {"old": metrics, "new": metrics} totals over the touched files only
     touched = {}
-    problems, notes = [], []
+    problems, warnings, notes = [], [], []
+    # A blobless clone gets the old contents in one fetch here instead of one per `git show` below.
+    _run_git(root, "diff", "--numstat", merge_base_sha, "--", "*.rs")
 
     def side(crate):
         return touched.setdefault(crate, {"old": _blank_metrics(), "new": _blank_metrics()})
@@ -673,37 +865,37 @@ def pr_delta_problems(merge_base_sha, root=ROOT, max_file_lines=MAX_FILE_LINES):
         if new_path and new_metrics["lines"] > max_file_lines:
             crate = new_crate or old_crate or "?"
             if old_metrics["lines"] <= max_file_lines:
-                if old_metrics["lines"] == 0:  # absent (or empty) at the merge base: a new oversized file
-                    problems.append(f"{crate}: new oversized_files[{new_path}] ({new_metrics['lines']} lines, "
-                                    f"limit {max_file_lines}) in PR delta vs merge base. "
-                                    f"Split the file instead of growing past the limit")
-                else:
-                    problems.append(f"{crate}: oversized_files[{new_path}] crossed "
-                                    f"{old_metrics['lines']} -> {new_metrics['lines']} lines "
-                                    f"(limit {max_file_lines}) in PR delta vs merge base. Split the file instead")
+                warnings.append((new_path, f"{new_path} now has {new_metrics['lines']} lines (it had "
+                                           f"{old_metrics['lines']}; the aim is at most {max_file_lines}). "
+                                           f"This does not fail the check. Consider a smaller file for new code"))
             elif new_metrics["lines"] != old_metrics["lines"]:
                 notes.append(f"{crate}: oversized_files[{new_path}] {old_metrics['lines']} -> "
                              f"{new_metrics['lines']} lines (legacy file already over "
                              f"{max_file_lines} at the merge base; report-only)")
+    def grew_overall(count):
+        return sum(count(both["new"]) - count(both["old"]) for both in touched.values()) > 0
+
     for crate in sorted(touched):
         old, new = touched[crate]["old"], touched[crate]["new"]
         for lint in sorted(set(old["allows"]) | set(new["allows"])):
             before, now = old["allows"].get(lint, 0), new["allows"].get(lint, 0)
-            if now > before:
+            if now > before and grew_overall(lambda metrics: metrics["allows"].get(lint, 0)):
                 label = f"new allows[{lint}] ({now}, baseline 0)" if before == 0 \
                     else f"allows[{lint}] increased {before} -> {now}"
                 problems.append(f"{crate}: {label} in PR delta vs merge base. "
-                                f"Remove the #[allow({lint})] or fix the lint instead")
-        for key, hint in (("paint_only_buttons", "use ui::button or settings_shell::foot_button"),
-                          ("ignored_tests", "un-ignore the test or fix what keeps it ignored")):
-            if new[key] > old[key]:
+                                f"Fix what the lint reports; if it has to stay, write "
+                                f"#[expect({lint}, reason = \"...\")] instead of #[allow({lint})]")
+        for key, hint in (("paint_only_buttons", "Use ui::button or settings_shell::foot_button"),
+                          ("ignored_tests", "Fix the test so it runs; if it needs prepared game data, mark it "
+                                            "#[ignore = \"daily\"] and add its row in tools/ci/ignored-tests/")):
+            if new[key] > old[key] and grew_overall(lambda metrics: metrics[key]):
                 problems.append(f"{crate}: {key} increased {old[key]} -> {new[key]} "
-                                f"in PR delta vs merge base. {hint} instead")
+                                f"in PR delta vs merge base. {hint}")
         if new["ignored_daily_tests"] > old["ignored_daily_tests"]:
             notes.append(f"{crate}: ignored_daily_tests increased "
                          f"{old['ignored_daily_tests']} -> {new['ignored_daily_tests']} "
                          f"in PR delta vs merge base (report-only)")
-    return problems, notes
+    return problems, warnings, notes
 
 
 def load_baseline(path):
@@ -833,37 +1025,51 @@ def main(argv=None):
     if args.base and not args.update:
         merge_base_sha = resolve_merge_base(args.base, root=root)
         if merge_base_sha is not None:
+            base_at_merge = None
+            relative = None
             try:
-                delta = pr_delta_problems(merge_base_sha, root=root, max_file_lines=limit)
+                problems, warnings, notes = pr_delta_problems(merge_base_sha, root=root, max_file_lines=limit)
+                if baseline_path.resolve().is_relative_to(root.resolve()):
+                    relative = baseline_path.resolve().relative_to(root.resolve()).as_posix()
+                    base_at_merge = _baseline_at_sha(merge_base_sha, root=root, relative_path=relative)
+                try:
+                    baseline_changed = base_at_merge is not None and baseline is not None \
+                        and _canonical_baseline(baseline) != _canonical_baseline(base_at_merge)
+                except ValueError:
+                    baseline_changed = False  # bad merge-base limit; compare_baselines reports it below
+                if baseline_changed:
+                    # The baseline itself changed: a claimed shrink must be real, which
+                    # needs the whole tree, not just the PR delta.
+                    problems += baseline_gutted_problems(baseline, base_at_merge,
+                                                         scan(root, max_file_lines=limit),
+                                                         baseline_path=relative)
             except OSError as error:
-                print(f"Code-health ratchet failed: cannot scan changed files under {root}: {error}")
+                print(_log_line(f"Code-health check could not compare the changed files: {error}"))
                 return 1
-            if delta is not None:
-                problems, notes = delta
-                if baseline is not None:
-                    try:
-                        relative = baseline_path.resolve().relative_to(root.resolve()).as_posix()
-                    except ValueError:
-                        relative = None  # a baseline outside the tree has no merge-base version
-                    base_at_merge = _baseline_at_sha(merge_base_sha, root=root, relative_path=relative) \
-                        if relative else None
-                    if base_at_merge is not None:
-                        problems = list(dict.fromkeys(compare_baselines(baseline, base_at_merge) + problems))
-                for note in notes:
-                    print(f"note: {note}")
-                if problems:
-                    print("Code-health ratchet failed (--base PR delta): hard counts may only shrink "
-                          "since the merge base:")
-                    for problem in problems:
-                        print(f"  {problem}")
-                    print(f"  Fix the increase above; {baseline_path} only ever shrinks "
-                          f"in its hard counts (python3 tools/check_health.py --update tightens it).")
-                    return 1
-                print(f"Code-health ratchet passed (--base PR delta vs merge base "
-                      f"{merge_base_sha[:12]}): only changed .rs files were checked; "
-                      f"baseline drift in untouched files is ignored.")
-                return 0
-        # The merge base (or the changed-file set) could not be resolved: fall back to
+            if base_at_merge is not None and baseline is None:
+                problems = [f"{relative} was deleted since the merge base. The baseline may only "
+                            f"shrink; restore it (`python3 tools/check_health.py --update` tightens it)"] \
+                    + problems
+            elif base_at_merge is not None:
+                problems = list(dict.fromkeys(compare_baselines(baseline, base_at_merge) + problems))
+            for note in notes:
+                print(_log_line(f"note: {note}"))
+            for path, warning in warnings:
+                # GitHub shows this form of line on the pull request; `%`, `:` and `,` have a meaning in it.
+                escaped = path.replace("%", "%25").replace(":", "%3A").replace(",", "%2C")
+                prefix = f"::warning file={escaped}::" if os.environ.get("GITHUB_ACTIONS") else "warning: "
+                print(_log_line(prefix + (warning.replace("%", "%25") if prefix[0] == ":" else warning)))
+            if problems:
+                print("Code-health ratchet failed (--base PR delta): hard counts may only shrink "
+                      "since the merge base:")
+                for problem in problems:
+                    print(_log_line(f"  {problem}"))
+                return 1
+            print(f"Code-health ratchet passed (--base PR delta vs merge base "
+                  f"{merge_base_sha[:12]}): only changed .rs files were checked; "
+                  f"baseline drift in untouched files is ignored.")
+            return 0
+        # The merge base could not be resolved: fall back to
         # the full baseline comparison, as before pure --base mode existed.
         if baseline is None:
             return no_baseline()
@@ -874,7 +1080,11 @@ def main(argv=None):
         print(f"Code-health ratchet failed: cannot scan {root}: {error}")
         return 1
     problems, lowered = compare(current, baseline, max_file_lines=limit)
-    base = base_baseline(args.base, root=root) if args.base else None
+    try:
+        base = base_baseline(args.base, root=root) if args.base else None
+    except OSError as error:
+        print(f"Code-health ratchet failed: {error}")
+        return 1
 
     if args.update:
         if problems:

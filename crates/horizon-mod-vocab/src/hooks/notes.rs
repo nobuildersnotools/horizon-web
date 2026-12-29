@@ -345,7 +345,7 @@ For mods that run where the world is simulated: a dedicated server, a LAN host, 
   (NeoForge's `EntityStruckByLightningEvent`), asked before vanilla's `Entity.thunderHit`, once per strike for each mob, player,
   item, vehicle or other entity whose box meets the strike box. Set `cancel` to spare it: no fire, damage or
   conversion, and `creeper_power` is not called. It still counts as struck for Channeling's advancement, as
-  in NeoForge. A visual-only bolt asks nothing. With no listener the cost is one `listened` check per struck entity.
+  in NeoForge. A visual-only bolt asks nothing; `EntityRef::thunder_hit` asks it once for its target with a synthetic visual-only bolt handle. With no listener the cost is one `listened` check per struck entity.
 - **`time_skip(dimension, from, to, cause, cancel)`**: the server clock is about to jump after enough players
   sleep or through `/time set`, `/time add`, or `/time set <marker>`. Set `cancel` to keep the old time.
 - **`sleep_finished_time(dimension, current, new_time, adjustment)`**: enough players slept and `advance_time`
@@ -600,7 +600,7 @@ A mod's block entity carries its saved data on the item as vanilla's do: Ctrl + 
 
 A server mod reaches a block's items through its `ITEMS` capability ([parts](../concepts/parts.md)): `level.capability(host, &ITEMS, pos, side)` gives the block entity's slots as that side reaches them, by the rules hoppers follow (a furnace's sides, a double chest's two halves, a mod's `ModContainer` with its `faces`, `inputs` and `outputs`), and `move_resources(host, &from, &to, filter, max, tx)` moves items between two of them in a transaction. `side` is the side of the block being reached, so a pipe above a chest uses `Some(Direction::Up)`. A level not in place, a stale `LevelRef` and a client's copy of the world give none. `native_dimension()` names the level in place (`minecraft:overworld`) for a hook that isn't told it, such as `block_entity_tick`.
 
-Read-only `LevelHost` views on either logical side can cheaply ask `level.has_item_capability(pos, side)` whether a resident block offers `ITEMS` without constructing a handler or loading chunks: `Some(true)` when a resident mod or built-in provider offers one, `Some(false)` when the position is resident with no provider, and `None` when the view cannot resolve the position (unloaded chunk, outside world bounds, or unavailable residency context). `None` for `side` is an unsided query, not a search through faces. Block and block-entity capability providers inspect the read-only `LevelHost` view and offer handlers lazily via `CapabilityOffer`, so presence queries share the exact ordering and conditions of server acquisition without allocating handlers. Provider panics during presence or acquisition are caught inside the recovery scope, disable that registration for the session, and fall through to the next candidate.
+Read-only `LevelHost` views on either logical side can cheaply ask `level.has_item_capability(pos, side)` whether a resident block offers `ITEMS` without constructing a handler or loading chunks: `Some(true)` when a resident mod or built-in provider offers one, `Some(false)` when the position is resident and none does, and `None` when the view cannot resolve the position (unloaded chunk, outside world bounds, or unavailable residency context). `None` for `side` is an unsided query, not a search through faces. A provider registered with `block_capability_offer` or `block_entity_capability_offer` inspects the read-only `LevelHost` view and offers its handler lazily via `CapabilityOffer`, so presence queries share the ordering and conditions of server acquisition without allocating handlers. One registered with `block_capability` or `block_entity_capability` needs the server host and is asked only by `level.capability`: where only such a provider answers, `has_item_capability` says `Some(false)`. Provider panics during presence or acquisition are caught inside the recovery scope, disable that registration for the session, and fall through to the next candidate.
 
 During a machine's own tick its block entity is out of the world, so it has no capability then: it has its slots in hand, in the `items` it's given. A composter has no block entity, so it has no `ITEMS`: hoppers fill and empty it. Container entities (minecarts, chest boats) aren't reached this way yet. A pipe keeps a neighbour's capability with `BlockCapabilityCache` instead of looking it up every tick ([keeping a block capability](../concepts/capabilities/keeping-a-block-capability.md)). A provider whose answer changes with no block change (a machine's side configuration) calls `level.invalidate_capabilities(host, pos)` (NeoForge's `invalidateCapabilities`): the capability generation there moves on, at the root commit inside a transaction and not at all when it aborts, and every cache there looks up again at its next `get`. `level.capability_generation(host, pos)` reads it; only its change means anything.
 
@@ -654,7 +654,7 @@ handle, an entity the client doesn't track and a level it doesn't show:
 - `player.inventory(host)` reads non-empty main inventory `ItemStack`s in slot order, with components. It returns `None` for a stale or unavailable player; on a client only the local player's inventory is available. Armor and offhand are separate equipment.
 - For the local player, its own state as the server sent it (`LocalPlayer`): `player.game_mode(host)`, `is_creative`,
   `is_spectator` and `may_build` (the game mode of the login, respawn and `ClientboundGameEvent` packets); `food`
-  (level and saturation from `ClientboundSetHealth`; the client keeps no exhaustion, so it reads 0), `needs_food`,
+  (level and saturation from `ClientboundSetHealth`; exhaustion from `horizon:exhaustion_sync` in 0.05 steps when a loaded mod asked with `Registrar::ask_player_exhaustion` and a Horizon server sent it, otherwise 0), `needs_food`,
   `has_enough_food` and `can_eat`; `abilities` (what the game mode gives, then `ClientboundPlayerAbilities`' flags and
   speeds); `selected_slot` (the hotbar slot held); `experience` (`ClientboundSetExperience`) and
   `xp_needed_for_next_level`. Another player reads `None` there: the client is not sent their state.
@@ -1122,9 +1122,8 @@ whatever conditions the mod reads:
   The context is a scoped game resource, borrowed only for this test; neither it nor its private world can be retained.
   `criterion.conditions_json()` gives owned JSON (`"null"` when conditions are absent).
   `criterion.item(key, &stack)` tests the item predicate under `key` as the game's own triggers read one: `items`
-  (an id, a list or a `#tag`), `count`, the `potion_contents` and `damage` components, and the `enchantments` and
-  `damage` predicates. Other components and predicates aren't checked. A missing key passes. Tag membership is
-  evaluated in the target player's world, not from a detached conditions snapshot.
+  (an id, a list or a `#tag`), `count`, and every entry of `components` and `predicates`. A missing key passes.
+  Tag membership is evaluated in the target player's world, not from a detached conditions snapshot.
 - It reaches the acting player inside their hook, and another player on the server in their own level, including
   during a guest's turn. A displaced outer player is unavailable. `Ok(())` means the player was reached, not that
   anything was granted. `TriggerCriterionError` distinguishes an invalid trigger (`minecraft:` is reserved; empty
@@ -1586,9 +1585,8 @@ the hit, which doesn't tell every vanilla type apart yet:
 - Evoker fangs on a mob are `minecraft:magic`, not `minecraft:indirect_magic`
 - A fireball nobody shot is `minecraft:fireball`, not `minecraft:unattributed_fireball`
 - A shulker bullet's hit has no `minecraft:mob_projectile`
-- A bed or respawn anchor blast on a mob is `minecraft:explosion`, not `minecraft:bad_respawn_point`
+- A bed or respawn anchor blast on a mob or the dragon is `minecraft:explosion`, not `minecraft:bad_respawn_point`
 - A blast from TNT a player lit is `minecraft:explosion` on a mob, not `minecraft:player_explosion`
-- A bed or respawn anchor blast on the dragon is `minecraft:explosion`, not `minecraft:bad_respawn_point`
 - A blast a mob caused (an end crystal a skeleton shot, a creeper's) is `minecraft:explosion` on the dragon, not
   `minecraft:player_explosion`
 
@@ -1623,9 +1621,14 @@ one, where vanilla gives the `by` one.
   next tick, as in vanilla. Call it when what clients show changes, not for every tick's progress: a menu's data slots
   carry that.
 
-- `entity_leave_level(dimension, entity, kind)`, an entity leaving a server level (NeoForge's
+- `entity_leave_level(dimension, entity, kind, reason, stack)`, an entity leaving a server level (NeoForge's
   `EntityLeaveLevelEvent`, vanilla's `onTrackingEnd`): removed for any reason or its chunk unloading, not the entities
-  still loaded when the server stops. It only hears. It tells item entities, experience orbs and mobs (`kind` is the mob type) so far; check `kind`.
+  still loaded when the server stops. `reason` is why it left, vanilla's `Entity.RemovalReason` (`LeaveReason`):
+  `Killed` or `Discarded` for a removal that ends it, `UnloadedToChunk` when its chunk unloaded and it was saved,
+  `UnloadedWithPlayer` for one that went with a leaving player, and `ChangedDimension` for one that moved to another
+  level; `should_destroy()` and `should_save()` are vanilla's `shouldDestroy` and `shouldSave`. `stack` is an item
+  entity's stack (`ItemEntity.getItem`, with its item id, count and components) when it was not empty, else `None`. It
+  only hears, and tells every kind `entity_join_level` does (`kind` is the type); check `kind`.
 
 - Fluid tanks on a mod block's block entity, in millibuckets (a bucket is a thousand). `r.block_fluids(&block, tanks)` registers `ModFluidTanks`, as `r.block_container(&block, container)` registers slots: each tank's capacity, the
   tanks each face reaches, and which a fill may reach and a drain may take; the tanks' contents live in the entity's saved compound under
@@ -2342,9 +2345,6 @@ registration path.
 - A player opening and closing any menu on a server, on the single player server thread and on a dedicated server: `player_container_open(player, name, dimension, menu, pos)` and `player_container_close(...)` (NeoForge's `PlayerContainerEvent.Open` and `.Close`), with the menu type's name and, for a block's menu, its position. They run with the player's state swapped in. Unlike the viewer count of a mod container (`mod_container_viewers`) they name the player and cover every menu: chests, furnaces, crafting tables, trades, a mod's own. The open is heard synchronously after construction, the open packet is queued and full contents sent, with the new menu already current; failed construction and the player's own inventory are excluded. Even inside one tick, open precedes close; replacement closes the old menu before the new open. Each open has one close, also when the player leaves. The timing change does not bump `hook_version`: the signature is unchanged.
 
 - A player starting or stopping flight: `player_toggle_flight(player, name, flying, cancel)` is heard once for each change a player's client makes to its flying (vanilla honours it only for a player who may fly), on a server, with the player's state swapped in. A mod sets `cancel` to refuse it: the player keeps the state they had and the server sends their abilities back, so the client lands or flies again. Only what a client asks for is heard, not the flight a game-mode change starts or ends, and not a LAN host's own player.
-
-- `native_physical_window_size()`, the window's width and height in physical pixels, independent of GUI scale. It returns no size on a server or when no window exists.
-
 
 - a player changing dimension: `player_changed_dimension(player, name, from, to)` is heard once per move of a server's player into another level, when the move has ended (a portal's exit found and the player standing there, a command's teleport landed, a respawn in another level placed for good), with `from` and `to` as dimension ids (`minecraft:overworld`, `minecraft:the_nether`, `minecraft:the_end`) and the player's state swapped in so that `PlayerRef::tell` and the other helpers reach them. A move within a level is not heard. Not heard by a remote client window; listeners run on the server that simulates the world.
 

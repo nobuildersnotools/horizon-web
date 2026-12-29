@@ -161,9 +161,8 @@ static DISPLAY_LOG: std::sync::Mutex<DisplayLog> = std::sync::Mutex::new(Display
 const DISPLAY_LOG_QUIET: horizon_os::time::Duration = horizon_os::time::Duration::from_secs(1);
 fn log_display(line: String) {
     let now = horizon_os::time::Instant::now();
-    let mut log = DISPLAY_LOG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut log =
+        horizon_os::sync::lock(&DISPLAY_LOG).unwrap_or_else(std::sync::PoisonError::into_inner);
     if line == log.last {
         log.pending = None;
     } else if log.at.is_none_or(|at| now - at >= DISPLAY_LOG_QUIET) {
@@ -177,9 +176,8 @@ fn log_display(line: String) {
 /// [`DISPLAY_LOG_QUIET`].
 pub(crate) fn flush_display_log() {
     let now = horizon_os::time::Instant::now();
-    let mut log = DISPLAY_LOG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut log =
+        horizon_os::sync::lock(&DISPLAY_LOG).unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((_, since)) = &log.pending
         && now - *since >= DISPLAY_LOG_QUIET
         && let Some((line, _)) = log.pending.take()

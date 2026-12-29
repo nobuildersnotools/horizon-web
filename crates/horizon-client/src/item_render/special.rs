@@ -147,6 +147,7 @@ fn draw(
             foil_uv: poly.map(|v| [v[3], v[4]]),
             nested: false,
             gui_glint_uv: None,
+            gui_blocks: false,
             normal,
             color,
             foil,
@@ -154,6 +155,7 @@ fn draw(
             cull_back: false,
             translucent: false,
             oit: false,
+            entity_sprite: Some([sprite.u0, sprite.v0]),
         });
     }
     for (child_name, child) in &part.children {

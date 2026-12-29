@@ -34,9 +34,7 @@ impl Tags {
     /// `entity_type`, `worldgen/biome`...); empty for a tag no file defines.
     pub fn members(&self, registry: &str, tag: &str) -> Arc<HashSet<String>> {
         let key = (registry.to_owned(), full_id(tag));
-        if let Some(hit) = self
-            .cache
-            .lock()
+        if let Some(hit) = horizon_os::sync::lock(&self.cache)
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
         {
@@ -45,8 +43,7 @@ impl Tags {
         let mut out = HashSet::new();
         self.collect(registry, &key.1, &mut out, &mut HashSet::new());
         let out = Arc::new(out);
-        self.cache
-            .lock()
+        horizon_os::sync::lock(&self.cache)
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, out.clone());
         out

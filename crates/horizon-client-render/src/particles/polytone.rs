@@ -317,10 +317,8 @@ impl Registry {
     /// The particle modifiers aimed at a particle type (`minecraft:flame`), in the order read;
     /// `#tags` in `targets` are particle type tags.
     fn modifiers_for(&self, id: &str) -> Arc<[usize]> {
-        let mut cache = self
-            .modifiers_by_type
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache =
+            horizon_os::sync::lock(&self.modifiers_by_type).unwrap_or_else(|e| e.into_inner());
         if let Some(found) = cache.get(id) {
             return found.clone();
         }
@@ -370,10 +368,8 @@ impl Registry {
     /// The entity modifiers aimed at an entity type (`minecraft:player`); `#tags` in `targets`
     /// are entity type tags.
     fn entity_emitters(&self, entity: &str) -> Arc<[Arc<EntityEmitters>]> {
-        let mut cache = self
-            .entity_emitters
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache =
+            horizon_os::sync::lock(&self.entity_emitters).unwrap_or_else(|e| e.into_inner());
         cache
             .entry(entity.to_owned())
             .or_insert_with(|| {
@@ -1172,9 +1168,7 @@ impl super::ParticleController for Controller {
                 if !def.sound_emitters.is_empty() {
                     let mut sounds = Vec::new();
                     emit_sounds(&def.sound_emitters, &mut ctx, &mut sounds);
-                    registry
-                        .sounds
-                        .lock()
+                    horizon_os::sync::lock(&registry.sounds)
                         .unwrap_or_else(|e| e.into_inner())
                         .extend(sounds);
                 }

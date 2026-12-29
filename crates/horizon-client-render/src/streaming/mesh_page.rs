@@ -266,7 +266,7 @@ impl Helpers {
         }
         let mut queue = horizon_os::sync::lock(&shared.queue).unwrap();
         if !queue.iter().any(
-            |q| matches!(&q.job, Job::Mesh(_, _, _, _, data, _, s) if mesh_wire::carries(s, data)),
+            |q| matches!(&q.job, Job::Mesh(_, _, _, region, data, _, s) if mesh_wire::carries(s, data, region)),
         ) {
             return Vec::new();
         }
@@ -278,7 +278,7 @@ impl Helpers {
                 rest.push(queued);
                 continue;
             };
-            if !mesh_wire::carries(settings, data) {
+            if !mesh_wire::carries(settings, data, region) {
                 rest.push(queued);
                 continue;
             }
@@ -299,7 +299,8 @@ impl Helpers {
             };
             self.next = self.next.wrapping_add(1);
             let one = self.all[helper].as_mut().unwrap();
-            one.jobs.push(|to| job_message(to, head, settings, region));
+            one.jobs
+                .push(|to| job_message(to, head, settings, region.drawn()));
             one.out += 1;
             one.filled = one.out == one.depth;
             let out = Out {
@@ -311,7 +312,7 @@ impl Helpers {
         }
         // The rest of the mesh jobs wait too, apart from what the page is to run.
         let (mesh, others): (Vec<_>, Vec<_>) = queue.drain().partition(
-            |q| matches!(&q.job, Job::Mesh(_, _, _, _, data, _, s) if mesh_wire::carries(s, data)),
+            |q| matches!(&q.job, Job::Mesh(_, _, _, region, data, _, s) if mesh_wire::carries(s, data, region)),
         );
         held.extend(mesh);
         rest.extend(others);

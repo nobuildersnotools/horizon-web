@@ -94,8 +94,7 @@ impl Progress {
     }
 
     pub fn error(&self) -> Option<io::Error> {
-        self.failure
-            .lock()
+        horizon_os::sync::lock(&self.failure)
             .unwrap()
             .as_ref()
             .map(|err| io::Error::new(err.kind(), err.to_string()))

@@ -482,9 +482,7 @@ impl ModelLibrary {
                 self.loader_quads(&names[0], kind, config),
             )),
             Some(Loader::Unknown(kind)) => {
-                let mut logged = self
-                    .unknown_loaders
-                    .lock()
+                let mut logged = horizon_os::sync::lock(&self.unknown_loaders)
                     .unwrap_or_else(|e| e.into_inner());
                 if logged.insert(names[0].clone()) {
                     log::error!(
@@ -595,8 +593,7 @@ impl ModelLibrary {
             Some(loaders) => loaders.quads(kind, model, config).into(),
             None => Arc::new([]),
         };
-        self.loader_quads
-            .lock()
+        horizon_os::sync::lock(&self.loader_quads)
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, Arc::clone(&quads));
         quads

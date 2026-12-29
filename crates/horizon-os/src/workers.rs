@@ -320,6 +320,16 @@ pub fn sleep(dur: std::time::Duration) {
     }
 }
 
+/// std's on a worker. A green thread looks again after `dur` (an unpark doesn't
+/// cut its wait short, as std allows); the page's thread may not wait.
+pub fn park_timeout(dur: std::time::Duration) {
+    if in_worker() {
+        std::thread::park_timeout(dur);
+    } else {
+        sleep(dur);
+    }
+}
+
 /// The processor's cores as the browser tells them, whether or not threads can use them.
 pub(crate) fn cores() -> usize {
     horizon_hardware_concurrency() as usize

@@ -569,7 +569,7 @@ mod tests {
         let all = rows("");
         // The renderers `debug_renderer_tests` registers stay for the whole test process.
         let native = |r: &&Row| matches!(r, Row::Option(e) if e.path.contains(':'));
-        assert_eq!(all.iter().filter(|r| !native(r)).count(), 48);
+        assert_eq!(all.iter().filter(|r| !native(r)).count(), 51);
         assert!(matches!(all[0], Row::Category(Category::Text)));
         let renderer = all
             .iter()
@@ -674,6 +674,63 @@ mod tests {
         .unwrap();
         game.title = Some(game.new_title(std::path::PathBuf::from("saves")));
         game
+    }
+
+    /// The frames between two paints of the overlay draw its boxes with a pack's `core/gui` too.
+    #[test]
+    #[ignore = "daily"]
+    fn a_copied_debug_overlay_draws_as_a_painted_one_with_a_packs_gui_shader() {
+        use horizon_assets::resource_source::ResourceSource;
+        use horizon_client::hud::{Blend, HudAtlas};
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
+        );
+        let shader = "assets/minecraft/shaders/core/gui.fsh";
+        let vanilla = std::fs::read_to_string(root.join(shader)).unwrap();
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(pack.path().join(shader).parent().unwrap()).unwrap();
+        let red = vanilla.replace(
+            "vec4 color = vertexColor;",
+            "vec4 color = vec4(1, 0, 0, 1);",
+        );
+        assert_ne!(red, vanilla);
+        std::fs::write(pack.path().join(shader), red).unwrap();
+        let mut resources = None;
+        let mut game = title_game(&mut resources);
+        game.gui.atlas = HudAtlas::build_over(
+            &ResourceSource::directory(pack.path().to_owned()),
+            &ResourceSource::directory(root),
+        )
+        .unwrap();
+        assert!(game.gui.atlas.gui_shader.is_some());
+        game.debug_entries
+            .set_status("fps", horizon_client::debug_entries::Status::AlwaysOn);
+        let draw = |game: &Game<'_>| {
+            let mut batch = HudBatch::new([1280, 720], game.settings.gui_scale_inputs());
+            game.draw_debug_overlay_under(&mut batch, [1280, 720]);
+            batch
+        };
+        // A paint is kept for 50 ms: wait until the last one is stale, then draw twice within that.
+        let repaint = std::time::Duration::from_millis(50);
+        let (painted, copied) = (0..20)
+            .find_map(|_| {
+                std::thread::sleep(repaint);
+                let start = std::time::Instant::now();
+                let drawn = (draw(&game), draw(&game));
+                (start.elapsed() < repaint).then_some(drawn)
+            })
+            .expect("two draws of the overlay within 50 ms");
+        assert!(
+            painted
+                .blends
+                .iter()
+                .any(|(_, blend)| matches!(blend, Blend::GuiFill(..)))
+        );
+        assert_eq!(copied.blends, painted.blends);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&copied.vertices),
+            bytemuck::cast_slice::<_, u8>(&painted.vertices)
+        );
     }
 
     #[test]

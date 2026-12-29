@@ -55,9 +55,7 @@ fn send_emote(
     let Some(session) = horizon_client::auth::current() else {
         return Ok(());
     };
-    let mut kept = kept
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut kept = horizon_os::sync::lock(kept).unwrap_or_else(std::sync::PoisonError::into_inner);
     horizon_cosmetics::account::play_emote(
         &mut kept,
         &http(),
@@ -75,9 +73,7 @@ fn load_owned_emotes(
         return Ok(Vec::new());
     };
     let service = http();
-    let mut kept = kept
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut kept = horizon_os::sync::lock(kept).unwrap_or_else(std::sync::PoisonError::into_inner);
     horizon_cosmetics::account::owned_emotes(
         &mut kept,
         &service,

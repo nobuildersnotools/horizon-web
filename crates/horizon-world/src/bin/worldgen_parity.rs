@@ -426,8 +426,7 @@ fn noise_aquifer_probe(line: &str, out: &mut impl Write) -> Result<(), Box<dyn s
             let mut calls = self.calls.lock().unwrap();
             *calls += 1;
             if self.fail == Some(*calls) {
-                self.events
-                    .lock()
+                horizon_os::sync::lock(&self.events)
                     .unwrap()
                     .push(format!("sample failure {}", self.field));
                 Err(SampleError::ZeroGradientPeriod)

@@ -15,7 +15,8 @@ impl Game<'_> {
         self.titles.reset_times();
     }
 
-    pub(super) fn send_body(&self, packet: S) {
+    /// Whether this action was queued, including the carried-slot check before the action.
+    pub(super) fn send_body(&self, packet: S) -> bool {
         if self.remote.is_some() {
             // MultiPlayerGameMode's attack, interact, useItem, useItemOn, releaseUsingItem, dropItem and
             // piercingAttack run ensureHasSentCarriedItem before their packet: a slot the number keys
@@ -23,24 +24,27 @@ impl Game<'_> {
             if let S::Attack(_) | S::Interact(_) | S::UseItem(_) | S::UseItemOn(_) = &packet {
                 self.remote_send_carried();
             } else if let S::PlayerAction(a) = &packet
-                && matches!(a.action, 4 | 5 | 6 | 8)
+                && matches!(a.action, 4 | 5 | 6 | 9)
             {
                 self.remote_send_carried();
             }
-            self.send_play(packet);
+            return self.send_play(packet);
         }
+        false
     }
     /// `Connection.send` for the game's play packets: a mod may cancel one
     /// (`client_packet_send`), and the server never hears of it. True when queued.
     pub(super) fn send_play_body(&self, packet: S) -> bool {
-        let queued = self.remote.is_some() && !self.client_packet_send_canceled(&packet);
-        if let (true, Some(r)) = (queued, &self.remote) {
-            if let S::ContainerClick(click) = &packet {
-                self.observe_container_click(click, &r.builtin);
-            }
-            r.session.send(packet);
+        let Some(remote) = &self.remote else {
+            return false;
+        };
+        if self.client_packet_send_canceled(&packet) {
+            return false;
         }
-        queued
+        if let S::ContainerClick(click) = &packet {
+            self.observe_container_click(click, &remote.builtin);
+        }
+        remote.session.try_send(packet)
     }
     pub(super) fn send_action_body(&self, action: i32) {
         self.send(S::PlayerAction(play::PlayerAction {
@@ -206,7 +210,7 @@ impl Game<'_> {
             }
             log::warn!("Cannot send cached custom components to this peer");
         }
-        horizon_client::lan::guest::stack_to_network(
+        horizon_client::lan::guest::stack_with_blocks(
             |name| self.item_id(name),
             // Built-in first, as a hub's `SyncData::id` does: potions are one.
             |registry, name| {
@@ -222,6 +226,7 @@ impl Game<'_> {
                     })
             },
             s,
+            Some(self.pack.assets.registry),
         )
     }
     /// `HashedStack.create` with the connection's registries (the client's

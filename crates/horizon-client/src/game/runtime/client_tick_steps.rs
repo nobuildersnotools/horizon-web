@@ -14,7 +14,7 @@ impl Game<'_> {
     ) -> Result<()> {
         for _ in 0..steps {
             let started = Instant::now();
-            self.poll_before_client_tick()?;
+            horizon_client::spans::time("poll_before_tick", || self.poll_before_client_tick())?;
             #[cfg(target_arch = "wasm32")]
             {
                 self.poll_shared_world();

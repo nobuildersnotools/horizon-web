@@ -152,8 +152,7 @@ impl Game<'_> {
             .as_ref()
             .map(|sections| {
                 std::mem::take(
-                    &mut sections
-                        .lock()
+                    &mut horizon_os::sync::lock(sections)
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .ticked,
                 )
@@ -230,17 +229,34 @@ impl Game<'_> {
             // position write was captured, stop after this mob, restore the
             // list, and tell its writes while the live row is readable.
             let mut section_yield = false;
-            {
+            // Kept fresh every tick: other phases read them through `mob_world_base`.
+            self.leash_boats.clear();
+            self.leash_boats
+                .extend(self.boats.iter().map(super::super::boat_leads::boat_state));
+            self.stand_targets = self.armor_stand_targets();
+            self.solid_general_entities = self.collidable_general_entities();
+            let mut vehicles = std::mem::take(&mut self.vehicle_boxes);
+            // The mobs are lent out here, so one that is ridden is looked up in `index`.
+            let rides = |id: u32| {
+                self.slot_passenger_vehicle(id)
+                    .is_some_and(|v| index.contains_key(&v) || self.passenger_object_present(v))
+            };
+            vehicles.refresh(
+                [self.boats.stamp(), self.carts.stamp()],
+                (self.boats.iter().map(|b| (b.id, b.bounds())))
+                    .chain(self.carts.iter().map(|c| (c.id, c.bounds()))),
+                rides,
+            );
+            self.vehicle_boxes = vehicles;
+            // Every mob of the pass has ticked (or none was ever there): the loan
+            // below would be built for no mob, so an empty level skips it.
+            if cursor < original_len {
                 let ticking = self.entity_ticking_area();
                 let listed = self.entity_tick_list_area();
                 let players = self.level_players();
                 let nearest = super::super::natural_spawning::NearestPlayers::new(&players);
                 // All but the snapshot is the same for every mob of the tick, so
                 // build it once: the player view and the teams scan every UUID.
-                self.leash_boats.clear();
-                self.leash_boats
-                    .extend(self.boats.iter().map(super::super::boat_leads::boat_state));
-                self.stand_targets = self.armor_stand_targets();
                 let mut base = self.mob_world_base(&[]);
                 // Install the shared observer only on the per-mob view below; keeping the
                 // reusable base empty lets its reference fields remain copyable between rows.
@@ -312,8 +328,11 @@ impl Game<'_> {
                 // environment sample depends only on the biome, the clocks and
                 // the weather, not on where in a chunk the mob is.
                 let mut cached_moon: Vec<(u16, Option<f32>)> = Vec::new();
+                // The clock every difficulty of this borrow of the level reads.
+                let overworld_clock = self.named_clock_time("minecraft:overworld");
                 while cursor < original_len {
                     let slot = cursor;
+                    horizon_client::mobs::load_ahead(&mobs, &snapshot, slot);
                     let i = match &positions {
                         None => slot,
                         Some(positions) => {
@@ -465,6 +484,8 @@ impl Game<'_> {
                                 base.world.revision,
                                 base.world.bottom_y(),
                             ) {
+                                #[cfg(feature = "state-digest")]
+                                self.trace_dispatch(m, m.extra.mount.is_some());
                                 ticked.insert(m.id);
                                 cursor += 1;
                                 continue;
@@ -605,6 +626,34 @@ impl Game<'_> {
                         retry_rider = Some(m.id);
                         break;
                     }
+                    // In the tick list but past the simulation distance: `ServerLevel.tick`
+                    // runs `checkDespawn`, then `inEntityTickingRange` skips the tick (#20587).
+                    // It reads no local difficulty, only whether the world is peaceful.
+                    if !resuming && !ticking(bx, bz) {
+                        // The next ticking mob samples its chunk again, as after
+                        // any change of chunk.
+                        cached_difficulty = None;
+                        let peaceful = self.world.health_rules.difficulty
+                            == horizon_world::food::Difficulty::Peaceful;
+                        if horizon_client::mobs::ai::despawn_check(
+                            m,
+                            &base,
+                            nearest_player,
+                            peaceful,
+                        ) {
+                            keep[slot] = true;
+                        } else {
+                            keep[slot] = false;
+                            died.remove(&m.id);
+                            player_credit.remove(&m.id);
+                            village.mark(slot, &snapshot[slot], &snapshot[slot]);
+                            snapshot[slot].alive = false;
+                            snapshot[slot].removed = true;
+                        }
+                        m.despawn = mod_api::Despawn::default();
+                        cursor += 1;
+                        continue;
+                    }
                     // getCurrentDifficultyAt(blockPosition()): the mob's own chunk,
                     // not the local player's (a server thread has no player).
                     let chunk_key = (bx >> 4, bz >> 4);
@@ -632,37 +681,19 @@ impl Game<'_> {
                                 }
                                 None => None,
                             };
-                            let difficulty = self.local_difficulty_with_moon(at, moon);
+                            let difficulty = super::local_difficulty_in(
+                                &self.world,
+                                self.dimension_type(),
+                                at,
+                                overworld_clock,
+                                moon,
+                            );
                             cached_difficulty = Some((chunk_key, difficulty));
                             difficulty
                         }
                     };
-                    // In the tick list but past the simulation distance: `ServerLevel.tick`
-                    // runs `checkDespawn`, then `inEntityTickingRange` skips the tick (#20587).
-                    if !resuming && !ticking(bx, bz) {
-                        let w = MobWorld {
-                            others: snapshot.as_slice(),
-                            difficulty,
-                            nearest_player,
-                            ..base.clone()
-                        };
-                        if horizon_client::mobs::ai::despawn_check(m, &w) {
-                            keep[slot] = true;
-                        } else {
-                            keep[slot] = false;
-                            died.remove(&m.id);
-                            village.mark(slot, &snapshot[slot], &snapshot[slot]);
-                            snapshot[slot].alive = false;
-                            snapshot[slot].removed = true;
-                        }
-                        m.despawn = mod_api::Despawn::default();
-                        cursor += 1;
-                        continue;
-                    }
                     horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
-                    if !resuming
-                        && let Some((id, _)) = mobs[i].last_hurt_mob
-                    {
+                    if !resuming && let Some((id, _)) = mobs[i].last_hurt_mob {
                         // LivingEntity.baseTick: lastHurtMob is a live object,
                         // not the selected opponent or the last damage source.
                         // Check the live mob list rather than the tick-start
@@ -747,6 +778,7 @@ impl Game<'_> {
                         player_selection: tick_selection,
                         teams: std::sync::Arc::clone(&base.teams),
                         section_writer: None,
+                        dragons: base.dragons.clone(),
                         ..base
                     };
                     w.section_writer = live_section_observer.clone();
@@ -764,6 +796,10 @@ impl Game<'_> {
                     } else {
                         m.ai.last_hurt_by_player == 1
                     };
+                    #[cfg(feature = "state-digest")]
+                    if !resuming {
+                        self.trace_dispatch(m, m.extra.mount.is_some());
+                    }
                     ticked.insert(m.id);
                     // `horizon-report`'s cost by mob type (tick_profile.rs).
                     let pos = mobs[i].position;
@@ -1066,11 +1102,20 @@ impl Game<'_> {
             retained_through = cursor;
             if compact {
                 mobs.retain(|m| {
-                    index
+                    let kept = index
                         .get(&m.id)
                         .and_then(|&slot| keep.get(slot as usize))
                         .copied()
-                        .unwrap_or(true)
+                        .unwrap_or(true);
+                    if !kept {
+                        let reason = if m.alive() {
+                            mod_api::LeaveReason::Discarded
+                        } else {
+                            mod_api::LeaveReason::Killed
+                        };
+                        self.note_leave(m.id, reason, None);
+                    }
+                    kept
                 });
             }
             let stable_slots = !compact && self.mobs.is_empty();
@@ -1086,8 +1131,7 @@ impl Game<'_> {
             let callback_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if section_yield && let Some(sections) = section_table.as_ref() {
                     self.entity_sections_ticked_live(
-                        &mut sections
-                            .lock()
+                        &mut horizon_os::sync::lock(sections)
                             .unwrap_or_else(std::sync::PoisonError::into_inner),
                         &mut section_moves,
                     );
@@ -1216,6 +1260,23 @@ impl Game<'_> {
         }
         laps.lap("creature_loop");
         if dispatch_panic.is_none() {
+            // A mob dropped from the list leaves the level: `KILLED` when it
+            // died, else `DISCARDED` as `Entity.discard`.
+            for mob in &mobs {
+                let kept = index
+                    .get(&mob.id)
+                    .and_then(|&slot| keep.get(slot as usize))
+                    .copied()
+                    .unwrap_or(true);
+                if !kept {
+                    let reason = if mob.alive() {
+                        mod_api::LeaveReason::Discarded
+                    } else {
+                        mod_api::LeaveReason::Killed
+                    };
+                    self.note_leave(mob.id, reason, None);
+                }
+            }
             if !self.persist.off_level.is_empty() {
                 let mounted: std::collections::HashSet<_> = mobs
                     .iter()
@@ -1259,9 +1320,8 @@ impl Game<'_> {
         // consumed every record that belonged to this family tick.
         section_moves.clear();
         if let Some(table) = section_table {
-            let mut sections = table
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut sections =
+                horizon_os::sync::lock(&table).unwrap_or_else(std::sync::PoisonError::into_inner);
             sections.ticked = section_moves;
             std::mem::swap(&mut self.native_lifecycle.entity_sections, &mut sections);
         } else {
@@ -1376,6 +1436,38 @@ mod off_level_tests {
         });
     }
 
+    /// A level that empties and fills again: the pass skips its setup for no mobs, and
+    /// the mob that arrives after it ticks as every other.
+    #[test]
+    #[ignore = "daily"]
+    fn level_emptied_and_refilled_ticks_the_new_mob() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            let spawn = |id| {
+                let mut m = Mob::new(id, pig.clone(), Vec3::new(1.0, 80.0, 0.5), 0.0);
+                m.no_ai = true;
+                m.age = 19;
+                m
+            };
+            game.mobs.push(spawn(81));
+            game.tick_creature_entities().unwrap();
+            assert_eq!(game.mob_object(81).unwrap().age, 20);
+            game.mobs.retain(|m| m.id != 81);
+            for _ in 0..3 {
+                game.tick_creature_entities().unwrap();
+            }
+            assert!(game.mobs.is_empty());
+            game.mobs.push(spawn(82));
+            game.tick_creature_entities().unwrap();
+            assert_eq!(game.mob_object(82).unwrap().age, 20);
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn resident_descendant_does_not_tick_until_detached() {
@@ -1397,13 +1489,28 @@ mod off_level_tests {
                 .off_level
                 .insert(72, crate::game::persist::OffLevel::Mob(parent));
             game.mobs.push(child);
+            #[cfg(feature = "state-digest")]
+            {
+                game.persist.uuids.insert(73, [0, 0, 0, 73]);
+                game.state_dispatch = Some(Default::default());
+            }
             game.tick_creature_entities().unwrap();
             let child = game.mob_object(73).unwrap();
             assert_eq!(child.age, 19);
             assert_eq!(child.fire_ticks, 20);
+            #[cfg(feature = "state-digest")]
+            assert!(game.state_dispatch.as_ref().unwrap().borrow().is_empty());
             game.mob_object_mut(73).unwrap().extra.mount = None;
             game.tick_creature_entities().unwrap();
             assert_eq!(game.mob_object(73).unwrap().age, 20);
+            #[cfg(feature = "state-digest")]
+            assert_eq!(
+                game.state_dispatch.take().unwrap().into_inner(),
+                [serde_json::json!({
+                    "type": "minecraft:pig", "uuid": "00000000-0000-0000-0000-000000000049",
+                    "passenger": false
+                })]
+            );
         });
     }
 }
@@ -1470,6 +1577,58 @@ mod hoglin_routing_tests {
 #[cfg(test)]
 #[path = "alert_routing_tests.rs"]
 mod alert_routing_tests;
+
+#[cfg(test)]
+mod weapon_guest_routing_tests {
+    use super::*;
+
+    /// A guest-targeted blow's `MaceHurtEnemyIfHit` and `PostPiercingAttack`
+    /// run in that guest's turn, after the guest blow read the weapon (the
+    /// post-piercing wear must not break a nearly spent Lunge spear first);
+    /// mob-targeted ones stay in the normal batch.
+    #[test]
+    fn mace_and_post_piercing_follow_the_guests_blow() {
+        let smash = |target: Who| MobEvent::MaceHurtEnemyIfHit {
+            attacker: 9000,
+            target,
+            fall: 2.0,
+            impact: [0.0, 64.0, 0.0],
+            fall_velocity_y: -0.5,
+            prev_impulse: None,
+            prev_grace: 0,
+        };
+        let mut events = vec![
+            smash(Who::Player),
+            MobEvent::PostPiercingAttack {
+                attacker: 9000,
+                player_target: true,
+            },
+            smash(Who::Mob(7)),
+            MobEvent::PostPiercingAttack {
+                attacker: 9000,
+                player_target: false,
+            },
+        ];
+        let mut guests = Vec::new();
+        route_player_events(&mut events, 0, Some(12), &[], &mut guests, 9000);
+        assert_eq!(guests.len(), 2, "the guest-targeted pair routes out");
+        assert!(matches!(
+            guests[0].2,
+            MobEvent::MaceHurtEnemyIfHit {
+                target: Who::Player,
+                ..
+            }
+        ));
+        assert!(matches!(
+            guests[1].2,
+            MobEvent::PostPiercingAttack {
+                player_target: true,
+                ..
+            }
+        ));
+        assert_eq!(events.len(), 2, "the mob-targeted pair stays put");
+    }
+}
 
 #[cfg(test)]
 #[path = "mob_tick_access_tests.rs"]

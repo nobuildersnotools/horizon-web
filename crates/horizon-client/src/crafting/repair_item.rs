@@ -38,8 +38,7 @@ fn combine_repairable(ctx: &Context, stack: &ItemStack) -> bool {
 fn refuse_no_durability(item: &str) {
     static REFUSED: std::sync::Mutex<std::collections::BTreeSet<String>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
-    if REFUSED
-        .lock()
+    if horizon_os::sync::lock(&REFUSED)
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(item.to_owned())
     {

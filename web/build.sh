@@ -77,7 +77,12 @@ glue.write_text(re.sub(r"""(\bfrom\s*)(['"])(\./snippets/[^'"?]+\.js)\2""", stam
 PY
 wasm="$dist/pkg/horizon-client_bg.wasm"
 if [ "$profile" = release ] && [ "${WASM_OPT:-1}" != 0 ]; then
-    if command -v wasm-opt > /dev/null; then
+    opt_version="$(wasm-opt --version 2> /dev/null | sed 's/[^0-9]*\([0-9]*\).*/\1/' || true)"
+    if [ "${opt_version:-0}" -gt 0 ] && [ "$opt_version" -le 108 ]; then
+        # 108 (Ubuntu's and Debian's package) mixes up the module's two tables: the page stops at its start.
+        echo "wasm-opt $opt_version breaks the module, which is left as rustc made it (install a newer" \
+            "binaryen: https://github.com/WebAssembly/binaryen/releases)" >&2
+    elif command -v wasm-opt > /dev/null; then
         # The features rustc's wasm32 target turns on, and the threaded build's atomics.
         wasm-opt -O2 --enable-threads --enable-bulk-memory --enable-mutable-globals --enable-simd \
             --enable-sign-ext --enable-nontrapping-float-to-int --enable-reference-types \

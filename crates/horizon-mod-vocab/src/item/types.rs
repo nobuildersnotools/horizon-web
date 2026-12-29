@@ -1,7 +1,7 @@
 // Types that lived in the API root before the domain split.
 use crate::*;
-use std::collections::BTreeSet;
 use horizon_core::equipment_slot::EquipmentSlot;
+use std::collections::BTreeSet;
 
 /// A baked standalone model resolved through [`RenderAssets::model`].
 /// Retain it between frames; reacquire it after a successful resource reload.
@@ -62,12 +62,15 @@ pub struct EnchantmentInfo {
     /// Largest supported level.
     pub max_level: u32,
     /// Selection weight (`Enchantment.getWeight`, 1 to 1024).
+    #[wire(since = 3, absent = 0)]
     pub weight: u32,
     /// Anvil cost multiplier (`Enchantment.getAnvilCost`).
+    #[wire(since = 3, absent = 0)]
     pub anvil_cost: u32,
     /// Whether the enchantment is in the curse tag.
     pub curse: bool,
     /// The enchantment's description component as defined (`Enchantment.description`).
+    #[wire(since = 3, absent = Text::default())]
     pub description: Text,
 }
 
@@ -426,9 +429,24 @@ pub struct NamedSlotGroup {
 /// [`NamedSlotGroup`] as it crosses the wire: its name plus covered slots.
 /// Decoding validates the name.
 #[derive(horizon_mod_api_macros::Wire)]
+#[wire(before = 3, previous = String)]
 struct NamedSlotGroupWire {
     name: String,
     slots: Option<BTreeSet<EquipmentSlot>>,
+}
+
+// Before revision 3 a named slot group meant every slot. The outer
+// NamedSlotGroup conversion validates the name in both forms.
+impl From<&NamedSlotGroupWire> for String {
+    fn from(group: &NamedSlotGroupWire) -> Self {
+        group.name.clone()
+    }
+}
+
+impl From<String> for NamedSlotGroupWire {
+    fn from(name: String) -> Self {
+        Self { name, slots: None }
+    }
 }
 
 impl NamedSlotGroup {
@@ -505,6 +523,7 @@ pub struct ItemAttributeModifier {
     /// The slots it applies in. `Any` when `named_slot` is set.
     pub slot: EquipmentSlotGroup,
     /// A mod-defined group, used instead of `slot` when set.
+    #[wire(since = 1, absent = None)]
     pub named_slot: Option<NamedSlotGroup>,
 }
 
@@ -839,6 +858,7 @@ pub enum ToolAbility {
     /// A hoe tills soil.
     HoeTill,
     /// A fire starter lights a campfire, candle, or candle cake.
+    #[wire(since = 3)]
     FirestarterLight,
 }
 

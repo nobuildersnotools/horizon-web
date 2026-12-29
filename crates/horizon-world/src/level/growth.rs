@@ -21,19 +21,13 @@ impl Behaviours {
     /// world's own registry, data packs included. Without one, saplings
     /// report [`LevelEvent::GrowTree`] instead of growing.
     pub fn set_live_features(&self, features: Arc<LiveFeatures>) {
-        *self
-            .growth
-            .features
-            .write()
+        *horizon_os::sync::write(&self.growth.features)
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(features);
     }
     /// Drop the installed registry (a world whose features failed to load must
     /// not keep the previous world's).
     pub fn clear_live_features(&self) {
-        *self
-            .growth
-            .features
-            .write()
+        *horizon_os::sync::write(&self.growth.features)
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
     /// The installed registry. Take it once per operation and reuse it.

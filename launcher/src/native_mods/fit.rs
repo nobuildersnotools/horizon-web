@@ -4,7 +4,8 @@
 //! ([`uses::USES_FILE`], written by `cargo horizon-mod build`) says what it uses, each item with
 //! its fingerprint at the build it was made for; the build's `surface.json` says what is there
 //! now; `mod_surface::uses::fits` compares the two. The compile against the build stays the final
-//! check, and the loader's build-id check is unchanged.
+//! check: a changed item, or no table, only says that an API-only mod may not compile, so the
+//! build tries it ([`Verdict::Untested`]). The loader's build-id check is unchanged.
 //!
 //! People read "made for" (a mod's pin) and "fits"; builds by their Nightly names; and items as
 //! what they are ("the hook `player_logged_in`"), never surface ids or hashes.
@@ -34,6 +35,21 @@ pub enum Verdict {
     MadeFor,
     /// Made for another build (`made_for`), and every item it uses is unchanged in this one.
     Fits { made_for: String },
+    /// Made for another build on the mod API alone, and its list can't vouch for it here: items it
+    /// uses changed (`misfits`), or its package doesn't say what it uses (none). The build
+    /// compiles it, and leaves it out when that fails.
+    Untested {
+        made_for: String,
+        misfits: Vec<Misfit>,
+    },
+    /// The verified patch comparison refused a trial build.
+    Patch {
+        made_for: String,
+        why: String,
+        unchecked: bool,
+        retry: bool,
+        age: Age,
+    },
     /// It changes game code or names the game's internals (`why`: the table that does, or
     /// `internals`): it works on the build it was made for only.
     Exact {
@@ -41,15 +57,14 @@ pub enum Verdict {
         why: &'static str,
         age: Age,
     },
-    /// Its package doesn't say what it uses (made by an older tool, missing game-code
-    /// fingerprints when `why == Some("game-code")`, or its list is for another build than its
-    /// pin): it works on the build it was made for only.
+    /// It touches game code and its package doesn't say which (`why == Some("game-code")`), or its
+    /// list is for another build than its pin: it works on the build it was made for only.
     NoList {
         made_for: String,
         why: Option<&'static str>,
         age: Age,
     },
-    /// Items it uses changed in this build.
+    /// It touches game code, and items it uses changed in this build.
     DoesNotFit {
         made_for: String,
         misfits: Vec<Misfit>,
@@ -58,15 +73,27 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    /// Whether the mod can be built against this build.
+    /// Whether a build against this game takes the mod.
     pub fn usable(&self) -> bool {
-        matches!(self, Self::MadeFor | Self::Fits { .. })
+        matches!(
+            self,
+            Self::MadeFor | Self::Fits { .. } | Self::Untested { .. }
+        )
+    }
+
+    pub(crate) fn retry(&self) -> bool {
+        matches!(self, Self::Patch { retry: true, .. })
     }
 
     /// The pinned build when it is known to be newer and the mod cannot run here.
     pub(super) fn newer_build(&self) -> Option<&str> {
         match self {
-            Self::Exact {
+            Self::Patch {
+                made_for,
+                age: Age::Newer,
+                ..
+            }
+            | Self::Exact {
                 made_for,
                 age: Age::Newer,
                 ..
@@ -83,6 +110,106 @@ impl Verdict {
             } => Some(made_for),
             _ => None,
         }
+    }
+}
+
+/// Only relax an existing refusal. Keep exact pins, API-only builds, complete
+/// matching uses tables and checks for other game-code declarations intact.
+pub(super) fn trial(
+    project: &api::Project<'_>,
+    build: &str,
+    game: &str,
+    verdict: Verdict,
+    check: impl FnOnce(
+        &horizon_platform::mod_package::manifest::Native,
+    ) -> Result<(), sdk_cache::PatchError>,
+) -> Verdict {
+    use horizon_platform::patch_fit::Refusal::*;
+    let n = project.bundle.native();
+    if verdict.usable()
+        || n.game != game
+        || n.horizon == build
+        || n.mixin.is_empty() && n.module.is_empty() && n.bridge.is_empty()
+        || !n.state.is_empty()
+        || !n.r#loop.is_empty()
+        || !project.bundle.manifest.internals.is_empty()
+        || prebuilt::uses_raw_internals(project)
+    {
+        return verdict;
+    }
+    if let Some(t) = table(&project.bundle.dir) {
+        let declared = declared_game_ids(&project.bundle.manifest);
+        if t.made_for != n.horizon
+            || t.entries
+                .iter()
+                .any(|e| uses::is_game_code_id(&e.id) && !declared.contains(&e.id))
+        {
+            return verdict;
+        }
+    }
+    let made_for = n.horizon.clone();
+    let result =
+        match check(n) {
+            Ok(()) => Ok(()),
+            Err(sdk_cache::PatchError::Refused(reason)) => Err(reason),
+            Err(sdk_cache::PatchError::Transport) => return Verdict::Patch {
+                unchecked: true,
+                retry: true,
+                age: sdk_cache::age(&made_for, build),
+                made_for,
+                why: tr(
+                    "Could not download the older game code. Try again or update without this mod.",
+                )
+                .to_owned(),
+            },
+        };
+    let unchecked =
+        matches!(result, Err(Unverified(_))) && matches!(verdict, Verdict::NoList { .. });
+    let why = match result {
+        Ok(()) => {
+            return Verdict::Untested {
+                made_for,
+                misfits: match verdict {
+                    Verdict::DoesNotFit { misfits, .. } => misfits,
+                    _ => Vec::new(),
+                },
+            }
+        }
+        Err(Unsupported) => return verdict,
+        // A verified uses-table mismatch already names the changed item. An unavailable
+        // fallback must not erase that evidence or turn a missing table into a mismatch.
+        Err(Unverified(_)) if matches!(verdict, Verdict::DoesNotFit { .. }) => return verdict,
+        Err(Unverified(item)) => trf(
+            "Could not verify the game code for {item}. This mod needs the build it was made for.",
+            &[("item", &item)],
+        ),
+        Err(Missing(f)) => trf(
+            "The game function {name} is no longer available for this mod.",
+            &[("name", &f)],
+        ),
+        Err(Signature(f)) => trf(
+            "The signature of the game function {name} changed.",
+            &[("name", &f)],
+        ),
+        Err(Body(f)) => trf(
+            "The game function {name} changed where this mod can replace it.",
+            &[("name", &f)],
+        ),
+        Err(Site(f)) => trf(
+            "The patch location in the game function {name} changed.",
+            &[("name", &f)],
+        ),
+        Err(Module(f)) => trf(
+            "This mod can no longer add its module to {name}.",
+            &[("name", &f)],
+        ),
+    };
+    Verdict::Patch {
+        unchecked,
+        retry: false,
+        age: sdk_cache::age(&made_for, build),
+        made_for,
+        why,
     }
 }
 
@@ -188,6 +315,10 @@ pub(super) fn judge_with_game_loader(
     }
     let declared_game = declared_game_ids(manifest);
     let Some(table) = table(&project.bundle.dir).filter(|table| table.made_for == made_for) else {
+        if prebuilt::changes_game(project).is_none() {
+            let misfits = Vec::new();
+            return Ok(Verdict::Untested { made_for, misfits });
+        }
         let age = sdk_cache::age(&made_for, build);
         let why = (!declared_game.is_empty()).then_some("game-code");
         return Ok(Verdict::NoList { made_for, why, age });
@@ -225,6 +356,9 @@ pub(super) fn judge_with_game_loader(
     if let Fit::DoesNotFit(misfits) =
         uses::fits_with_game(&table.entries, target.as_ref(), game_map)
     {
+        if !needs_game && prebuilt::changes_game(project).is_none() {
+            return Ok(Verdict::Untested { made_for, misfits });
+        }
         let age = sdk_cache::age(&made_for, build);
         return Ok(Verdict::DoesNotFit {
             made_for,
@@ -413,9 +547,14 @@ pub fn changes(misfits: &[Misfit]) -> String {
 pub fn line(name: &str, verdict: &Verdict, build: &str) -> String {
     let made = |commit: &str| sdk_cache::known_name(commit);
     match verdict {
+        Verdict::Patch { why, .. } => why.clone(),
         Verdict::MadeFor => tr("Made for this game.").to_string(),
         Verdict::Fits { made_for } => trf(
             "Made for {made_for}. Fits this game too.",
+            &[("made_for", &made(made_for))],
+        ),
+        Verdict::Untested { made_for, .. } => trf(
+            "Made for {made_for}. It may need an update for this game: the build tries it, and leaves it out if that fails.",
             &[("made_for", &made(made_for))],
         ),
         Verdict::Exact {
@@ -501,11 +640,17 @@ pub fn line(name: &str, verdict: &Verdict, build: &str) -> String {
     }
 }
 
+/// What a mod whose compile decides ([`Verdict::Untested`]) is called.
+pub fn untested() -> &'static str {
+    tr("Not tested with this game")
+}
+
 /// The headline over a verdict the build can't use.
 pub fn headline(name: &str, verdict: &Verdict, build: &str) -> String {
     match verdict {
         Verdict::MadeFor | Verdict::Fits { .. } => trf("{mod} fits this game.", &[("mod", name)]),
-        Verdict::Exact { .. } | Verdict::NoList { .. } => {
+        Verdict::Untested { .. } => untested().to_owned(),
+        Verdict::Patch { .. } | Verdict::Exact { .. } | Verdict::NoList { .. } => {
             trf("{mod} works on another version only.", &[("mod", name)])
         }
         Verdict::DoesNotFit { .. } => trf(
@@ -570,7 +715,8 @@ fn actions(name: &str, direction: Option<&str>) -> String {
 /// tied to its own build.
 fn short(verdict: &Verdict) -> String {
     match verdict {
-        Verdict::MadeFor | Verdict::Fits { .. } => String::new(),
+        Verdict::Patch { why, .. } => why.clone(),
+        Verdict::MadeFor | Verdict::Fits { .. } | Verdict::Untested { .. } => String::new(),
         Verdict::Exact {
             why: "game version",
             ..
@@ -588,6 +734,11 @@ fn short(verdict: &Verdict) -> String {
     }
 }
 
+/// Why a build leaves out a mod with this verdict, in a few words; None when it doesn't.
+pub(crate) fn left_out_why(verdict: &Verdict) -> Option<String> {
+    (!verdict.usable()).then(|| short(verdict))
+}
+
 /// Why an offered update would switch a mod off.
 pub(super) fn update_why(verdict: &Verdict) -> Why {
     let why = short(verdict);
@@ -598,35 +749,115 @@ pub(super) fn update_why(verdict: &Verdict) -> Why {
     }
 }
 
-/// What updating to `build` does to the instance's `total` native mods, said before anything is
-/// downloaded (design-fit §10.1): how many fit, and each one that will be switched off.
-pub fn update_summary(build: &str, total: usize, off: &[LeftOut]) -> String {
-    if off.is_empty() {
-        return if total == 1 {
-            trf(
+/// Keep trials separate from known refusals, even when no mod is a confirmed fit yet.
+fn update_headline(build: &str, total: usize, off: usize, trials: usize) -> String {
+    let count = total.to_string();
+    let mut head = match (total, off, trials) {
+        (0, _, _) => return trf("Move to {build}?", &[("build", build)]),
+        (1, 0, 0) => {
+            return trf(
                 "Move to {build}? Your native mod fits it.",
                 &[("build", build)],
             )
-        } else {
-            trf(
+        }
+        (_, 0, 0) => {
+            return trf(
                 "Move to {build}? All {count} of your native mods fit it.",
-                &[("build", build), ("count", &total.to_string())],
+                &[("build", build), ("count", &count)],
             )
-        };
+        }
+        (1, 0, _) => {
+            return trf(
+                "Move to {build}? Your native mod will be tried.",
+                &[("build", build)],
+            )
+        }
+        (_, 0, n) if n == total => {
+            return trf(
+                "Move to {build}? All {count} of your native mods will be tried.",
+                &[("build", build), ("count", &count)],
+            )
+        }
+        (1, _, _) => {
+            return trf(
+                "Move to {build}? Your native mod doesn't fit.",
+                &[("build", build)],
+            )
+        }
+        (_, 0, _) => trf("Move to {build}?", &[("build", build)]),
+        (_, 1, _) => trf(
+            "Move to {build}? 1 of your {count} native mods doesn't fit.",
+            &[("build", build), ("count", &count)],
+        ),
+        _ => trf(
+            "Move to {build}? {off} of your {count} native mods don't fit.",
+            &[
+                ("build", build),
+                ("off", &off.to_string()),
+                ("count", &count),
+            ],
+        ),
+    };
+    let fits = total.saturating_sub(off + trials);
+    if fits > 0 && trials > 0 {
+        head.push(' ');
+        head.push_str(&if fits == 1 {
+            tr("1 native mod fits.").to_owned()
+        } else {
+            trf("{fits} native mods fit.", &[("fits", &fits.to_string())])
+        });
     }
-    let head = trf(
-        "Move to {build}? {fit} of your {count} native mods fit it.",
-        &[
-            ("build", build),
-            ("fit", &total.saturating_sub(off.len()).to_string()),
-            ("count", &total.to_string()),
-        ],
-    );
-    let lines: Vec<String> = off
+    if trials > 0 {
+        head.push(' ');
+        head.push_str(&match (fits, trials) {
+            (0, 1) => tr("The other mod will be tried.").to_owned(),
+            (0, _) => trf(
+                "The other {count} will be tried.",
+                &[("count", &trials.to_string())],
+            ),
+            (_, 1) => tr("1 native mod will be tried.").to_owned(),
+            _ => trf(
+                "{count} native mods will be tried.",
+                &[("count", &trials.to_string())],
+            ),
+        });
+    }
+    head
+}
+
+/// What updating to `build` does to the instance's `total` native mods, said before anything is
+/// downloaded (design-fit §10.1). Name the mods that will be switched off and those only the
+/// build can tell about (`untested`).
+pub fn update_summary(build: &str, total: usize, off: &[LeftOut], untested: &[String]) -> String {
+    update_preview(build, total, off, untested, false)
+}
+
+pub(super) fn update_preview(
+    build: &str,
+    total: usize,
+    off: &[LeftOut],
+    untested: &[String],
+    retry: bool,
+) -> String {
+    // A transport failure says nothing about whether the mod needs an update.
+    let head = if retry {
+        trf("Move to {build}?", &[("build", build)])
+    } else {
+        update_headline(build, total, off.len(), untested.len())
+    };
+    if off.is_empty() && untested.is_empty() {
+        return head;
+    }
+    let mut lines: Vec<String> = off
         .iter()
         .map(|left| {
             let name = &left.id;
             match &left.why {
+                Why::Unfit(why) | Why::Newer(why) if retry => trf(
+                    "{mod}: left out. {why}",
+                    &[("mod",name),("why",why)],
+                ),
+                Why::Needs(_) if retry=>left.label(),
                 Why::Newer(why) => trf(
                     "{mod} does not: {why}. It will be switched off. To use it, update this instance to the version it was made for.",
                     &[("mod", name), ("why", why.trim_end_matches('.'))],
@@ -646,6 +877,12 @@ pub fn update_summary(build: &str, total: usize, off: &[LeftOut]) -> String {
             }
         })
         .collect();
+    lines.extend(untested.iter().map(|name| {
+        trf(
+            "{mod} may need an update: the build tries it, and switches it off if that fails.",
+            &[("mod", name)],
+        )
+    }));
     format!("{head}\n{}", lines.join("\n"))
 }
 
@@ -758,10 +995,34 @@ pub fn refusal_grouped(mods: &[(String, Verdict)], build: &str) -> String {
     )
 }
 
-/// The message after a mod judged to fit didn't compile.
+/// The message after a mod the build tried didn't compile.
 pub fn did_not_build(name: &str) -> String {
     trf(
-        "{mod} looked compatible with this game but didn't build. This is for {mod}'s author to fix; the mod is switched off here. Details were saved to the build log.",
+        "{mod} didn't build on this game, so it is switched off here. Ask its author for an update. Details were saved to the build log.",
+        &[("mod", name)],
+    )
+}
+
+/// The message after a mod's own code didn't compile.
+pub(super) fn code_did_not_compile(name: &str) -> String {
+    trf(
+        "{mod} is switched off here: its code doesn't fit this version of Horizon. Ask its author for an update.",
+        &[("mod", name)],
+    )
+}
+
+/// The message after a mod stopped the build for a reason only the build log explains.
+pub(super) fn stopped_the_build(name: &str) -> String {
+    trf(
+        "{mod} is switched off here: the game can't be built with it. The build log says why.",
+        &[("mod", name)],
+    )
+}
+
+/// The message after the launcher couldn't prepare a mod, for a reason that isn't the mod's.
+pub(super) fn not_prepared(name: &str) -> String {
+    trf(
+        "{mod} is switched off here: Horizon couldn't prepare it for this game. That is a problem in Horizon, not in the mod. Please report it with the build log.",
         &[("mod", name)],
     )
 }
@@ -778,7 +1039,7 @@ pub fn compile_failed(name: &str) -> String {
 /// until the player chooses.
 pub fn did_not_build_pending(name: &str) -> String {
     trf(
-        "{mod} looked compatible with this game but didn't build. It stays on until you choose under Native mod build; this is for {mod}'s author to fix.",
+        "{mod} didn't build on this game. It stays on until you choose under Native mod build. Ask its author for an update.",
         &[("mod", name)],
     )
 }
@@ -808,10 +1069,10 @@ pub(super) fn worlds_at_stake_newer(
     )
 }
 
-/// [`worlds_at_stake`] for a mod judged to fit `build` whose compile against it failed.
+/// [`worlds_at_stake`] for a mod whose compile against `build` failed.
 pub fn worlds_at_stake_unbuilt(name: &str, build: &str, worlds: &[String]) -> String {
     let headline = trf(
-        "{mod} looked compatible with {build} but didn't build.",
+        "{mod} didn't build on {build}.",
         &[("mod", name), ("build", build)],
     );
     format!("{headline}\n{}", worlds_body(name, worlds))
@@ -826,6 +1087,38 @@ pub fn worlds_at_stake_grouped(mods: &[String], build: &str, world: &str) -> Str
         &[("mods", &named), ("build", build)],
     );
     format!("{headline}\n{}", worlds_body_grouped(&named, world))
+}
+
+/// The worlds saved with mods that the build after a failed start goes on without. Not all of
+/// those misfit: some are only left out to find what stopped the game.
+pub(super) fn worlds_after_failed_start(saved: &[(&crate::worlds::World, Vec<String>)]) -> String {
+    let built = match saved {
+        [(_, first), rest @ ..] if first.len() == 1 && rest.iter().all(|(_, m)| m == first) => trf(
+            "The game will be built without {mod}, which stays installed.",
+            &[("mod", &first[0])],
+        ),
+        _ => tr("The game will be built without them; they stay installed.").to_owned(),
+    };
+    let mut lines = vec![tr("The game failed to start.").to_owned()];
+    lines.extend(worlds_without(saved));
+    lines.push(built);
+    lines.join("\n")
+}
+
+/// What opening each world without the mods beside it does.
+pub fn worlds_without(saved: &[(&crate::worlds::World, Vec<String>)]) -> Vec<String> {
+    if let [(_, first), rest @ ..] = saved {
+        if first.len() == 1 && rest.iter().all(|(_, mods)| mods == first) {
+            let worlds: Vec<String> = saved.iter().map(|(world, _)| world.name.clone()).collect();
+            return vec![worlds_body(&first[0], &worlds)];
+        }
+    }
+    (saved.iter())
+        .map(|(world, mods)| match &mods[..] {
+            [name] => worlds_body(name, std::slice::from_ref(&world.name)),
+            _ => worlds_body_grouped(&list(mods.iter().cloned()), &world.name),
+        })
+        .collect()
 }
 
 /// The one world saved with `mods`, and what opening it without them does.
@@ -896,7 +1189,7 @@ pub fn didnt_build_headline(name: &str) -> String {
 /// The chip's menu after the player chose and the failed mod is still there.
 pub fn did_not_build_last(name: &str) -> String {
     trf(
-        "{mod} looked compatible with this game but didn't build the last time. This is for {mod}'s author to fix.",
+        "{mod} didn't build on this game the last time. Ask its author for an update.",
         &[("mod", name)],
     )
 }

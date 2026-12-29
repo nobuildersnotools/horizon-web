@@ -12,12 +12,13 @@ pub use jar::{
     jar_requirements_for, missing_jars,
 };
 pub use wasm::{
-    DENIED_CALLS as WASM_DENIED_CALLS, MAX_WASM, Wasm, WasmError, WasmImports,
-    inspect_imports as inspect_wasm_imports, sha512_of,
+    COMPATIBLE_CORES as WASM_COMPATIBLE_CORES, DENIED_CALLS as WASM_DENIED_CALLS, MAX_WASM, Wasm,
+    WasmError, WasmImports, inspect_imports as inspect_wasm_imports, sha512_of,
 };
 
 use horizon_os::fs::PathExt;
 use mod_surface::uses::USES_FILE;
+pub use mod_surface::uses::UsedCalls;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -209,7 +210,7 @@ pub enum Rule {
 #[serde(deny_unknown_fields)]
 pub struct RuleDetails {
     /// Every version when left out.
-    #[serde(default = "any_version")]
+    #[serde(default)]
     pub version: semver::VersionReq,
     /// Why, shown when the rule fails.
     #[serde(default)]
@@ -224,10 +225,6 @@ pub struct RuleDetails {
 
 fn both_sides() -> Side {
     Side::Both
-}
-
-fn any_version() -> semver::VersionReq {
-    semver::VersionReq::STAR
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -386,25 +383,38 @@ impl Internal {
     }
 }
 
-/// Reads a manifest stream up to [`MAX_MANIFEST`] bytes, checking byte length before UTF-8.
-fn read_manifest_text(reader: impl Read) -> Result<String, String> {
+/// Check the byte limit before decoding, so a valid prefix never stands in for the whole file.
+pub(crate) fn read_bounded_text(
+    reader: impl Read,
+    name: &str,
+    limit: u64,
+) -> Result<String, String> {
     let mut bytes = Vec::new();
     reader
-        .take(MAX_MANIFEST + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("{MANIFEST}: {e}"))?;
-    if bytes.len() as u64 > MAX_MANIFEST {
-        return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
+        .map_err(|e| format!("{name}: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{name}: over {} MiB", limit >> 20));
     }
-    String::from_utf8(bytes).map_err(|e| format!("{MANIFEST}: {e}"))
+    String::from_utf8(bytes).map_err(|e| format!("{name}: {e}"))
+}
+
+pub(crate) fn read_manifest_text(reader: impl Read) -> Result<String, String> {
+    read_bounded_text(reader, MANIFEST, MAX_MANIFEST)
 }
 
 impl Manifest {
     /// Reads and parses `horizon-mod.toml` from `path` under the [`MAX_MANIFEST`] boundary.
     pub fn read_file(path: &Path) -> Result<Self, String> {
+        Self::read_file_with(path, Rules::Current)
+    }
+
+    /// Reads a bounded manifest from `path` using the rules appropriate to its build.
+    pub fn read_file_with(path: &Path, rules: Rules) -> Result<Self, String> {
         let file = horizon_os::fs::File::open(path).map_err(|e| format!("{MANIFEST}: {e}"))?;
         let text = read_manifest_text(file)?;
-        Self::parse(&text)
+        Self::parse_with(&text, rules)
     }
 
     /// Why this mod is tied to one exact build (a non-fingerprintable `[native.*]` table such as
@@ -911,6 +921,32 @@ impl Package {
         Ok(bytes)
     }
 
+    /// The API's calls this package's `uses.json` lists, or `None` when it carries
+    /// no list this build reads.
+    pub fn used_calls(path: &Path) -> Option<UsedCalls> {
+        let mut bytes = Vec::new();
+        if path.fs_is_dir() {
+            horizon_os::fs::File::open(path.join(USES_FILE))
+                .ok()?
+                .take(MAX_USES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+        } else {
+            #[cfg(target_arch = "wasm32")]
+            return None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut zip = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+                zip.by_name(USES_FILE)
+                    .ok()?
+                    .take(MAX_USES + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+            }
+        }
+        Some(mod_surface::uses::UsesTable::read(&bytes).ok()?.calls())
+    }
+
     /// Read a flat `.hmod` or project folder, without executing native code.
     pub fn read(path: &Path) -> Result<Self, String> {
         Self::read_with(path, Rules::Current)
@@ -974,9 +1010,7 @@ impl Package {
             }
             check_folder_file(path, MANIFEST)?;
             has_wasm = horizon_os::fs::symlink_metadata(path.join(WASM)).is_ok();
-            for (name, _) in crate::content::folder_files(path)? {
-                check_folder_file(path, &name)?;
-            }
+            check_folder_contents(path, &crate::content::folder_files(path)?)?;
             read_manifest_text(
                 horizon_os::fs::File::open(path.join(MANIFEST))
                     .map_err(|e| format!("{MANIFEST}: {e}"))?,
@@ -1007,10 +1041,8 @@ impl Package {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("layouts.json: {e}")),
         }
-        if let Some(wasm) = &package.manifest.wasm {
-            let bytes =
-                horizon_os::fs::read(path.join(WASM)).map_err(|e| format!("{WASM}: {e}"))?;
-            wasm.check(&bytes).map_err(|e| e.to_string())?;
+        if package.manifest.wasm.is_some() {
+            package.wasm(path)?;
         }
         Ok(package)
     }
@@ -1266,11 +1298,8 @@ impl Package {
         if let Some(icon) = &self.icon {
             files.insert("icon.png".to_string(), icon.bytes().to_vec());
         }
-        if let Some(wasm) = &self.manifest.wasm {
-            let bytes =
-                horizon_os::fs::read(root.join(WASM)).map_err(|e| format!("{WASM}: {e}"))?;
-            wasm.check(&bytes).map_err(|e| e.to_string())?;
-            files.insert(WASM.to_owned(), bytes);
+        if self.manifest.wasm.is_some() {
+            files.insert(WASM.to_owned(), self.wasm(root)?);
         }
         if source {
             fn walk(
@@ -1320,10 +1349,9 @@ impl Package {
             let (mut source_bytes, mut source_count) = (0, 0);
             walk(root, root, &mut files, &mut source_bytes, &mut source_count)?
         }
-        files.insert(
-            MANIFEST.to_owned(),
-            horizon_os::fs::read(root.join(MANIFEST)).map_err(|e| e.to_string())?,
-        );
+        let file = horizon_os::fs::File::open(root.join(MANIFEST))
+            .map_err(|e| format!("{MANIFEST}: {e}"))?;
+        files.insert(MANIFEST.to_owned(), read_manifest_text(file)?.into_bytes());
         Ok(files)
     }
 
@@ -1509,6 +1537,52 @@ pub(crate) fn check_file<R: Read>(
         return Err(ContentFileError::Executable(name.into()));
     }
     Ok(())
+}
+
+fn check_folder_contents(root: &Path, files: &[(String, u64)]) -> Result<(), String> {
+    // Opening thousands of freshly staged files serially can dominate Play on Windows.
+    if !cfg!(windows) || files.len() < 256 {
+        return files
+            .iter()
+            .try_for_each(|(name, _)| check_folder_file(root, name));
+    }
+    let workers = horizon_os::thread::available_parallelism().map_or(1, usize::from);
+    check_folder_parallel(root, files, workers.min(16).min(files.len() / 128))
+}
+
+fn check_folder_parallel(
+    root: &Path,
+    files: &[(String, u64)],
+    readers: usize,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    // Claim files in walk order. Stop issuing work on refusal, but let in-flight
+    // checks finish: an earlier file can still determine the error we report.
+    let next = AtomicUsize::new(0);
+    let check = || loop {
+        let index = next.fetch_add(1, Relaxed);
+        let (name, _) = files.get(index)?;
+        if let Err(error) = check_folder_file(root, name) {
+            next.store(files.len(), Relaxed);
+            return Some((index, error));
+        }
+    };
+    horizon_os::thread::scope(|scope| {
+        // The caller drains the same queue even if no worker can start.
+        let jobs: Vec<_> = (1..readers)
+            .filter_map(|_| {
+                horizon_os::thread::Builder::new()
+                    .spawn_scoped(scope, check)
+                    .ok()
+            })
+            .collect();
+        check()
+            .into_iter()
+            .chain(jobs.into_iter().filter_map(|job| job.join().unwrap()))
+            .min_by_key(|(index, _)| *index)
+            .map_or(Ok(()), |(_, error)| Err(error))
+    })
 }
 
 /// Refuses the project folder's file `name` unless it is a regular file a package may carry.

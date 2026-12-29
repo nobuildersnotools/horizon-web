@@ -6,9 +6,11 @@ mod index_key;
 mod lifetime;
 #[doc(hidden)]
 pub mod observer;
+mod owner;
 mod query;
 mod resident;
 
+pub use owner::OwnerAttachmentType;
 pub use query::{
     AttachmentBatch, AttachmentIter, AttachmentQuery, AttachmentRowError, AttachmentRowRef,
 };
@@ -173,6 +175,11 @@ pub trait AttachmentHost {
         let _ = holder;
         None
     }
+    /// Resolve a subscribed owner on a live server. Detached maps and local client
+    /// writes have no listener. Never call mod code while storage is borrowed.
+    fn attachment_listener(&self, _namespace: &str) -> Option<&'static str> {
+        None
+    }
 }
 
 /// A value of a mod's own type, as the holder keeps it: shared, so a copy of the holder's map
@@ -260,6 +267,19 @@ pub trait AttachmentStore {
         namespace: &str,
         name: &str,
     ) -> Result<(), AttachmentError>;
+    /// Send the value under `namespace:name`, now and on every later change, to the holder
+    /// player's own client and to nobody else ([`OwnerAttachmentType`]). A value that is
+    /// already the owner's is sent again only if `resend`. A store without sync sends nothing.
+    fn sync_to_owner(
+        &mut self,
+        holder: Holder,
+        namespace: &str,
+        name: &str,
+        resend: bool,
+    ) -> Result<(), AttachmentError> {
+        let _ = (holder, namespace, name, resend);
+        Ok(())
+    }
     /// Whether `holder` is lent read-only: reads succeed without caching decoded values, while
     /// writes refuse with [`AttachmentError::ReadOnlyHolder`].
     fn read_only(&mut self, holder: Holder) -> bool {
@@ -336,17 +356,26 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
         if matches!(holder, Holder::OriginalPlayer(_)) {
             return Err(AttachmentError::MissingHolder);
         }
+        let listener = match write {
+            AttachmentWrite::Decoded => None,
+            _ => self.attachment_listener(namespace),
+        };
+        let map = self.attachments(holder, AttachmentAccess::Store)?;
         Attachments::store(
-            self.attachments(holder, AttachmentAccess::Store)?,
+            map,
             namespace,
             name,
             Decoded {
                 value,
                 encoded,
                 policy,
+                owner_sync: false,
             },
             write,
         );
+        if let Some(owner) = listener {
+            map.queue_notice(owner, namespace, name);
+        }
         Ok(())
     }
     fn discard(
@@ -362,12 +391,14 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
         if matches!(holder, Holder::OriginalPlayer(_)) {
             return Err(AttachmentError::MissingHolder);
         }
-        Attachments::discard(
-            self.attachments(holder, AttachmentAccess::Existing)?,
-            namespace,
-            name,
-            sync,
-        );
+        let listener = self.attachment_listener(namespace);
+        let map = self.attachments(holder, AttachmentAccess::Existing)?;
+        if let Some(owner) = listener
+            && Attachments::holds(map, namespace, name)
+        {
+            map.queue_notice(owner, namespace, name);
+        }
+        Attachments::discard(map, namespace, name, sync);
         Ok(())
     }
     fn queue_sync(
@@ -383,6 +414,27 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
             self.attachments(holder, AttachmentAccess::Existing)?,
             namespace,
             name,
+        );
+        Ok(())
+    }
+    fn sync_to_owner(
+        &mut self,
+        holder: Holder,
+        namespace: &str,
+        name: &str,
+        resend: bool,
+    ) -> Result<(), AttachmentError> {
+        if self.read_only_attachments(holder).is_some() {
+            return Err(AttachmentError::ReadOnlyHolder);
+        }
+        if matches!(holder, Holder::OriginalPlayer(_)) {
+            return Err(AttachmentError::MissingHolder);
+        }
+        Attachments::sync_to_owner(
+            self.attachments(holder, AttachmentAccess::Existing)?,
+            namespace,
+            name,
+            resend,
         );
         Ok(())
     }
@@ -578,7 +630,12 @@ struct Decoded {
     value: AttachmentValue,
     encoded: Option<Compound>,
     policy: AttachmentPolicy,
+    /// Synced to the holder player's own client only; never set beside `policy.sync`.
+    owner_sync: bool,
 }
+
+/// The saved flag of an owner-only value. Beside `sync`, it keeps the value from the others.
+const OWNER_SYNC: &str = "owner_sync";
 
 /// The saved form of a decoded value: its encoding and the policies it was
 /// declared with. `None` when the type has no codec.
@@ -591,6 +648,9 @@ fn envelope(value: &Decoded) -> Option<Compound> {
         }
         if value.policy.sync {
             envelope.insert("sync".into(), Tag::Byte(1));
+        }
+        if value.owner_sync {
+            envelope.insert(OWNER_SYNC.into(), Tag::Byte(1));
         }
         envelope
     })
@@ -698,8 +758,37 @@ impl AttachmentEntry {
     }
     fn is_synced(&self) -> bool {
         match &self.state {
-            Entry::Raw { saved, .. } => matches!(saved.get(&"sync".into()), Some(Tag::Byte(1))),
+            Entry::Raw { saved, .. } => {
+                matches!(saved.get(&"sync".into()), Some(Tag::Byte(1))) && !self.is_owner_synced()
+            }
             Entry::Decoded(value) => value.policy.sync,
+        }
+    }
+    fn is_owner_synced(&self) -> bool {
+        match &self.state {
+            Entry::Raw { saved, .. } => matches!(saved.get(&OWNER_SYNC.into()), Some(Tag::Byte(1))),
+            Entry::Decoded(value) => value.owner_sync,
+        }
+    }
+    /// This binding with the same value, synced to its owner only.
+    fn owner_synced(&self) -> Self {
+        match &self.state {
+            Entry::Raw { saved, .. } => {
+                let mut saved = saved.clone();
+                saved.insert(OWNER_SYNC.into(), Tag::Byte(1));
+                Self::raw(saved)
+            }
+            Entry::Decoded(value) => Self {
+                state: Entry::Decoded(Decoded {
+                    value: value.value.clone(),
+                    encoded: value.encoded.clone(),
+                    policy: AttachmentPolicy {
+                        sync: false,
+                        ..value.policy
+                    },
+                    owner_sync: true,
+                }),
+            },
         }
     }
 }
@@ -770,6 +859,10 @@ impl AttachmentRegistration {
     }
 }
 
+// The recipient's mod ID and the two parts of the attachment key. Kept in
+// the map so transaction rollback restores queued notices along with values.
+type Notice = (&'static str, String, String);
+
 /// The data held by one entity, block entity, chunk or level.
 #[derive(Default)]
 // no wire: host-local canonical map and publication authority; only saved values cross the boundary.
@@ -780,6 +873,14 @@ pub struct Attachments {
     raw: Option<Arc<Compound>>,
     // Keys to send to clients at the next flush; never saved.
     pending: BTreeSet<(JavaString, JavaString)>,
+    // The same for the holder player's own client.
+    owner_pending: BTreeSet<(JavaString, JavaString)>,
+    // Only a subscribed write allocates the set.
+    #[expect(
+        clippy::box_collection,
+        reason = "Boxing the optional notice set keeps the cost per idle holder to one pointer"
+    )]
+    notices: Option<Box<BTreeSet<Notice>>>,
     registration: Option<AttachmentRegistration>,
 }
 
@@ -790,6 +891,8 @@ impl Clone for Attachments {
             entries: self.entries.clone(),
             raw: self.raw.clone(),
             pending: self.pending.clone(),
+            owner_pending: self.owner_pending.clone(),
+            notices: self.notices.clone(),
             registration: None,
         }
     }
@@ -815,6 +918,24 @@ impl AttachmentHost for Attachments {
 }
 
 impl Attachments {
+    fn queue_notice(&mut self, owner: &'static str, namespace: &str, name: &str) {
+        self.notices
+            .get_or_insert_default()
+            .insert((owner, namespace.into(), name.into()));
+    }
+
+    /// Server-side notices to deliver once all storage borrows have ended.
+    #[doc(hidden)]
+    pub fn take_notices(&mut self) -> impl Iterator<Item = Notice> + use<> {
+        self.notices.take().into_iter().flat_map(|set| *set)
+    }
+
+    /// Names a client's next replacement snapshot can retire, without decoding values.
+    #[doc(hidden)]
+    pub fn keys(&self) -> impl Iterator<Item = &(JavaString, JavaString)> {
+        self.entries.keys()
+    }
+
     /// Whether stored attachment memberships exist, excluding preserved unknown NBT.
     #[doc(hidden)]
     pub fn has_index_entries(&self) -> bool {
@@ -898,16 +1019,29 @@ impl Attachments {
 
     // All canonical entry mutations publish the same Arc the map keeps. Retain the
     // replaced entry until after publication releases the index lock.
-    fn write_entry(&mut self, key: &index::AttachmentKey, entry: Option<Arc<AttachmentEntry>>) {
-        let previous = match entry {
-            Some(entry) => self.entries.insert(key.clone(), entry),
-            None => self.entries.remove(key),
+    fn write_entry(&mut self, key: index::AttachmentKey, entry: Arc<AttachmentEntry>) {
+        use std::collections::btree_map::Entry;
+        let (slot, previous) = match self.entries.entry(key) {
+            Entry::Occupied(mut slot) => {
+                let previous = slot.insert(entry);
+                (slot, Some(previous))
+            }
+            Entry::Vacant(slot) => (slot.insert_entry(entry), None),
         };
         if let Some(registration) = &self.registration {
             registration.publisher.publish(&[AttachmentChange {
-                key,
-                entry: self.entries.get(key),
+                key: slot.key(),
+                entry: Some(slot.get()),
             }]);
+        }
+        drop(previous);
+    }
+
+    fn remove_entry(&mut self, key: &index::AttachmentKey) {
+        let previous = self.entries.remove(key);
+        if let Some(registration) = &self.registration {
+            let change = AttachmentChange { key, entry: None };
+            registration.publisher.publish(&[change]);
         }
         drop(previous);
     }
@@ -936,8 +1070,8 @@ impl Attachments {
     #[doc(hidden)]
     pub fn read_saved_over(&mut self, raw: Compound) {
         let saved = Self::from_nbt(raw);
-        for (key, entry) in &saved.entries {
-            self.write_entry(key, Some(entry.clone()));
+        for (key, entry) in saved.entries {
+            self.write_entry(key, entry);
         }
         let Some(saved_raw) = saved.raw else {
             return;
@@ -1059,8 +1193,7 @@ impl Attachments {
             _ => Ok(None),
         }
     }
-    fn store(&mut self, namespace: &str, name: &str, value: Decoded, write: AttachmentWrite) {
-        let sync = value.policy.sync;
+    fn store(&mut self, namespace: &str, name: &str, mut value: Decoded, write: AttachmentWrite) {
         // UTF-8 byte length is an upper bound on UTF-16 units. Reserve once
         // instead of repeatedly growing the short key buffers during encoding.
         let [owned_namespace, owned_name] = [namespace, name].map(|text| {
@@ -1073,14 +1206,27 @@ impl Attachments {
             JavaString(units)
         });
         let key = (owned_namespace, owned_name);
+        // An owner-only value stays the owner's, unless a type that syncs to everyone writes
+        // it. Reading it through such a type changes nothing.
+        let owned = self.entries.get(&key).is_some_and(|e| e.is_owner_synced());
+        value.policy.sync &= !(owned && write == AttachmentWrite::Decoded);
+        let sync = value.policy.sync;
+        let owner_sync = owned && !sync;
+        value.owner_sync = owner_sync;
+        let pending =
+            (write != AttachmentWrite::Decoded && (sync || owner_sync)).then(|| key.clone());
         self.write_entry(
-            &key,
-            Some(Arc::new(AttachmentEntry {
+            key,
+            Arc::new(AttachmentEntry {
                 state: Entry::Decoded(value),
-            })),
+            }),
         );
-        if sync && write != AttachmentWrite::Decoded {
-            self.pending.insert(key);
+        if let Some(key) = pending {
+            if sync {
+                self.pending.insert(key);
+            } else {
+                self.owner_pending.insert(key);
+            }
         }
         if write == AttachmentWrite::Set {
             self.remove_saved(namespace, name);
@@ -1088,7 +1234,10 @@ impl Attachments {
     }
     fn discard(&mut self, namespace: &str, name: &str, sync: bool) {
         let key: (JavaString, JavaString) = (namespace.into(), name.into());
-        self.write_entry(&key, None);
+        if self.entries.get(&key).is_some_and(|e| e.is_owner_synced()) {
+            self.owner_pending.insert(key.clone());
+        }
+        self.remove_entry(&key);
         if sync {
             self.pending.insert(key);
         }
@@ -1102,32 +1251,78 @@ impl Attachments {
         }
     }
     fn queue_sync(&mut self, namespace: &str, name: &str) {
-        self.pending.insert((namespace.into(), name.into()));
+        let key = (namespace.into(), name.into());
+        if self.entries.get(&key).is_some_and(|e| e.is_owner_synced()) {
+            self.owner_pending.insert(key);
+        } else {
+            self.pending.insert(key);
+        }
     }
-    /// The changes to send to clients since the last call: the current value
-    /// of each queued key, or `None` for one that is gone.
+    fn sync_to_owner(&mut self, namespace: &str, name: &str, resend: bool) {
+        // Every owner-only read asks: look the key up without building it.
+        let marked = self
+            .entries
+            .get(&(namespace, name) as &dyn AttachmentKeyView)
+            .filter(|entry| !entry.is_owner_synced())
+            .map(|entry| (entry.is_synced(), Arc::new(entry.owner_synced())));
+        if marked.is_none() && !resend {
+            return;
+        }
+        let key: (JavaString, JavaString) = (namespace.into(), name.into());
+        if let Some((was_synced, entry)) = marked {
+            if was_synced {
+                // The others drop the value they were sent.
+                self.pending.insert(key.clone());
+            }
+            self.write_entry(key.clone(), entry);
+        }
+        self.owner_pending.insert(key);
+    }
+    /// The changes to send to every client that sees the holder since the last call: the
+    /// current value of each queued key, or `None` for one that is gone or is its owner's only.
     pub fn take_sync_changes(&mut self) -> Vec<AttachmentSync> {
-        std::mem::take(&mut self.pending)
+        let pending = std::mem::take(&mut self.pending);
+        self.changes(pending, |entry| !entry.is_owner_synced())
+    }
+    /// The same for the holder player's own client only, sent after those.
+    pub fn take_owner_sync_changes(&mut self) -> Vec<AttachmentSync> {
+        let pending = std::mem::take(&mut self.owner_pending);
+        self.changes(pending, |_| true)
+    }
+    fn changes(
+        &self,
+        pending: BTreeSet<(JavaString, JavaString)>,
+        sent: impl Fn(&AttachmentEntry) -> bool,
+    ) -> Vec<AttachmentSync> {
+        pending
             .into_iter()
-            .map(|(namespace, name)| {
+            .map(|key| {
                 let value = self
                     .entries
-                    .get(&(namespace.clone(), name.clone()))
+                    .get(&key)
+                    .filter(|entry| sent(entry))
                     .and_then(|entry| entry.synced_value())
                     .cloned();
                 AttachmentSync {
-                    namespace,
-                    name,
+                    namespace: key.0,
+                    name: key.1,
                     value,
                 }
             })
             .collect()
     }
-    /// Every synced value, for a client that starts seeing the holder.
+    /// Every value synced to all, for a client that starts seeing the holder.
     pub fn synced(&self) -> Vec<AttachmentSync> {
+        self.values(AttachmentEntry::is_synced)
+    }
+    /// Every value synced to the holder player's own client only.
+    pub fn owner_synced(&self) -> Vec<AttachmentSync> {
+        self.values(AttachmentEntry::is_owner_synced)
+    }
+    fn values(&self, sent: impl Fn(&AttachmentEntry) -> bool) -> Vec<AttachmentSync> {
         self.entries
             .iter()
-            .filter(|(_, entry)| entry.is_synced())
+            .filter(|(_, entry)| sent(entry))
             .filter_map(|((namespace, name), entry)| {
                 Some(AttachmentSync {
                     namespace: namespace.clone(),
@@ -1144,7 +1339,10 @@ impl Attachments {
             let raw = [("value".into(), Tag::Compound(value))].into();
             Arc::new(AttachmentEntry::raw(raw))
         });
-        self.write_entry(&key, entry);
+        match entry {
+            Some(entry) => self.write_entry(key, entry),
+            None => self.remove_entry(&key),
+        }
     }
 }
 

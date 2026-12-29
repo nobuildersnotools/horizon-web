@@ -20,6 +20,10 @@ log = "0.4"
 bytemuck = { version = "1.24", features = ["derive"] }
 glam = "0.30"
 
+# The browser's threads, whose clock std lacks (not a mod's own wasm module).
+[target.'cfg(all(target_arch = "wasm32", target_feature = "atomics"))'.dependencies]
+horizon-os = { path = "../horizon-os" }
+
 [build-dependencies]
 horizon-mod-api-gen = { path = "../horizon-mod-api-gen" }
 

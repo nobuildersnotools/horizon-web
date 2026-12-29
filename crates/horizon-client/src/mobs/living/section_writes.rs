@@ -83,8 +83,7 @@ pub fn record_with(id: u32, join: JoinSeq, from: Vec3, to: Vec3, observer: Optio
         let mut state = state.borrow_mut();
         if state.enabled {
             if let Some(observer) = observer.as_ref() {
-                observer
-                    .lock()
+                horizon_os::sync::lock(observer)
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .position_written(id, from, to);
             }

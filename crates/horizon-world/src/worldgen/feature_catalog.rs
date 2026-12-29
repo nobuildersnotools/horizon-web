@@ -218,9 +218,7 @@ impl FeatureCatalog {
             )));
         }
         let cached = {
-            let cache = self
-                .expanded
-                .lock()
+            let cache = horizon_os::sync::lock(&self.expanded)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             cache.entries.get(&key).cloned()
         };
@@ -245,8 +243,7 @@ impl FeatureCatalog {
         work.active.pop();
         if let Ok(json) = &result {
             let entry = (json.clone(), before - work.remaining, height);
-            self.expanded
-                .lock()
+            horizon_os::sync::lock(&self.expanded)
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(key, entry);
         }

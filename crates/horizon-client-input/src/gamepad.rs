@@ -35,9 +35,16 @@ pub enum Button {
     DPadDown,
     DPadLeft,
     DPadRight,
+    L4,
+    L5,
+    R4,
+    R5,
+    C,
+    GL,
+    GR,
 }
 impl Button {
-    pub const ALL: [Button; 16] = [
+    pub const ALL: [Button; 23] = [
         Button::South,
         Button::East,
         Button::West,
@@ -54,6 +61,13 @@ impl Button {
         Button::DPadDown,
         Button::DPadLeft,
         Button::DPadRight,
+        Button::L4,
+        Button::L5,
+        Button::R4,
+        Button::R5,
+        Button::C,
+        Button::GL,
+        Button::GR,
     ];
     /// The name in `horizon-controller.txt` and `horizon-ctl pad`.
     pub fn name(self) -> &'static str {
@@ -74,6 +88,13 @@ impl Button {
             Button::DPadDown => "down",
             Button::DPadLeft => "left",
             Button::DPadRight => "right",
+            Button::L4 => "l4",
+            Button::L5 => "l5",
+            Button::R4 => "r4",
+            Button::R5 => "r5",
+            Button::C => "c",
+            Button::GL => "gl",
+            Button::GR => "gr",
         }
     }
     pub fn parse(name: &str) -> Option<Self> {
@@ -375,6 +396,7 @@ pub const HOTBAR_NEXT: &str = "pad.hotbarNext";
 pub const RADIAL: &str = "pad.radial";
 
 pub mod fallback;
+pub mod platform;
 mod radial_file;
 pub mod store;
 pub use radial_file::{RadialMode, RadialStick, opener_refused};
@@ -629,6 +651,7 @@ pub enum GlyphStyle {
     Xbox,
     PlayStation,
     Nintendo,
+    Steam,
 }
 impl GlyphStyle {
     pub fn name(self) -> &'static str {
@@ -637,6 +660,7 @@ impl GlyphStyle {
             GlyphStyle::Xbox => "xbox",
             GlyphStyle::PlayStation => "playstation",
             GlyphStyle::Nintendo => "nintendo",
+            GlyphStyle::Steam => "steam",
         }
     }
     pub fn parse(name: &str) -> Self {
@@ -644,6 +668,7 @@ impl GlyphStyle {
             "xbox" => GlyphStyle::Xbox,
             "playstation" => GlyphStyle::PlayStation,
             "nintendo" => GlyphStyle::Nintendo,
+            "steam" => GlyphStyle::Steam,
             _ => GlyphStyle::Auto,
         }
     }
@@ -657,17 +682,20 @@ impl GlyphStyle {
             chosen => chosen,
         }
     }
-    pub const ALL: [GlyphStyle; 4] = [
+    pub const ALL: [GlyphStyle; 5] = [
         GlyphStyle::Auto,
         GlyphStyle::Xbox,
         GlyphStyle::PlayStation,
         GlyphStyle::Nintendo,
+        GlyphStyle::Steam,
     ];
     /// The style for a pad by its USB ids: Sony's and Nintendo's own, and a few officially licensed
-    /// third-party pads made for their consoles. Microsoft, Valve's Steam Deck and Steam Input's
-    /// virtual pad, and everything else look like Xbox.
+    /// third-party pads made for their consoles, and Valve's own hardware. Microsoft, Steam Input's
+    /// virtual pad (which stands in for any controller), and everything else look like Xbox.
     pub fn of_device(vendor: Option<u16>, product: Option<u16>) -> Self {
         match (vendor, product) {
+            // 0x11ff is Steam Input's virtual pad.
+            (Some(0x28de), product) if product != Some(0x11ff) => GlyphStyle::Steam,
             (Some(0x054c), _) => GlyphStyle::PlayStation,
             (Some(0x057e), _) => GlyphStyle::Nintendo,
             // HORIPAD 4 FPS and FPS Plus; Razer Raiju; Nacon Revolution Pro.
@@ -777,6 +805,8 @@ pub struct PadSettings {
     pub vibration: bool,
     /// The pad keeps driving the game while its window has no focus.
     pub play_in_background: bool,
+    /// Keep a held controller input while the keyboard or mouse is used in play.
+    pub mixed_input: bool,
     /// A DualSense's triggers push back (Horizon's; docs/controllers.md).
     pub adaptive_triggers: bool,
     /// An Xbox One pad's impulse triggers buzz with the handles (docs/controllers.md).
@@ -846,6 +876,7 @@ impl Default for PadSettings {
             enabled: true,
             vibration: true,
             play_in_background: false,
+            mixed_input: false,
             adaptive_triggers: true,
             impulse_triggers: true,
             block_vibration: true,
@@ -922,6 +953,7 @@ impl PadSettings {
                 "enabled" => s.enabled = flag(s.enabled),
                 "vibration" => s.vibration = flag(s.vibration),
                 "playInBackground" => s.play_in_background = flag(s.play_in_background),
+                "mixedInput" => s.mixed_input = flag(s.mixed_input),
                 "adaptiveTriggers" => s.adaptive_triggers = flag(s.adaptive_triggers),
                 "impulseTriggers" => s.impulse_triggers = flag(s.impulse_triggers),
                 "blockVibration" => s.block_vibration = flag(s.block_vibration),
@@ -1088,8 +1120,9 @@ impl PadSettings {
             ));
         }
         text.push_str(&format!(
-            "playInBackground:{}\n",
-            bool_text(self.play_in_background)
+            "playInBackground:{}\nmixedInput:{}\n",
+            bool_text(self.play_in_background),
+            bool_text(self.mixed_input)
         ));
         text.push_str(&format!(
             "radialMode:{}\nradialStick:{}\n",

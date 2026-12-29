@@ -1,6 +1,8 @@
 //! Horizon native client: resources, world streaming, rendering and the
 //! bindings between the validated simulation pieces and the game loop.
 #![forbid(unsafe_code)]
+// The browser's nightly warns of what a shorter limit leaves unchecked.
+#![cfg_attr(target_arch = "wasm32", recursion_limit = "256")]
 extern crate self as horizon_client;
 // The browser's stand-in for ureq: the same calls, every request failing as if offline.
 #[cfg(target_arch = "wasm32")]
@@ -45,25 +47,31 @@ mod test_cwd_isolation {
         );
     }
 }
+pub use horizon_client_debug::{
+    debug_chart, debug_entries, debug_keys, debug_layout, debug_overlay, debug_subscriber,
+    debug_widgets,
+};
+pub use horizon_client_perf::{client_perf, perf_net, perf_overlay, profiler_chart, server_perf};
 pub use horizon_client_render::{
     assets, atlas_sources, audio, auth, autotune, ban_notice, bidi, biome, block_edit,
     block_entities, block_entity_anim, block_entity_render, block_sprites, block_states,
     border_render, breaking, brewing, camera, chat, chunk, chunk_map, cit, cit_armor, cit_assets,
     cit_glint, client_resources, clouds, collisions, command_block, containers, controller_ui,
-    crash, custom_sky, datapack, dynamic_light, dynamic_resolution, effects, environment, extras,
-    fast_hash, fluid_models, fluid_render, fog, font, gfx, graphics, graphics_style, graphics_ui,
-    hdr_calibration, hud, hud_kit, hud_layout, hud_overlays, inventory_effects, java_text,
-    jigsaw_block, json_folder, level_loading, light, lod, logging, mark_sprite, menu_blur,
-    menu_style, mesher, minimap, mipmap, mod_browser, mod_chunk_tickets, mod_list, mod_pipelines,
-    model_library, models, mods_screen, monitor, multiline_edit, native_emissive, options_file,
-    options_fixes, options_ui, overlay, pack_browser, pack_hooks, pack_palette, pack_screen, packs,
-    pad_cursor, pad_glyph, par, particles, poi_sections, polytone_post, post_chain, potent_sulfur,
-    preedit, providers, pvp, pvp_hud, random_source, report, resource_source, screen_draw,
-    screen_effects, sculk, section_mask, server_terrain, settings, shader_options,
-    shader_pack_list, signs, skins, social, sound_engine, sound_events, sound_preview, spans,
-    split_layout, split_map, split_profiles, sprites, spyglass_polar_look, streaming,
-    structure_block, tab_list, terrain_model, terrain_tiers, test_block, test_instance_block,
-    testgen, title_edition, trims, ui, vault, weather, widgets, world, worldborder, zip,
+    crash, custom_sky, datapack, distant_decorations, dynamic_light, dynamic_resolution, effects,
+    environment, extras, fast_hash, fluid_models, fluid_render, fog, font, gfx, ghost_blocks,
+    graphics, graphics_style, graphics_ui, hdr_calibration, hud, hud_kit, hud_layout, hud_overlays,
+    inventory_effects, java_text, jigsaw_block, json_folder, level_loading, light, lod, logging,
+    mark_sprite, menu_blur, menu_style, mesher, minimap, mipmap, mod_browser, mod_chunk_tickets,
+    mod_list, mod_pipelines, model_library, models, mods_screen, monitor, multiline_edit,
+    native_emissive, options_file, options_fixes, options_ui, overlay, pack_browser, pack_hooks,
+    pack_palette, pack_screen, packs, pad_cursor, pad_glyph, par, particles, poi_sections,
+    polytone_post, post_chain, potent_sulfur, preedit, providers, pvp, pvp_hud, random_source,
+    report, resource_source, screen_draw, screen_effects, sculk, section_mask, server_terrain,
+    settings, shader_options, shader_pack_list, signs, skins, social, sound_engine, sound_events,
+    sound_preview, spans, split_layout, split_map, split_profiles, sprites, spyglass_polar_look,
+    streaming, structure_block, tab_list, terrain_model, terrain_tiers, test_block,
+    test_instance_block, testgen, title_edition, trims, ui, vault, weather, widgets, world,
+    worldborder, zip,
 };
 pub mod attack_strength;
 pub mod attribute_updates;
@@ -79,7 +87,8 @@ pub mod breathing;
 pub mod build_mismatch;
 pub mod cauldron;
 pub mod chunk_io;
-pub mod client_perf;
+pub mod chunk_ref_net;
+pub mod chunk_store;
 pub mod clock;
 pub mod command_storage;
 pub mod confirm_screen;
@@ -92,11 +101,6 @@ pub mod cushion;
 pub mod data_cmd;
 pub mod data_maps_net;
 pub mod datapack_net;
-pub mod debug_chart;
-pub mod debug_entries;
-pub mod debug_keys;
-pub mod debug_overlay;
-pub mod debug_subscriber;
 pub mod debugworld;
 pub mod desktop;
 pub mod dialog;
@@ -164,8 +168,6 @@ pub mod offline_name;
 pub mod old_world;
 pub mod osk;
 pub mod patrol;
-pub mod perf_net;
-pub mod perf_overlay;
 pub mod pick_item;
 pub mod player_sync;
 pub mod portal_sections;
@@ -200,7 +202,6 @@ pub mod world_geometry;
 pub use horizon_server_files as server;
 pub mod controller_notice;
 pub mod server_packs;
-pub mod server_perf;
 pub mod shadows;
 pub mod spawn_chunk_order;
 pub mod spear;

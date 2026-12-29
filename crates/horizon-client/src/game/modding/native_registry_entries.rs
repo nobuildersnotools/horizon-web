@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 enum LocalRegistry<'a> {
     Enchantments(&'a horizon_client::enchant::Enchantments),
-    Advancements(&'a horizon_client::advancements::Tree),
+    Advancements(Arc<horizon_client::advancements::Tree>),
     Rules(&'a horizon_client::gamerules::RuleRegistry),
     Json(&'a BTreeMap<String, serde_json::Value>),
     HashJson(&'a std::collections::HashMap<String, serde_json::Value>),
@@ -77,7 +77,7 @@ impl Game<'_> {
             "minecraft:enchantment" => {
                 LocalRegistry::Enchantments(self.active_enchantment_definitions())
             }
-            "minecraft:advancement" => LocalRegistry::Advancements(&self.adv.tree),
+            "minecraft:advancement" => LocalRegistry::Advancements(self.loaded_advancement_tree()),
             "minecraft:game_rule" => LocalRegistry::Rules(&self.level.rule_registry),
             "minecraft:predicate" => LocalRegistry::Json(&self.fns.store.predicates),
             "minecraft:item_modifier" => LocalRegistry::Json(&self.fns.store.item_modifiers),
@@ -174,6 +174,9 @@ impl Game<'_> {
                 .iter()
                 .any(|entry| entry == id);
         }
+        if let Some(found) = mod_api::__private::mod_registry_contains(registry, id) {
+            return found;
+        }
         if self
             .registry_datapacks(registry)
             .is_some_and(|set| set.contains_entry(registry, id))
@@ -237,6 +240,9 @@ impl Game<'_> {
         }
         if self.remote.is_none() {
             self.native_lifecycle.epoch()?;
+            if let Some(entries) = mod_api::__private::mod_registry_entries(&registry) {
+                return Some(entries);
+            }
         }
         if super::native_holder_set_kinds::is_holder_set_types_registry(&registry) {
             let ids = super::native_holder_set_kinds::registered_ids();

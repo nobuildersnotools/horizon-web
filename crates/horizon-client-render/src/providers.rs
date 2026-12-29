@@ -5,11 +5,11 @@ use horizon_os::fs;
 use horizon_os::fs::PathExt;
 use horizon_world::loot::PackOverlay;
 use serde_json::Value;
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 /// Evaluator for `context_int_provider` / `context_float_provider` values.
 pub struct Providers {
-    ints: HashMap<String, Value>,
+    ints: Arc<HashMap<String, Value>>,
     floats: HashMap<String, Value>,
 }
 fn load_dir(
@@ -82,7 +82,14 @@ impl Providers {
         }
         apply_overlay("context_int_provider", overlay, &mut ints);
         apply_overlay("context_float_provider", overlay, &mut floats);
-        Self { ints, floats }
+        Self {
+            ints: Arc::new(ints),
+            floats,
+        }
+    }
+    /// The int providers by id, shared with a loot roll's `time_check`.
+    pub fn shared_ints(&self) -> Arc<HashMap<String, Value>> {
+        self.ints.clone()
     }
     /// The accepted definitions used by provider evaluation, never a resource-file inventory.
     pub fn registry(&self, registry: &str) -> Option<&HashMap<String, Value>> {
@@ -221,7 +228,7 @@ impl Providers {
     #[cfg(test)]
     pub fn empty() -> Self {
         Self {
-            ints: HashMap::new(),
+            ints: Arc::default(),
             floats: HashMap::new(),
         }
     }
@@ -290,6 +297,22 @@ pub fn cooking_fuel(items: &Items, stack: &ItemStack) -> Option<(Value, FuelSpee
         .map(|(burn, speed)| (burn, FuelSpeed::Provider(speed)))
 }
 
+/// `ItemStack.get(COMPOSTABLE)`: the stack's `compostable.layers` provider,
+/// respecting component patches before falling back to the item's default.
+pub fn compostable_layers(items: &Items, stack: &ItemStack) -> Option<Value> {
+    if let Some(data) = stack.data() {
+        if data.other("!minecraft:compostable").is_some() {
+            return None;
+        }
+        if let Some(own) = data.other("minecraft:compostable") {
+            let layers = own.get("layers")?;
+            let resolved = horizon_items::properties::resolvable::int(layers)?;
+            return horizon_core::json_nbt::tag_to_json(&resolved.to_tag()).ok();
+        }
+    }
+    items.get(&stack.item).and_then(|i| i.compostable.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,7 +348,8 @@ mod tests {
             ints: HashMap::from([
                 ("test:layers/one".to_owned(), constant),
                 ("test:layers/add_one".to_owned(), add_one),
-            ]),
+            ])
+            .into(),
             floats: HashMap::new(),
         };
         assert_eq!(named.layer_chance(&json!("test:layers/one")), 1.0);
@@ -568,6 +592,74 @@ mod tests {
     }
 
     #[test]
+    fn stack_compostable_governs_layers_before_the_item_default() {
+        use horizon_core::nbt::Tag;
+        let mut items = Items::empty();
+        std::sync::Arc::make_mut(&mut items.items).insert(
+            "minecraft:wheat_seeds".into(),
+            crate::items::ItemInfo {
+                compostable: Some(json!("minecraft:compostable/medium")),
+                ..Default::default()
+            },
+        );
+        let stack_with = |id: &str, layers: Tag| {
+            let mut stack = ItemStack::new(id, 1);
+            stack.data_mut().set_loot_component(
+                "minecraft:compostable",
+                &Some(Tag::compound([("layers", layers)])),
+            );
+            stack
+        };
+
+        // No patch: the item's default `compostable` layers provider applies.
+        assert_eq!(
+            compostable_layers(&items, &ItemStack::new("minecraft:wheat_seeds", 1)),
+            Some(json!("minecraft:compostable/medium"))
+        );
+        assert_eq!(
+            compostable_layers(&items, &ItemStack::new("minecraft:stick", 1)),
+            None
+        );
+
+        // `[!compostable]` removes the component even on a compostable item.
+        let mut removed = ItemStack::new("minecraft:wheat_seeds", 1);
+        removed.data_mut().set_other(
+            "!minecraft:compostable",
+            Some(Tag::Compound(Default::default())),
+        );
+        assert_eq!(compostable_layers(&items, &removed), None);
+
+        // `stick[compostable={layers:3}]` adds a non-compostable item at 3 layers.
+        assert_eq!(
+            compostable_layers(&items, &stack_with("minecraft:stick", Tag::Int(3))),
+            Some(json!(3))
+        );
+        // An override replaces the item's default (both a constant and a named provider).
+        assert_eq!(
+            compostable_layers(&items, &stack_with("minecraft:wheat_seeds", Tag::Byte(0))),
+            Some(json!(0))
+        );
+        assert_eq!(
+            compostable_layers(
+                &items,
+                &stack_with(
+                    "minecraft:wheat_seeds",
+                    Tag::String("minecraft:compostable/always_add_one".into()),
+                ),
+            ),
+            Some(json!("minecraft:compostable/always_add_one"))
+        );
+
+        // A malformed stack `compostable` value is not compostable, not the item default.
+        let mut malformed = ItemStack::new("minecraft:wheat_seeds", 1);
+        malformed.data_mut().set_loot_component(
+            "minecraft:compostable",
+            &Some(Tag::compound([("other", Tag::Int(1))])),
+        );
+        assert_eq!(compostable_layers(&items, &malformed), None);
+    }
+
+    #[test]
     fn stack_cooking_fuel_governs_burn_time_and_speed() {
         use horizon_core::nbt::Tag;
         let mut items = Items::empty();
@@ -579,7 +671,7 @@ mod tests {
             },
         );
         let providers = Providers {
-            ints: HashMap::from([("test:burn".to_owned(), json!(42))]),
+            ints: HashMap::from([("test:burn".to_owned(), json!(42))]).into(),
             floats: HashMap::from([("test:speed".to_owned(), json!(2.5))]),
         };
         let patched = |id: &str, burn: Tag, speed: Tag| {

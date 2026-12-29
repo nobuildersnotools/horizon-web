@@ -58,9 +58,7 @@ impl SeededContext {
                 &mut LegacyRandom::new(self.seed.wrapping_add(offset)),
             )?));
         }
-        let mut instances = self
-            .instances
-            .lock()
+        let mut instances = horizon_os::sync::lock(&self.instances)
             .map_err(|_| CompileError::PoisonedNoiseCache)?;
         if let Some(noise) = instances.get(&id) {
             return Ok(noise.clone());

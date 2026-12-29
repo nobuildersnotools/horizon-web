@@ -170,7 +170,12 @@ impl Game<'_> {
     /// A position with no loaded block entity, including a chunk that is not loaded, reads None.
     pub(super) fn block_entity_data_at(&self, pos: [i32; 3]) -> Option<Compound> {
         let [x, y, z] = pos;
-        let block = &self.pack.assets.registry.state(self.world.block(x, y, z))?.name;
+        let block = &self
+            .pack
+            .assets
+            .registry
+            .state(self.world.block(x, y, z))?
+            .name;
         block_entity_data_at(&self.world, block, pos)
     }
 
@@ -289,6 +294,16 @@ impl Game<'_> {
             }
         }
         self.journal_block_entity(key);
+        // A mod's block entity loaded with a lock has it among its own fields too, and they are
+        // saved as they are: a lock taken off here would come back with the next load.
+        if let Some(BlockEntity::Mod(entity)) = self.world.block_entities.get_mut(&key)
+            && matches!(entity.nbt.get(&"lock".into()), Some(Tag::Compound(_)))
+        {
+            match tag.get(&"lock".into()) {
+                Some(new) => entity.nbt.insert("lock".into(), new.clone()),
+                None => entity.nbt.remove(&"lock".into()),
+            };
+        }
         self.world.set_block_lock(key, &Tag::Compound(tag));
         self.block_entity_updated(key);
         self.container_changed(key);
@@ -795,11 +810,7 @@ fn mod_item_slots(
     Ok(slots)
 }
 
-pub(super) fn block_entity_data_at(
-    world: &World,
-    block: &str,
-    pos: [i32; 3],
-) -> Option<Compound> {
+pub(super) fn block_entity_data_at(world: &World, block: &str, pos: [i32; 3]) -> Option<Compound> {
     let entity = loaded_block_entity(world, pos)?;
     save_without_metadata(world, (pos[0], pos[1], pos[2]), entity, block)
 }
@@ -830,9 +841,8 @@ fn menu_holds(menu: &Menu, key: (i32, i32, i32)) -> bool {
 fn warn_once_out_of_reach(block: Option<&str>) {
     static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let block = block.unwrap_or("?");
-    let mut warned = WARNED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut warned =
+        horizon_os::sync::lock(&WARNED).unwrap_or_else(std::sync::PoisonError::into_inner);
     if !warned.iter().any(|b| b == block) {
         warned.push(block.to_owned());
         log::warn!(

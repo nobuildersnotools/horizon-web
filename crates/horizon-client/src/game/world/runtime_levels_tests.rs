@@ -542,7 +542,7 @@ fn failed_construction_rolls_back_every_published_table() {
         assert!(
             !game
                 .level_shapes
-                .extra
+                .extra()
                 .iter()
                 .any(|level| level.id == "rollback:a")
         );
@@ -1310,16 +1310,16 @@ fn a_level_the_player_left_in_single_player_still_unloads_and_deletes() {
     });
 }
 
-/// Opening and unloading one id again and again, with a new seed each time, leaks its names,
-/// facts and level table once: every later open hands the game the same copies, and the level
-/// reads the seed of the open it is in (arismoko/horizon#4019).
+/// Opening and unloading one id again and again reuses its names and facts and the recent
+/// shape table, but reads the seed of the current open (arismoko/horizon#4019).
 #[test]
 #[ignore = "daily"]
-fn reopening_one_id_with_any_seed_reuses_the_metadata_its_first_open_leaked() {
+fn reopening_one_id_with_any_seed_reuses_its_recent_layout_and_static_metadata() {
     with_opener("cycle", "cycle:a", flat(), |game, seen| {
         let _facts_lock = crate::game::world_loading::dimension_facts_test_lock();
         seen.mode.store(IDLE, Ordering::SeqCst);
         let key = horizon_core::LevelKey::parse("cycle:a").unwrap();
+        let mut first_layout = None;
         let mut first = None;
         for seed in [1, 2, 3, i64::MIN, i64::MAX] {
             let level = RuntimeLevel::new("minecraft:overworld", RuntimeGenerator::Flat, seed);
@@ -1333,11 +1333,12 @@ fn reopening_one_id_with_any_seed_reuses_the_metadata_its_first_open_leaked() {
                 game.levels.runtime.seeds().get("cycle:a").copied(),
                 Some(seed)
             );
-            let table = game.level_shapes.extra;
+            let reader = first_layout.get_or_insert_with(|| game.level_shapes.clone());
+            let table = game.level_shapes.extra();
+            assert!(std::ptr::eq(reader.extra(), table));
             let level = table.iter().find(|level| level.id == "cycle:a").unwrap();
             let facts = horizon_world::dimension_type::DimensionFacts::of_level(key);
             let leaked = (
-                table.as_ptr(),
                 level.id.as_ptr(),
                 level.dimension_type.as_ptr(),
                 std::ptr::from_ref(facts),
@@ -1346,6 +1347,8 @@ fn reopening_one_id_with_any_seed_reuses_the_metadata_its_first_open_leaked() {
             unload_as(game, "cycle", "cycle:a").unwrap();
             game.apply_runtime_levels();
             assert!(!game.runtime_level_is_open("cycle:a"));
+            assert!(!game.level_shapes.has("cycle:a"));
+            assert!(reader.has("cycle:a"));
             assert_eq!(game.levels.runtime.seeds().get("cycle:a").copied(), None);
         }
     });
@@ -1418,6 +1421,8 @@ fn a_world_level_unload_is_refused_until_the_mod_can_hold_the_place_and_nobody_i
 #[ignore = "daily"]
 fn a_world_level_unload_saves_closes_and_reopens_the_vanilla_level() {
     with_opener("uwl2", "uwl2:hold", flat(), |game, seen| {
+        // The world opened in the Overworld: only a level whose open was heard is closed to the mods.
+        game.native_world_opened(super::Dim::Overworld);
         tick_post(game);
         game.apply_runtime_levels();
         let hold = super::Dim::extra("uwl2:hold").unwrap();
@@ -1595,4 +1600,99 @@ fn a_reset_regenerates_the_vanilla_levels_from_the_new_seed_and_keeps_the_world_
         }
         assert!(game.level.world_spawn.is_some());
     });
+}
+
+/// A reset refused because a vanilla level's save is still in use leaves the old seed in force, on disk too, and is
+/// refused again for as long as that save is open: the level it had dropped is not there to say so any more.
+#[test]
+#[ignore = "daily"]
+fn a_native_reset_refused_for_a_save_in_use_is_refused_until_it_closes() {
+    with_opener("rst5", "rst5:hold", flat(), |game, seen| {
+        tick_post(game);
+        game.apply_runtime_levels();
+        let hold = super::Dim::extra("rst5:hold").unwrap();
+        game.level.seed = 7;
+        game.player = None;
+        game.enter_level(super::Dim::Nether).unwrap();
+        let reader = Arc::clone(&game.save);
+        game.enter_level(hold).unwrap();
+        write_file(&game.world_root.join(horizon_client::save::NATIVE_LEVEL));
+        let region = game
+            .world_root
+            .join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+        write_file(&region);
+        let seed_on_disk = |game: &super::Game<'_>| {
+            horizon_client::save::read_saved_dat(
+                &game
+                    .world_root
+                    .join("data/minecraft/world_gen_settings.dat"),
+            )
+            .and_then(|t| t.get("data")?.get("seed").cloned())
+        };
+        for attempt in ["first", "second"] {
+            assert_eq!(game.check_level_reset(Some("rst5"), 99, true), Ok(()));
+            game.apply_runtime_levels();
+            assert!(region.exists(), "{attempt}: the terrain stays");
+            assert_eq!(game.level.seed, 7, "{attempt}");
+            assert_eq!(
+                seed_on_disk(game),
+                Some(horizon_core::nbt::Tag::Long(7)),
+                "{attempt}"
+            );
+        }
+        assert!(seen.resets.lock().unwrap().is_empty());
+        drop(reader);
+        assert_eq!(game.check_level_reset(Some("rst5"), 99, true), Ok(()));
+        game.apply_runtime_levels();
+        assert!(!region.exists(), "the terrain is removed");
+        assert_eq!(seed_on_disk(game), Some(horizon_core::nbt::Tag::Long(99)));
+        assert_eq!(seen.resets.lock().unwrap().len(), 1);
+    });
+}
+
+/// A native world is reset only once nothing holds a vanilla level's save: the far ring that read it for its
+/// players and the generator the server published to its window let go of theirs.
+#[test]
+#[ignore = "daily"]
+fn a_native_reset_is_not_held_up_by_the_far_ring_or_the_published_generator() {
+    for (name, id, far_ring) in [("rst3", "rst3:hold", true), ("rst4", "rst4:hold", false)] {
+        with_opener(name, id, flat(), |game, seen| {
+            tick_post(game);
+            game.apply_runtime_levels();
+            let hold = super::Dim::extra(id).unwrap();
+            // Kept for as long as the server runs, as the window's handle is.
+            let window = (!far_ring).then(|| super::integrated::serve_in_place(game));
+            // This window draws no far terrain: it has answered every eviction already.
+            if let Some(window) = &window {
+                window.ack_lod_eviction(u64::MAX);
+            }
+            let _packets =
+                far_ring.then(|| crate::game::lan::world_spawn_sync_tests::host_for(game));
+            // Nobody is left in a vanilla level.
+            game.player = None;
+            if let Some(host) = game.lan.as_mut() {
+                host.hub.guests = Default::default();
+            }
+            // Opened from the save, so its generator reads it.
+            game.enter_level(super::Dim::Nether).unwrap();
+            if far_ring {
+                let (registry, biomes) = (game.pack.assets.registry, game.res.biomes().clone());
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.far = Some(horizon_client::lan::far::Far::new(24, registry, biomes));
+                hub.far_level(&game.save);
+            } else {
+                game.publish_terrain_for_test();
+            }
+            game.enter_level(hold).unwrap();
+            write_file(&game.world_root.join(horizon_client::save::NATIVE_LEVEL));
+            let region = game
+                .world_root
+                .join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+            write_file(&region);
+            assert_eq!(game.check_level_reset(Some(name), 99, true), Ok(()));
+            game.apply_runtime_levels();
+            assert!(!region.exists(), "{name}: the terrain is removed");
+            assert_eq!(seen.resets.lock().unwrap().len(), 1, "{name}");
+        });
+    }
 }

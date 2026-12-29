@@ -10,6 +10,14 @@ struct RegistryMod;
 #[mod_api::__subscriptions]
 impl Hooks for RegistryMod {
     fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+        let gases = mod_api::ModRegistry::<u32>::new("registry_entry_test:gas");
+        registrar.declare_registry(&gases);
+        registrar
+            .register(&gases, "registry_entry_test:xenon", 54)
+            .unwrap();
+        registrar
+            .register(&gases, "registry_entry_test:argon", 18)
+            .unwrap();
         for (registry, sync) in [
             ("spell", DatapackRegistrySync::Required),
             ("secret", DatapackRegistrySync::ServerOnly),
@@ -49,6 +57,33 @@ fn host<'a>(game: &'a super::Game<'_>) -> &'a dyn mod_api::Host {
 }
 fn id(value: &str) -> mod_api::Identifier {
     mod_api::Identifier::parse(value).unwrap()
+}
+
+/// A dedicated server has no player whose progress loads the tree, so right after the open it
+/// is still being read on its own thread.
+#[test]
+#[ignore = "daily"]
+fn advancement_entries_are_complete_on_a_first_open() {
+    let _publication = horizon_client::datapack_net::isolate_server_publication();
+    let scratch = tempfile::tempdir().unwrap();
+    with_game(|game| {
+        game.options.dedicated = Some(Vec::new());
+        game.load_world(request(scratch.path())).unwrap();
+        let root = id("minecraft:story/root");
+        assert!(
+            host(game)
+                .registry_entries("minecraft:advancement")
+                .unwrap()
+                .contains(&root)
+        );
+        assert!(
+            host(game)
+                .registry_entry("minecraft:advancement", "minecraft:story/root")
+                .is_some()
+        );
+        // The read left the tree for the game to put in place.
+        assert!(game.advancement(&root).is_some());
+    });
 }
 
 #[test]
@@ -194,6 +229,18 @@ fn generic_entries_follow_real_server_tables_and_atomic_reload() {
                 assert_eq!(
                     host(game).registry_entries("registry_entry_test:spell"),
                     Some(vec![id("registry_entry_test:fire")])
+                );
+                assert_eq!(
+                    host(game).registry_entries("registry_entry_test:gas"),
+                    Some(vec![
+                        id("registry_entry_test:xenon"),
+                        id("registry_entry_test:argon")
+                    ])
+                );
+                assert!(
+                    host(game)
+                        .registry_entry("registry_entry_test:gas", "registry_entry_test:argon")
+                        .is_some()
                 );
                 let held = host(game)
                     .registry_entry("registry_entry_test:spell", "registry_entry_test:fire")
@@ -393,6 +440,12 @@ fn generic_client_entries_use_only_builtin_synced_and_negotiated_tables() {
                     host(game).registry_entry("registry_entry_test:secret", "addon:hidden"),
                     None
                 );
+                assert_eq!(host(game).registry_entries("registry_entry_test:gas"), None);
+                assert_eq!(
+                    host(game)
+                        .registry_entry("registry_entry_test:gas", "registry_entry_test:argon"),
+                    None
+                );
                 let mut replacement = game.remote.as_ref().unwrap().registries.as_ref().clone();
                 replacement.registries.remove("minecraft:damage_type");
                 replacement.add_tags(&UpdateTags {
@@ -425,6 +478,19 @@ fn generic_worldgen_entries_use_published_decoded_owner_without_terrain_locator(
     };
     let _publication = horizon_client::datapack_net::isolate_server_publication();
     let scratch = tempfile::tempdir().unwrap();
+    let pack = scratch.path().join("datapacks/entries");
+    write(
+        &pack.join("pack.mcmeta"),
+        r#"{"pack":{"description":"fixture","min_format":94,"max_format":94}}"#,
+    );
+    write(
+        &scratch.path().join("datapacks.json"),
+        r#"{"enabled":["vanilla","file/entries"],"disabled":[]}"#,
+    );
+    write(
+        &pack.join("data/registry_entry_test/worldgen/block_state_provider/world.json"),
+        r#"{"type":"minecraft:simple","state":{"id":"minecraft:stone"}}"#,
+    );
     with_game(|game| {
         game.load_world(request(scratch.path())).unwrap();
         let mut overrides = WorldgenOverrides::default();
@@ -513,10 +579,32 @@ fn generic_worldgen_entries_use_published_decoded_owner_without_terrain_locator(
         game.res.behaviours().set_live_features(features);
         game.end.set_locator(None);
         assert!(game.end.locator().is_none());
+        // A loaded world's own tables answer for the state providers, not the features' owner.
+        const PROVIDERS: &str = "minecraft:worldgen/block_state_provider";
+        let world_providers = |game: &super::Game<'_>| {
+            let entries = host(game).registry_entries(PROVIDERS).unwrap();
+            for name in ["registry_entry_test:world", "minecraft:soil_beneath_tree"] {
+                let entry = host(game)
+                    .registry_entry(PROVIDERS, name)
+                    .unwrap_or_else(|| panic!("{name}: the world loaded it"));
+                assert!(entries.contains(&entry.id), "{name}");
+                assert_eq!(
+                    host(game).registry_entry_in_tag(&entry, "registry_entry_test:missing"),
+                    Some(false)
+                );
+            }
+            for name in [
+                "registry_entry_test:accepted",
+                "registry_entry_test:rejected",
+            ] {
+                assert_eq!(host(game).registry_entry(PROVIDERS, name), None);
+                assert!(!entries.contains(&id(name)), "{name}");
+            }
+        };
+        world_providers(game);
         for registry in [
             "minecraft:worldgen/feature",
             "minecraft:worldgen/placed_feature",
-            "minecraft:worldgen/block_state_provider",
             "minecraft:worldgen/carver",
             "minecraft:worldgen/material_condition",
         ] {
@@ -570,10 +658,10 @@ fn generic_worldgen_entries_use_published_decoded_owner_without_terrain_locator(
         game.res
             .behaviours()
             .set_live_features(Arc::new(LiveFeatures::new(&replacement).unwrap().unwrap()));
+        world_providers(game);
         for registry in [
             "minecraft:worldgen/feature",
             "minecraft:worldgen/placed_feature",
-            "minecraft:worldgen/block_state_provider",
             "minecraft:worldgen/carver",
             "minecraft:worldgen/material_condition",
         ] {

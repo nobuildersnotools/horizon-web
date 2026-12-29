@@ -37,30 +37,9 @@ fn frame(id: u32, pos: [i32; 3], facing: u8) -> ItemFrame {
 
 fn tnt(id: u32) -> PrimedTnt {
     let at = Vec3::new(4.5, 64.0, 7.5);
-    PrimedTnt {
-        ticks: 0,
-        rotation: [135.0, 0.0],
-        join: Default::default(),
-        attachment_lifetime: Default::default(),
-        id,
-        used_portal: false,
-        position: at,
-        previous: at,
-        velocity: Vec3::ZERO,
-        fuse: 80,
-        on_ground: false,
-        support: Default::default(),
-        fall_distance: 0.0,
-        stuck: Vec3::ZERO,
-        in_water: false,
-        owner: None,
-        guest: None,
-        primer: None,
-        no_gravity: false,
-        power: 4.0,
-        block_state: None,
-        size_answer: None,
-    }
+    let (mut tnt, _) = PrimedTnt::new_with_uuid(id, at);
+    tnt.rotation = [135.0, 0.0];
+    tnt
 }
 
 /// `ClientboundSetCameraPacket.getEntity` (`Level.getEntity`): the level holds
@@ -248,7 +227,8 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
     cart.previous_yaw = 90.0;
     cart.pitch = -10.0;
     cart.previous_pitch = -5.0;
-    let falling = crate::game::FallingBlock {
+    let falling = Box::new(crate::game::FallingBlock {
+        random: crate::game::FallingBlock::initial_random().0,
         size_answer: None,
         attachment_lifetime: Default::default(),
         rotation: [30.0, -20.0],
@@ -267,9 +247,10 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
         on_ground: false,
         support: Default::default(),
         stuck: Vec3::ZERO,
+        touched_water: false,
         damage: horizon_client::falling_block::Damage::default(),
         saved: None,
-    };
+    });
     let painting = Painting {
         size_answer: None,
         attachment_lifetime: Default::default(),
@@ -331,19 +312,33 @@ fn a_server_camera_takes_carts_falling_blocks_paintings_and_crystals() {
 
     let view = entities.view(41).expect("a minecart is a camera");
     assert_eq!(view.position, [1.5, 64.0, 2.5]);
-    assert_eq!((view.y_rot_o, view.y_rot, view.x_rot_o, view.x_rot), (90.0, 135.0, -5.0, -10.0));
-    assert!((view.eye_height - 0.595).abs() < 1e-6, "{}", view.eye_height);
+    assert_eq!(
+        (view.y_rot_o, view.y_rot, view.x_rot_o, view.x_rot),
+        (90.0, 135.0, -5.0, -10.0)
+    );
+    assert!(
+        (view.eye_height - 0.595).abs() < 1e-6,
+        "{}",
+        view.eye_height
+    );
 
     let view = entities.view(43).expect("a falling block is a camera");
     assert_eq!(view.position, [3.5, 70.25, -1.5]);
     assert_eq!((view.y_rot, view.x_rot), (30.0, -20.0));
-    assert!((view.eye_height - 0.833).abs() < 1e-6, "{}", view.eye_height);
+    assert!(
+        (view.eye_height - 0.833).abs() < 1e-6,
+        "{}",
+        view.eye_height
+    );
 
     let view = entities.view(47).expect("a painting is a camera");
     // North-facing at [2, 64, -5], 2 wide: the box centre pulled 0.46875
     // north of the block centre and half its width west (`bounds`).
     assert_eq!(view.position, [2.0, 64.5, -4.03125]);
-    assert_eq!((view.eye_height, view.y_rot, view.x_rot), (0.425, 180.0, 0.0));
+    assert_eq!(
+        (view.eye_height, view.y_rot, view.x_rot),
+        (0.425, 180.0, 0.0)
+    );
 
     let view = entities.view(53).expect("an end crystal is a camera");
     assert_eq!(view.position, [0.5, 65.0, 0.5]);
@@ -451,12 +446,16 @@ fn a_server_camera_takes_items_orbs_interactions_and_others() {
 fn a_sleeping_mob_holds_the_camera_asleep() {
     use horizon_client::mobs::Mob;
     fn mob(species: Species, id: &str) -> Mob {
-        let mut kind =
-            std::sync::Arc::try_unwrap(crate::game::perspective::server_player_type())
-                .expect("a fresh player type");
+        let mut kind = std::sync::Arc::try_unwrap(crate::game::perspective::server_player_type())
+            .expect("a fresh player type");
         kind.species = species;
         kind.id = id.into();
-        Mob::new(31, std::sync::Arc::new(kind), Vec3::new(10.5, 64.0, -3.5), 45.0)
+        Mob::new(
+            31,
+            std::sync::Arc::new(kind),
+            Vec3::new(10.5, 64.0, -3.5),
+            45.0,
+        )
     }
 
     let mut villager = mob(Species::Villager, "minecraft:villager");
@@ -473,6 +472,13 @@ fn a_sleeping_mob_holds_the_camera_asleep() {
     assert_eq!(
         view.living.expect("a player is living").sleeping,
         Some(Some(90.0))
+    );
+    // A sleeping position with no bed at it: asleep, with no bed to turn to.
+    player.extra.ints[1] = horizon_client::mobs::villager::bed_facing_code(None);
+    let view = mob_camera_entity(&player);
+    assert_eq!(
+        view.living.expect("a player is living").sleeping,
+        Some(None)
     );
 
     let mut fox = mob(Species::Fox, "minecraft:fox");

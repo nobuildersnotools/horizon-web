@@ -138,9 +138,8 @@ pub(super) fn record_region_tick(
 ) {
     lap(Phase::Finish);
     let worker = WORKER.take();
-    let mut window = REGION_TICKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut window =
+        horizon_os::sync::lock(&REGION_TICKS).unwrap_or_else(std::sync::PoisonError::into_inner);
     if window.wall.len() < 1 << 20 {
         window.wall.push(took.as_secs_f32() * 1000.0);
         if completed && worker.wall_start.is_some() {
@@ -164,8 +163,7 @@ pub(super) fn record_region_tick(
 /// The region ticks since the last window: how many, average, p95, p99 and max (ms).
 fn region_tick_stats() -> (usize, f32, f32, f32, f32) {
     let window = std::mem::take(
-        &mut *REGION_TICKS
-            .lock()
+        &mut *horizon_os::sync::lock(&REGION_TICKS)
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
     let mut t = window.wall;

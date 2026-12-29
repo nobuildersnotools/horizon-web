@@ -199,9 +199,8 @@ static SOUND_REGISTRIES: RwLock<BTreeMap<&'static str, SoundRegistry>> =
 
 /// Puts the open world's sound variant registry `registry` in place of the last world's.
 pub fn install_sound_registry(registry: &'static str, sounds: SoundRegistry) {
-    let mut all = SOUND_REGISTRIES
-        .write()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut all =
+        horizon_os::sync::write(&SOUND_REGISTRIES).unwrap_or_else(PoisonError::into_inner);
     all.insert(registry, sounds);
 }
 
@@ -365,8 +364,7 @@ fn intern(name: &str) -> Option<&'static str> {
 /// References already handed out still point at their (leaked) copies; this
 /// frees pool slots, not those copies.
 fn clear_interned() {
-    INTERNED
-        .write()
+    horizon_os::sync::write(&INTERNED)
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
 }
@@ -452,8 +450,7 @@ pub fn install_looks(registry: &'static str, looks: HashMap<String, VariantLook>
 /// looks replace the last one's outright: a registry it didn't send has none,
 /// so no look outlives the session that named it.
 pub fn install_synced_looks(registries: &horizon_protocol::registry::Dynamic) {
-    LOOKS
-        .write()
+    horizon_os::sync::write(&LOOKS)
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
     changed();

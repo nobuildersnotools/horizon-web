@@ -33,6 +33,9 @@ impl AgentBuilder {
     pub fn timeout_write(self, _: Duration) -> Self {
         self
     }
+    pub fn max_idle_connections_per_host(self, _: usize) -> Self {
+        self
+    }
     pub fn user_agent(self, _: &str) -> Self {
         self
     }
@@ -61,6 +64,9 @@ impl Agent {
     }
     pub fn get(&self, url: &str) -> Request {
         self.request("GET", url)
+    }
+    pub fn head(&self, url: &str) -> Request {
+        self.request("HEAD", url)
     }
     pub fn post(&self, url: &str) -> Request {
         self.request("POST", url)

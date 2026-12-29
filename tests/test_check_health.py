@@ -4,10 +4,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
+from tests.environment import patched_environment
 from tools import check_health, merge_base
 
 
@@ -28,6 +30,13 @@ def init_git_repo(tmp):
     git_run(tmp, "config", "user.name", "Fixture")
     git_run(tmp, "config", "user.email", "fixture@example.invalid")
     git_run(tmp, "config", "commit.gpgsign", "false")
+
+
+def lose_object(tmp, sha):
+    """Make a blob unreadable, as when a partial clone cannot fetch it."""
+    path = Path(tmp) / ".git" / "objects" / sha[:2] / sha[2:]
+    path.chmod(0o600)  # git writes objects read-only, and Windows does not delete those
+    path.unlink()
 
 
 def run_main(*args):
@@ -62,6 +71,29 @@ class AllowParsingTests(unittest.TestCase):
                 "#[allow(real)]\n")
         self.assertEqual(check_health.allow_lints(text), {"real": 1})
 
+    def test_unconditional_cfg_attr_allows_count_but_conditional_do_not(self):
+        # rustc honours cfg_attr(all(), ...) unconditionally, so it is an allow.
+        text = ("#[cfg_attr(all(), allow(dead_code))]\n"
+                "#[ cfg_attr ( all ( ) , derive(Debug, Clone), allow(unused_variables, clippy::all) ) ]\n"
+                "#![cfg_attr(all(all()), allow(inner))]\n"
+                '#[cfg_attr(all(), allow(with_reason, reason = "kept, for (reasons)"))]\n'
+                "#[cfg_attr(test, allow(conditional))]\n"
+                "#[cfg_attr(all(test), allow(also_conditional))]\n"
+                "#[cfg_attr(any(), allow(never))]\n"
+                "#[cfg_attr( true , allow(bool_true))]\n"
+                "#[cfg_attr(not(false), allow(not_false))]\n"
+                "#[cfg_attr(all(true, not(false)), allow(nested_bool))]\n"
+                "#[cfg_attr(any(false, true), allow(any_bool))]\n"
+                "#[cfg_attr(false, allow(bool_false_never))]\n"
+                "#[cfg_attr(not(true), allow(not_true_never))]\n"
+                "#[cfg_attr(all(true, test), allow(bool_conditional))]\n"
+                "#[cfg_attr(any(false, test), allow(bool_also_conditional))]\n"
+                '// #[cfg_attr(all(), allow(in_comment))]\n')
+        self.assertEqual(check_health.allow_lints(text),
+                         {"any_bool": 1, "bool_true": 1, "clippy::all": 1, "dead_code": 1,
+                          "inner": 1, "nested_bool": 1, "not_false": 1,
+                          "unused_variables": 1, "with_reason": 1})
+
     def test_hex_escape_char_and_byte_literals_are_masked(self):
         self.assertEqual(check_health.allow_lints("let c = '\\x22';\nlet b = b'\\x27';\n#[allow(real)]\n"),
                          {"real": 1})
@@ -89,6 +121,19 @@ class PaintAndIgnoreParsingTests(unittest.TestCase):
         self.assertEqual(check_health.count_ignored(text), (1, 1))
         self.assertEqual(check_health.count_ignored_tests(text), 1)
         self.assertEqual(check_health.count_ignored_daily_tests(text), 1)
+
+    def test_unconditional_cfg_attr_ignores_count_but_conditional_do_not(self):
+        text = ("#[cfg_attr(all(), ignore)]\n"
+                '#[cfg_attr(all(), ignore = "daily")]\n'
+                '#[cfg_attr(all(), ignore = "flaky")]\n'
+                "#[cfg_attr(test, ignore)]\n"
+                "#[cfg_attr(true, ignore)]\n"
+                '#[cfg_attr(not(false), ignore = "daily")]\n'
+                "#[cfg_attr(false, ignore)]\n"
+                "#[cfg_attr(not(true), ignore)]\n"
+                "#[cfg_attr(all(true, test), ignore)]\n"
+                "#[cfg_attr(all(), ignore_something_else)]\n")
+        self.assertEqual(check_health.count_ignored(text), (3, 2))
 
     def test_daily_ignore_spelling_variants_are_daily(self):
         variants = [
@@ -259,6 +304,20 @@ class CompareBaselinesTests(unittest.TestCase):
         lowered = {"crates": {"demo": {"allows": {"dead_code": 1}, "ignored_tests": 3}},
                    "max_file_lines": 1000}
         self.assertEqual(check_health.compare_baselines(lowered, base), [])
+
+    def test_baseline_lowered_below_the_tree_is_gutted_but_untouched_drift_is_not(self):
+        base = baseline_with({"allows": {"dead_code": 2}, "ignored_tests": 1, "paint_only_buttons": 1,
+                              "oversized_files": {"crates/demo/src/lib.rs": 9}})
+        zeroed = {"crates": {}, "max_file_lines": check_health.MAX_FILE_LINES}
+        problems = check_health.baseline_gutted_problems(zeroed, base, base)
+        for expected in ("allows[dead_code] lowered 2 -> 0", "ignored_tests lowered 1 -> 0",
+                         "paint_only_buttons lowered 1 -> 0", "oversized_files[crates/demo/src/lib.rs] dropped"):
+            self.assertTrue(any(expected in problem for problem in problems), problems)
+        # The same counts are fine once the tree actually dropped to them, and an
+        # untouched baseline keeps the pure-delta tolerance for drift on the base.
+        self.assertEqual(check_health.baseline_gutted_problems(zeroed, base, zeroed), [])
+        drifted = baseline_with({"allows": {"dead_code": 9}})
+        self.assertEqual(check_health.baseline_gutted_problems(base, base, drifted), [])
 
     def test_tracked_only_baseline_refreshes_are_accepted(self):
         # A baseline synced via --update may refresh daily counts and the line counts
@@ -539,6 +598,28 @@ class PrDeltaTests(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertIn("PR delta", out)
 
+    def test_deleted_baseline_fails_base_when_the_merge_base_had_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.repo(tmp, {"crates/demo/src/lib.rs": "#[allow(dead_code)]\n"},
+                             baseline_with({"allows": {"dead_code": 1}}))
+            (Path(tmp) / "tools" / "health_baseline.json").unlink()
+            code, out = run_main(*args, "--base", "HEAD")
+            self.assertEqual(code, 1, out)
+            self.assertIn("tools/health_baseline.json was deleted since the merge base", out)
+
+    def test_zeroed_baseline_fails_base_until_the_code_actually_shrinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.repo(tmp, {"crates/demo/src/lib.rs": "#[allow(dead_code)]\n"},
+                             baseline_with({"allows": {"dead_code": 1}}))
+            check_health.write_baseline(Path(tmp) / "tools" / "health_baseline.json",
+                                        {"crates": {}, "max_file_lines": check_health.MAX_FILE_LINES})
+            code, out = run_main(*args, "--base", "HEAD")  # zeroed, but the allow is still there
+            self.assertEqual(code, 1, out)
+            self.assertIn("baseline allows[dead_code] lowered 1 -> 0", out)
+            write(tmp, "crates/demo/src/lib.rs", "fn f() {}\n")  # now the shrink is real
+            code, out = run_main(*args, "--base", "HEAD")
+            self.assertEqual(code, 0, out)
+
     def test_added_hard_metrics_fail_base(self):
         cases = [
             ("#[allow(dead_code)]\n", "new allows[dead_code]"),
@@ -571,6 +652,19 @@ class PrDeltaTests(unittest.TestCase):
             code, out = run_main(*args, "--base", "HEAD")  # net delta 0 in the crate
             self.assertEqual(code, 0, out)
 
+    def test_code_moved_to_another_crate_brings_its_old_allow_along_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.repo(tmp, {"crates/demo/src/a.rs": "#[allow(dead_code)]\nfn a() {}\n",
+                                   "crates/other/src/b.rs": "fn b() {}\n"})
+            write(tmp, "crates/demo/src/a.rs", "")
+            write(tmp, "crates/other/src/b.rs", "fn b() {}\n#[allow(dead_code)]\nfn a() {}\n")
+            code, out = run_main(*args, "--base", "HEAD")
+            self.assertEqual(code, 0, out)
+            write(tmp, "crates/other/src/b.rs", "#[allow(dead_code)]\nfn b() {}\n#[allow(dead_code)]\nfn a() {}\n")
+            code, out = run_main(*args, "--base", "HEAD")  # one moved, one new
+            self.assertEqual(code, 1, out)
+            self.assertIn("other: allows[dead_code]", out.replace("new allows", "allows"))
+
     def test_legacy_oversized_growth_passes_base(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = self.repo(tmp, {"crates/demo/src/lib.rs": "a\nb\nc\nd\n"},
@@ -581,27 +675,74 @@ class PrDeltaTests(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertIn("oversized_files[crates/demo/src/lib.rs] 4 -> 6", out)
 
-    def test_crossing_or_new_oversized_file_fails_base(self):
+    def test_crossing_or_new_oversized_file_only_warns_base(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = self.repo(tmp, {"crates/demo/src/lib.rs": "a\nb\n"},
                              {"crates": {}, "max_file_lines": 3})
             write(tmp, "crates/demo/src/lib.rs", "a\nb\nc\nd\n")
-            code, out = run_main(*args, "--base", "HEAD")
-            self.assertEqual(code, 1, out)
-            self.assertIn("crossed 2 -> 4", out)
-            write(tmp, "crates/demo/src/lib.rs", "a\nb\n")
-            write(tmp, "crates/demo/src/new.rs", "a\nb\nc\nd\n")  # untracked brand-new file
-            code, out = run_main(*args, "--base", "HEAD")
-            self.assertEqual(code, 1, out)
-            self.assertIn("new oversized_files[crates/demo/src/new.rs]", out)
+            write(tmp, "crates/demo/src/new.rs", "a\nb\nc\nd\ne\n")  # untracked brand-new file
+            with patched_environment(GITHUB_ACTIONS=""):
+                code, out = run_main(*args, "--base", "HEAD")
+            self.assertEqual(code, 0, out)
+            self.assertIn("warning: crates/demo/src/lib.rs now has 4 lines (it had 2;", out)
+            self.assertIn("warning: crates/demo/src/new.rs now has 5 lines (it had 0;", out)
+            with patched_environment(GITHUB_ACTIONS="true"):
+                code, out = run_main(*args, "--base", "HEAD")
+            self.assertEqual(code, 0, out)
+            self.assertIn("\n::warning file=crates/demo/src/new.rs::", "\n" + out)
 
-    def test_brand_new_file_over_the_default_limit_fails_base(self):
+    def test_unreadable_old_contents_are_an_error_not_an_empty_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            args = self.repo(tmp, {"crates/demo/src/lib.rs": "fn g() {}\n"})
-            write(tmp, "crates/demo/src/big.rs", "x\n" * 1501)
+            args = self.repo(tmp, {"crates/demo/src/lib.rs": "#[allow(dead_code)]\nfn a() {}\n"})
+            blob = git_run(tmp, "rev-parse", "HEAD:crates/demo/src/lib.rs").strip()
+            write(tmp, "crates/demo/src/lib.rs", "#[allow(dead_code)]\nfn b() {}\n")
+            lose_object(tmp, blob)
             code, out = run_main(*args, "--base", "HEAD")
             self.assertEqual(code, 1, out)
-            self.assertIn("new oversized_files[crates/demo/src/big.rs] (1501 lines, limit 1500)", out)
+            self.assertIn("could not compare the changed files", out)
+            self.assertNotIn("allows[dead_code]", out)
+
+    def test_unreadable_old_baseline_is_an_error_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.repo(tmp, {"crates/demo/src/lib.rs": "a\n"}, {"crates": {}, "max_file_lines": 3})
+            blob = git_run(tmp, "rev-parse", "HEAD:tools/health_baseline.json").strip()
+            lose_object(tmp, blob)
+            code, out = run_main(*args, "--base", "HEAD")
+            self.assertEqual(code, 1, out)
+            self.assertIn("cannot read tools/health_baseline.json", out)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no such file names")
+    def test_a_file_name_cannot_write_its_own_log_lines_or_hide_a_file_base(self):
+        for name in ("a,foo::bar\n::notice::x.rs", "a\rb.rs"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                args = self.repo(tmp, {"crates/demo/src/lib.rs": "a\n"}, {"crates": {}, "max_file_lines": 3})
+                write(tmp, "crates/demo/src/" + name, "#[allow(dead_code)]\nb\nc\nd\n")
+                with patched_environment(GITHUB_ACTIONS="true"):
+                    code, out = run_main(*args, "--base", "HEAD")
+                self.assertEqual(code, 1, out)
+                self.assertEqual(len(out.splitlines()), 1, out)
+
+    def test_names_from_the_pull_request_cannot_write_workflow_commands_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.repo(tmp, {"crates/a##[notice]b/src/lib.rs": "a\nb\nc\nd\n"},
+                             {"crates": {}, "max_file_lines": 3})
+            write(tmp, "crates/a##[notice]b/src/lib.rs", "a\nb\nc\nd\ne\n")
+            check_health.write_baseline(Path(tmp) / "tools" / "health_baseline.json",
+                                        {"crates": {"demo": {"allows": {"x\n::notice::y": 1}}}, "max_file_lines": 3})
+            code, out = run_main(*args, "--base", "HEAD")
+            self.assertEqual(code, 1, out)
+            self.assertIn("4 -> 5", out)
+            self.assertIn("x\\n::notice::y", out)
+            self.assertNotIn("##[", out)
+            self.assertFalse([line for line in out.splitlines() if line.lstrip().startswith("::")], out)
+
+    def test_update_reports_an_unreadable_old_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.repo(tmp, {"crates/demo/src/lib.rs": "a\n"}, {"crates": {}, "max_file_lines": 3})
+            lose_object(tmp, git_run(tmp, "rev-parse", "HEAD:tools/health_baseline.json").strip())
+            code, out = run_main(*args, "--base", "HEAD", "--update")
+            self.assertEqual(code, 1, out)
+            self.assertIn("cannot read tools/health_baseline.json", out)
 
     def test_pure_rename_of_a_legacy_oversized_file_passes_base(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -626,6 +767,32 @@ class PrDeltaTests(unittest.TestCase):
             self.assertEqual(code, 1, out)
             self.assertIn("new allows[dead_code]", out)
 
+    def test_staged_deletion_counts_the_nonignored_working_file_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = "crates/demo/src/lib.rs"
+            original = "#[allow(dead_code)]\nfn old_helper() {}\n"
+            args = self.repo(tmp, {path: original}, {"crates": {}, "max_file_lines": 1})
+            git_run(tmp, "rm", "--cached", "--", path)
+            self.assertEqual(git_run(tmp, "diff", "--name-status", "HEAD").strip(), f"D\t{path}")
+            self.assertEqual(git_run(tmp, "ls-files", "--others", "--exclude-standard").strip(), path)
+            argv = [sys.executable, check_health.__file__, *map(str, args), "--base", "HEAD"]
+            for state, status, message in (
+                ("unchanged", 0, "Code-health ratchet passed"),
+                ("increased", 1, "allows[dead_code] increased 1 -> 2"),
+                ("ignored", 0, "Code-health ratchet passed"),
+            ):
+                with self.subTest(state=state):
+                    if state == "increased":
+                        write(tmp, path, original + "#[allow(dead_code)]\nfn new_helper() {}\n")
+                    elif state == "ignored":
+                        write(tmp, ".gitignore", f"/{path}\n")
+                        self.assertEqual(git_run(tmp, "ls-files", "--others", "--exclude-standard").strip(),
+                                         ".gitignore")
+                    result = subprocess.run(argv, cwd=tmp, capture_output=True, encoding="utf-8", timeout=30)
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    self.assertIn(message, result.stdout)
+                    self.assertNotIn(f"{path} now has", result.stdout)
+
     def test_pull_request_merge_is_checked_against_its_first_parent(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = self.repo(tmp, {"crates/demo/src/lib.rs": "fn g() {}\n"})
@@ -646,23 +813,6 @@ class PrDeltaTests(unittest.TestCase):
                 code, out = run_main(*args, "--base", base_sha)
                 self.assertEqual(code, 1, out)  # against the old base it is charged to the merge
                 self.assertIn("new allows[dead_code]", out)
-
-    def test_file_shrunk_below_the_limit_at_the_merge_base_locks_in(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            args = self.repo(tmp, {"crates/demo/src/lib.rs": "a\nb\nc\nd\n"},
-                             {"crates": {"demo": {"oversized_files": {
-                                 "crates/demo/src/lib.rs": 4}}}, "max_file_lines": 3})
-            # The base shrinks the legacy file under the limit (and its baseline entry
-            # goes); growing it back in the PR is a fresh crossing, not legacy growth.
-            write(tmp, "crates/demo/src/lib.rs", "a\nb\n")
-            check_health.write_baseline(Path(tmp) / "tools" / "health_baseline.json",
-                                        {"crates": {}, "max_file_lines": 3})
-            git_run(tmp, "add", "-A")
-            git_run(tmp, "commit", "-q", "-m", "shrink")
-            write(tmp, "crates/demo/src/lib.rs", "a\nb\nc\nd\n")
-            code, out = run_main(*args, "--base", "HEAD")
-            self.assertEqual(code, 1, out)
-            self.assertIn("crossed 2 -> 4", out)
 
 
 if __name__ == "__main__":

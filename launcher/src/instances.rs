@@ -179,65 +179,87 @@ fn saved_profile<'de, D: serde::Deserializer<'de>>(
     Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
 }
 
-/// Which builds an instance's "latest" follows. Missing in a saved instance: Nightly, so nobody
-/// is moved to an older build.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Channel {
-    Stable,
-    #[default]
-    Nightly,
+// Only migration needs this preference. Unknown or malformed values must not
+// invalidate unrelated metadata.
+fn legacy_channel<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(value) if value == "stable" => Some(value),
+        _ => None,
+    })
 }
 
-// An unknown channel must not invalidate unrelated instance metadata.
-fn saved_channel<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Channel>, D::Error> {
-    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
+/// What keeps an instance that follows Latest from moving to a new build its mods weren't
+/// checked with, or that the player said no to (`crate::held_update`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Held {
+    /// This instance's native build and the preceding update to rebuild on if startup fails.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_native: Option<(String, String)>,
+    /// The build it plays meanwhile, while that is installed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// The build the player chose not to move to: not asked about again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stayed: Option<String>,
+    /// The mods the player went on without, as `id version`: not asked about again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<String>,
+}
+
+fn holds_nothing(held: &Held) -> bool {
+    *held == Held::default()
+}
+
+// A malformed hold must not invalidate unrelated instance metadata.
+fn saved_held<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Held, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).unwrap_or_default())
 }
 
 /// The player's choices about one instance.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Meta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<Icon>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// The Horizon version this instance plays, kept when newer ones are installed. None follows
-    /// its channel's Latest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The Horizon version this instance keeps. None follows Latest.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// The builds "latest" means for it; missing is [`Channel::Nightly`].
     #[serde(
-        default,
-        deserialize_with = "saved_channel",
+        rename = "channel",
+        deserialize_with = "legacy_channel",
         skip_serializing_if = "Option::is_none"
     )]
-    pub channel: Option<Channel>,
+    legacy_channel: Option<String>,
+    #[serde(deserialize_with = "saved_held", skip_serializing_if = "holds_nothing")]
+    pub held: Held,
     /// This instance's saved native build choice; missing or unknown starts at Optimized.
     #[serde(
-        default,
         deserialize_with = "saved_profile",
         skip_serializing_if = "Option::is_none"
     )]
     pub native_profile: Option<crate::native_mods::Profile>,
     /// Seconds played in it, every run started by the launcher (the window or `play`) added up.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(skip_serializing_if = "is_zero")]
     pub played_secs: u64,
     /// When its last run ended, in seconds since 1970.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_played: Option<u64>,
     /// What runs around the game: a pre-launch command, a wrapper, variables (`launch`).
-    #[serde(default, skip_serializing_if = "Launch::is_empty")]
+    #[serde(skip_serializing_if = "Launch::is_empty")]
     pub launch: Launch,
     /// Set for a Minecraft: Java Edition instance: it plays the real game, not Horizon.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub java: Option<JavaGame>,
     /// A Java instance's own settings while it plays Horizon, back when it plays Java again
     /// ([`switch`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub java_kept: Option<JavaGame>,
 }
 
@@ -292,13 +314,16 @@ fn is_zero(n: &u64) -> bool {
 
 /// `instances.json`: each instance's choices, by id.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Store {
-    #[serde(default)]
     instances: BTreeMap<String, Meta>,
     /// Whether the player removed the default "Horizon" instance from the list.
     /// Ignored when no other instances exist, so the launcher always has at least one.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     default_hidden: bool,
+    /// Seconds played in instances that are gone, so the total doesn't go down ([`total_played`]).
+    #[serde(skip_serializing_if = "is_zero")]
+    gone_secs: u64,
 }
 
 impl Store {
@@ -344,9 +369,31 @@ impl Store {
 
     fn forget_missing(&mut self, own: &[String]) -> bool {
         let before = self.instances.len();
-        self.instances
-            .retain(|id, _| id == DEFAULT || id.contains(':') || own.contains(id));
+        let mut gone = 0u64;
+        self.instances.retain(|id, meta| {
+            let kept = id == DEFAULT || id.contains(':') || own.contains(id);
+            if !kept {
+                gone = gone.saturating_add(meta.played_secs);
+            }
+            kept
+        });
+        self.gone_secs = self.gone_secs.saturating_add(gone);
         self.instances.len() != before
+    }
+
+    /// Drops the choices of an instance that is gone; its play time stays in the total.
+    fn forget(&mut self, id: &str) -> bool {
+        let Some(meta) = self.instances.remove(id) else {
+            return false;
+        };
+        self.gone_secs = self.gone_secs.saturating_add(meta.played_secs);
+        true
+    }
+
+    fn has_legacy_channels(&self) -> bool {
+        self.instances
+            .values()
+            .any(|meta| meta.legacy_channel.is_some())
     }
 
     fn save(&self, data: &Path) -> Result<(), String> {
@@ -355,10 +402,13 @@ impl Store {
         let write = || -> std::io::Result<()> {
             let mut pending = tempfile::NamedTempFile::new_in(data)?;
             pending.write_all(&serde_json::to_vec_pretty(self).unwrap())?;
+            // On disk before what follows it, such as the mods of the build an instance moves to.
+            pending.as_file().sync_all()?;
             pending.persist(data.join(FILE))?;
             Ok(())
         };
-        write().map_err(|e| format!("{FILE}: {e}"))
+        write().map_err(|e| format!("{FILE}: {e}"))?;
+        crate::data_location::sync_dir(data).map_err(|e| format!("{FILE}: {e}"))
     }
 }
 
@@ -382,8 +432,8 @@ pub struct Instance {
     pub group: Option<String>,
     /// Its pinned Horizon version, if any (`Meta::version`).
     pub version: Option<String>,
-    /// Which builds it follows when it keeps no version.
-    pub channel: Channel,
+    /// What it stays on instead of Latest.
+    pub held: Held,
     /// Its saved native build choice, or Optimized before the player chooses one.
     pub native_profile: crate::native_mods::Profile,
     pub played: Duration,
@@ -395,15 +445,27 @@ pub struct Instance {
 }
 
 impl Instance {
+    /// Home saves just an ID. For a registry pack that ID names the installer's
+    /// `horizon-packs/<id>` folder, never a copy with the same manifest elsewhere.
+    /// A copy can still be played by its exact folder from Modpacks.
+    pub fn matches_home_id(&self, id: &str) -> bool {
+        self.id == id
+            && match id.strip_prefix("pack:") {
+                Some(key) => {
+                    self.kind == Kind::Pack && self.work.file_name().is_some_and(|name| name == key)
+                }
+                None => self.kind != Kind::Pack,
+            }
+    }
+
     /// Ok when it plays Horizon; for a Java instance, which starts its own game
     /// (`backend::java_game`), that Horizon's options don't apply to it.
     fn horizon(&self) -> Result<(), String> {
         match &self.java {
             None => Ok(()),
-            Some(java) => Err(format!(
-                "{} plays Minecraft {} (Java Edition), not Horizon: Play starts it, without a \
-                 Horizon version.",
-                self.name, java.minecraft
+            Some(java) => Err(crate::i18n::trf(
+                "Horizon options require a Horizon instance. {name} plays Minecraft {version} (Java Edition).",
+                &[("name", &self.name), ("version", &java.minecraft)],
             )),
         }
     }
@@ -432,15 +494,44 @@ impl Instance {
         }
         match &self.version {
             Some(pin) => installed.iter().find(|tag| *tag == pin).cloned(),
-            None => nightly::latest_for(self.channel, installed, selected),
+            None => self
+                .held_on(installed)
+                .map(str::to_owned)
+                .or_else(|| nightly::latest_for(installed, selected)),
         }
     }
 
-    /// The installed version it plays: an explicit CLI request, its pin, or its channel's Latest.
+    /// The installed build it stays on instead of Latest ([`Held::on`]).
+    fn held_on(&self, installed: &[String]) -> Option<&str> {
+        let on = self.held.on.as_deref().filter(|_| self.follows_horizon())?;
+        installed.iter().any(|tag| tag == on).then_some(on)
+    }
+
+    /// The build it stays on and the one it would move to, while it is held back from that one.
+    pub fn held_back(
+        &self,
+        installed: &[String],
+        selected: Option<&str>,
+    ) -> Option<(String, String)> {
+        let on = self.held_on(installed)?;
+        let to = nightly::latest_for(installed, selected)?;
+        (to != on).then(|| (on.to_owned(), to))
+    }
+
+    /// The installed version it plays: an explicit CLI request, its pin, or Latest.
     pub fn resolve_version(&self, requested: Option<&str>) -> Result<String, String> {
         self.horizon()?;
         if let Some(tag) = requested {
-            return backend::resolve_version(Some(tag));
+            let tag = backend::resolve_version(Some(tag))?;
+            if crate::native_mods::checked_about(&tag)?.is_some()
+                && !crate::native_status::build_still_enabled(&self.home, &tag)
+            {
+                return Err(crate::i18n::trf(
+                    "Native build {version} contains a missing or disabled mod. Rebuild it before playing.",
+                    &[("version", &tag)],
+                ));
+            }
+            return Ok(tag);
         }
         let installed = backend::installed();
         if let Some(pinned) = self.missing_pin(&installed) {
@@ -453,16 +544,17 @@ impl Instance {
         let mut tag = self
             .installed_version(&installed, settings.selected.as_deref())
             .ok_or_else(backend::no_version_installed)?;
-        // No native mod turned on any more: the resolved native build still contains the
-        // mods deleted or turned off since it was made, and there is no build to make of
-        // nothing, so play the base it was built from instead.
-        while let Some(base) = crate::native_mods::about(&tag).map(|about| about.base) {
-            if !crate::native_status::enabled(&self.home).is_empty() {
+        // A missing or disabled project still has executable hooks in its old build.
+        while let Some(base) = crate::native_mods::checked_about(&tag)?.map(|about| about.base) {
+            if crate::native_status::build_still_enabled(&self.home, &tag) {
                 break;
             }
             let next = crate::native_status::unmodded_base(&tag, Some(&base), &installed);
             if next == tag {
-                break;
+                return Err(crate::i18n::trf(
+                    "{version} is not installed",
+                    &[("version", &base)],
+                ));
             }
             tag = next.to_owned();
         }
@@ -637,8 +729,14 @@ fn list_with_packs(
     ports: Vec<modpacks::Listed>,
     packs: Vec<registry_pack::Installed>,
 ) -> Vec<Instance> {
-    let show_default =
-        !store.default_hidden || (own.is_empty() && ports.is_empty() && packs.is_empty());
+    // A copy can be played by folder but cannot replace Home if the last
+    // selectable instance disappears while the default is hidden.
+    let show_default = !store.default_hidden
+        || (own.is_empty()
+            && ports.is_empty()
+            && !packs
+                .iter()
+                .any(|p| p.work.file_name().is_some_and(|name| name == p.id.as_str())));
     // Once nothing else is left the default is back for good, however the last one went.
     if show_default {
         store.default_hidden = false;
@@ -932,59 +1030,49 @@ fn instance_at(
     // whole, and the fallback name is copied only when no saved name wins.
     // With `take` the fields move out of the store; without it they clone and
     // the meta stays in the store whole.
-    let (
-        name,
-        icon,
-        group,
-        version,
-        channel,
-        native_profile,
-        played_secs,
-        last_played,
-        launch,
-        java,
-    ) = if take {
-        let meta = store.instances.remove(&id).unwrap_or_default();
-        (
-            meta.name,
-            meta.icon,
-            meta.group,
-            meta.version,
-            meta.channel,
-            meta.native_profile,
-            meta.played_secs,
-            meta.last_played,
-            meta.launch,
-            meta.java,
-        )
-    } else {
-        match store.instances.get(&id) {
-            Some(meta) => (
-                meta.name.clone(),
-                meta.icon.clone(),
-                meta.group.clone(),
-                meta.version.clone(),
-                meta.channel,
+    let (name, icon, group, version, held, native_profile, played_secs, last_played, launch, java) =
+        if take {
+            let meta = store.instances.remove(&id).unwrap_or_default();
+            (
+                meta.name,
+                meta.icon,
+                meta.group,
+                meta.version,
+                meta.held,
                 meta.native_profile,
                 meta.played_secs,
                 meta.last_played,
-                meta.launch.clone(),
-                meta.java.clone(),
-            ),
-            None => (
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                0,
-                None,
-                Launch::default(),
-                None,
-            ),
-        }
-    };
+                meta.launch,
+                meta.java,
+            )
+        } else {
+            match store.instances.get(&id) {
+                Some(meta) => (
+                    meta.name.clone(),
+                    meta.icon.clone(),
+                    meta.group.clone(),
+                    meta.version.clone(),
+                    meta.held.clone(),
+                    meta.native_profile,
+                    meta.played_secs,
+                    meta.last_played,
+                    meta.launch.clone(),
+                    meta.java.clone(),
+                ),
+                None => (
+                    None,
+                    None,
+                    None,
+                    None,
+                    Held::default(),
+                    None,
+                    0,
+                    None,
+                    Launch::default(),
+                    None,
+                ),
+            }
+        };
     Instance {
         name: name.unwrap_or_else(|| match fallback {
             NameFallback::Text(text) => text.to_string(),
@@ -993,7 +1081,7 @@ fn instance_at(
         icon,
         group,
         version,
-        channel: channel.unwrap_or_default(),
+        held,
         native_profile: native_profile.unwrap_or(crate::native_mods::Profile::Optimized),
         played: Duration::from_secs(played_secs),
         last_played: last_played.map(|d| UNIX_EPOCH + Duration::from_secs(d)),
@@ -1015,35 +1103,53 @@ pub fn find(query: &str) -> Result<Instance, String> {
 /// The instance with exactly this id, for what already chose one: once it is gone, its id never
 /// means another instance that has it as a name.
 pub fn find_id(id: &str) -> Result<Instance, String> {
-    let mut all = launch_instances()?;
-    let pos = position_of_id(&all, id)?;
-    Ok(all.swap_remove(pos))
+    launch_instances()?
+        .into_iter()
+        .find(|i| i.matches_home_id(id))
+        .ok_or_else(|| instance_unavailable(id))
 }
 
 /// Read saved metadata before launching. A damaged store cannot select an unpinned default.
 pub fn for_launch(query: Option<&str>) -> Result<Instance, String> {
-    let mut all = launch_instances()?;
-    let instance = match query {
+    launch_selection(query).and_then(ready)
+}
+
+/// Read the selected instance without triggering installation recovery or saving settings.
+pub fn for_isolated_launch(query: Option<&str>) -> Result<Instance, String> {
+    let instance = launch_selection(query)?;
+    horizon_platform::no_ai::check(&instance.home).map_err(String::from)?;
+    crate::browser::installed::require_settled(&instance.home)?;
+    Ok(instance)
+}
+
+/// Resolve game tool discovery without starting install recovery or using
+/// an unfinished mod install as a prerequisite for an already running game.
+pub fn for_control_discovery() -> Result<Instance, String> {
+    let instance = launch_selection(None)?;
+    horizon_platform::no_ai::check(&instance.home).map_err(String::from)?;
+    Ok(instance)
+}
+
+fn launch_selection(query: Option<&str>) -> Result<Instance, String> {
+    let all = launch_instances()?;
+    match query {
         Some(query) => take_in(all, query),
         None => {
             let settings = backend::Settings::load_checked()?;
             match settings.instance.as_deref() {
                 Some(id) => all
                     .into_iter()
-                    .find(|i| i.id == id)
+                    .find(|i| i.matches_home_id(id))
                     .ok_or_else(|| instance_unavailable(id)),
-                None => {
-                    let pos = all.iter().position(|i| i.id == DEFAULT).unwrap_or(0);
-                    if pos < all.len() {
-                        Ok(all.swap_remove(pos))
-                    } else {
-                        Err(instance_unavailable(DEFAULT))
-                    }
-                }
+                // The default is first when visible. Otherwise use the same
+                // fallback as Home, skipping any copy that sorts first.
+                None => all
+                    .into_iter()
+                    .find(|i| i.matches_home_id(&i.id))
+                    .ok_or_else(|| instance_unavailable(DEFAULT)),
             }
         }
-    }?;
-    ready(instance)
+    }
 }
 
 fn ready(instance: Instance) -> Result<Instance, String> {
@@ -1106,7 +1212,7 @@ fn launch_instances() -> Result<Vec<Instance>, String> {
 
 /// Whether two display names are the same ignoring case, with Unicode
 /// folding (as the lists sort them): `CAFÉ` matches `café`.
-fn folded_name_eq(a: &str, b: &str) -> bool {
+pub fn folded_name_eq(a: &str, b: &str) -> bool {
     a.chars()
         .flat_map(char::to_lowercase)
         .eq(b.chars().flat_map(char::to_lowercase))
@@ -1331,7 +1437,7 @@ fn delete_in(
     }
     let instance = all.swap_remove(pos);
     if instance.kind == Kind::Default {
-        if remaining_count == 0 {
+        if !all.iter().any(|i| i.matches_home_id(&i.id)) {
             return Err(crate::i18n::trf(
                 "{name} is your only instance: create another instance before removing it.",
                 &[("name", &instance.name)],
@@ -1346,7 +1452,7 @@ fn delete_in(
     }
     trash(&instance.work)
         .map_err(|e| format!("{} could not go to the Trash: {e}", instance.name))?;
-    let mut dirty = store.instances.remove(&instance.id).is_some();
+    let mut dirty = store.forget(&instance.id);
     if remaining_count == 0 && store.default_hidden {
         store.default_hidden = false;
         dirty = true;
@@ -1398,21 +1504,18 @@ pub(crate) fn lock_selected() -> Result<(fs::File, Instance), String> {
 }
 
 pub(crate) fn selected_with(settings: &backend::Settings) -> Instance {
-    let mut all = list();
-    let pos = all
-        .iter()
-        .position(|i| Some(i.id.as_str()) == settings.instance.as_deref())
-        .unwrap_or(0);
-    all.swap_remove(pos)
+    selected_in(&list(), settings).clone()
 }
 
 fn selected_in<'a>(all: &'a [Instance], settings: &backend::Settings) -> &'a Instance {
+    let id = settings.instance.as_deref().unwrap_or(DEFAULT);
     all.iter()
-        .find(|i| Some(i.id.as_str()) == settings.instance.as_deref())
+        .find(|i| i.matches_home_id(id))
+        .or_else(|| all.iter().find(|i| i.matches_home_id(&i.id)))
         .unwrap_or(&all[0])
 }
 
-/// Use an installed build for the instance Play starts. Choosing the channel's Latest follows it.
+/// Use an installed build for the instance Play starts. Choosing Latest follows it.
 pub fn use_version(tag: &str) -> Result<(), String> {
     use_version_in(None, None, tag).map(|_| ())
 }
@@ -1521,21 +1624,21 @@ fn use_version_in(
     if !installed.iter().any(|installed| installed == tag) {
         return Err(backend::version_gone(tag));
     }
-    let latest = nightly::latest_for(instance.channel, &installed, settings.selected.as_deref());
+    let latest = nightly::latest_for(&installed, settings.selected.as_deref());
     let pin = (latest.as_deref() != Some(tag)).then(|| tag.to_owned());
-    if instance.version != pin {
-        store
-            .instances
-            .entry(instance.id.clone())
-            .or_default()
-            .version = pin;
+    // A finished download leaves the question of the mods open; picking the build answers it.
+    let picked = target.is_none() && instance.held.on.is_some();
+    if instance.version != pin || picked {
+        let meta = store.instances.entry(instance.id.clone()).or_default();
+        meta.version = pin;
+        meta.held.on = None;
         store.save(&data)?;
     }
     Ok(true)
 }
 
 /// Instances' pins and resolved builds that must survive cleanup. A failed read must veto removal.
-fn used_versions(
+pub(crate) fn used_versions(
     installed: &[String],
     settings: &backend::Settings,
 ) -> Result<impl Iterator<Item = (String, String)>, String> {
@@ -1552,6 +1655,12 @@ fn used_versions(
             .or_else(|| instance.installed_version(installed, settings.selected.as_deref()))
         {
             used.push((tag, instance.name));
+        }
+    }
+    // A failed migration can leave the prior build without a pin until the next retry.
+    if store.has_legacy_channels() {
+        if let Some(tag) = legacy_instance_build(installed) {
+            used.push((tag, crate::i18n::tr("Horizon").into()));
         }
     }
     // Keep saved pins if a removed pack's folder is put back later.
@@ -1587,21 +1696,62 @@ pub(crate) fn version_user(installed: &[String], tag: &str) -> Result<Option<Str
         .map(|(_, name)| name))
 }
 
-/// Preserve what old launchers played before Latest became independent of their global pick.
+/// Preserve both the old global pick and selections made after per-instance pins shipped.
 pub fn absorb_held_selection() -> Result<(), String> {
-    if backend::Settings::load_checked()?.instance_versions_migrated {
+    let data = backend::data_dir();
+    if backend::Settings::load_checked()?.instance_versions_migrated
+        && !Store::load(&data)?.has_legacy_channels()
+    {
         return Ok(());
     }
-    let data = backend::data_dir();
     let _lock = lock_store(&data)?;
     let mut settings = backend::Settings::load_checked()?;
-    if settings.instance_versions_migrated {
+    let installed = backend::installed_checked()?;
+    if !settings.instance_versions_migrated {
+        settings.adopt_legacy_selection(&installed);
+        absorb_held_selection_in(&backend::game_home(), &data, &installed, &mut settings)?;
+        settings.save()?;
+    }
+    migrate_legacy_channels(&data, &installed, settings.selected.as_deref())
+}
+
+// After the global migration Stable ignored the launcher's selection. With
+// neither a qualifying release nor a Nightly it played the first installed build.
+fn legacy_instance_build(installed: &[String]) -> Option<String> {
+    nightly::legacy_stable_latest(installed, None).or_else(|| installed.first().cloned())
+}
+
+/// Under the store lock, retire the preference and save any resulting pins in one
+/// atomic write. Unrelated saves leave the preference intact until this succeeds.
+fn migrate_legacy_channels(
+    data: &Path,
+    installed: &[String],
+    selected: Option<&str>,
+) -> Result<(), String> {
+    let mut store = Store::load(data)?;
+    if !store.has_legacy_channels() {
         return Ok(());
     }
-    let installed = backend::installed_checked()?;
-    settings.adopt_legacy_selection(&installed);
-    absorb_held_selection_in(&backend::game_home(), &data, &installed, &mut settings)?;
-    settings.save()
+    let old = legacy_instance_build(installed);
+    let latest = nightly::latest_for(installed, selected);
+    for meta in store.instances.values_mut() {
+        if meta.legacy_channel.take().is_none() || meta.version.is_some() || meta.java.is_some() {
+            continue;
+        }
+        // An active mod hold already keeps this instance on the build it plays.
+        if meta
+            .held
+            .on
+            .as_ref()
+            .is_some_and(|tag| installed.contains(tag))
+        {
+            continue;
+        }
+        if old != latest {
+            meta.version = old.clone();
+        }
+    }
+    store.save(data)
 }
 
 fn absorb_held_selection_in(
@@ -1617,7 +1767,7 @@ fn absorb_held_selection_in(
         .iter()
         .find(|t| Some(t.as_str()) == settings.selected.as_deref())
         .or_else(|| installed.first());
-    let newest = nightly::latest_for(Channel::Nightly, installed, None);
+    let newest = nightly::latest_for(installed, None);
     let mut store = Store::load(data)?;
     // A default removed before this ran is carried over too: its worlds are still there.
     let hidden = std::mem::take(&mut store.default_hidden);
@@ -1625,15 +1775,17 @@ fn absorb_held_selection_in(
     store.default_hidden = hidden;
     let mut changed = false;
     for instance in instances.into_iter().filter(Instance::follows_horizon) {
-        let old = match instance.channel {
-            Channel::Stable => {
-                nightly::legacy_stable_latest(installed, old_selection.map(String::as_str))
-            }
-            Channel::Nightly => None,
-        }
-        .or_else(|| old_selection.cloned());
-        let latest = nightly::latest_for(instance.channel, installed, newest.as_deref());
-        if old != latest {
+        let old = if store
+            .instances
+            .get(&instance.id)
+            .is_some_and(|meta| meta.legacy_channel.is_some())
+        {
+            nightly::legacy_stable_latest(installed, old_selection.map(String::as_str))
+                .or_else(|| old_selection.cloned())
+        } else {
+            old_selection.cloned()
+        };
+        if old != newest {
             store.instances.entry(instance.id).or_default().version = old;
             changed = true;
         }
@@ -1648,7 +1800,15 @@ fn absorb_held_selection_in(
 }
 
 pub fn select(query: &str) -> Result<Instance, String> {
-    let instance = find(query)?;
+    let instance = if query.starts_with("pack:") {
+        find_id(query)?
+    } else {
+        find(query)?
+    };
+    // A copy chosen by name cannot be saved by ID without redirecting Home.
+    if !instance.matches_home_id(&instance.id) {
+        return Err(instance_unavailable(query));
+    }
     let mut settings = settings_to_change()?;
     settings.instance = (instance.kind != Kind::Default).then(|| instance.id.clone());
     settings.save()?;
@@ -1724,7 +1884,6 @@ pub fn create_with_installation(
     name: &str,
     from: Option<&str>,
     pin: Option<String>,
-    channel: Channel,
     downloading: Option<&str>,
 ) -> Result<Instance, String> {
     let from = from.map(find_id).transpose()?;
@@ -1737,7 +1896,6 @@ pub fn create_with_installation(
         |meta| {
             validate_new_pin(pin.as_deref(), downloading)?;
             meta.version = pin;
-            meta.channel = Some(channel);
             Ok(())
         },
     )
@@ -1846,7 +2004,7 @@ fn create_checked_in(
     // profile, and what runs around it come along, or it would open them in
     // another build.
     meta.version = from.and_then(|f| f.version.clone());
-    meta.channel = from.map(|f| f.channel);
+    meta.held = from.map(|f| f.held.clone()).unwrap_or_default();
     meta.native_profile = from.map(|f| f.native_profile);
     if let Some(f) = from {
         meta.launch = f.launch.clone();
@@ -1985,7 +2143,7 @@ pub fn edit(query: &str, change: impl FnOnce(&mut Meta)) -> Result<Instance, Str
 /// [`edit`] for the instance with exactly this id ([`find_id`]).
 pub fn edit_id(id: &str, change: impl FnOnce(&mut Meta)) -> Result<Instance, String> {
     let (game_home, data) = (backend::game_home(), backend::data_dir());
-    edit_checked_in(&game_home, &data, id, position_of_id, |meta| {
+    edit_checked_in(&game_home, &data, id, position_of_id, |_, meta| {
         change(meta);
         Ok(())
     })
@@ -1997,26 +2155,67 @@ fn edit_in(
     query: &str,
     change: impl FnOnce(&mut Meta),
 ) -> Result<Instance, String> {
-    edit_checked_in(game_home, data, query, position_in, |meta| {
+    edit_checked_in(game_home, data, query, position_in, |_, meta| {
         change(meta);
         Ok(())
     })
 }
 
-/// Sets a CLI instance pin, validating the requested install under the same lock as deletion.
+/// Sets a CLI instance pin, checking the instance's edition and the install under the store lock.
 pub fn pin_installed_version(query: &str, pin: Option<&str>) -> Result<Instance, String> {
     edit_checked_in(
         &backend::game_home(),
         &backend::data_dir(),
         query,
         position_in,
-        |meta| {
+        |instance, meta| {
             meta.version = pin
-                .map(|tag| backend::resolve_version(Some(tag)))
+                .map(|tag| {
+                    instance.horizon()?;
+                    backend::resolve_version(Some(tag))
+                })
                 .transpose()?;
             Ok(())
         },
     )
+}
+
+/// Holds back the followers among all instances that `keep` picks, on the build each plays now,
+/// before the new build `tag` is installed. One already held stays on its build.
+pub(crate) fn hold_followers(tag: &str, keep: impl Fn(&Instance) -> bool) -> Result<(), String> {
+    let data = backend::data_dir();
+    let _lock = lock_store(&data)?;
+    let settings = backend::Settings::load_checked()?;
+    let installed = backend::installed_checked()?;
+    let mut store = Store::load(&data)?;
+    // A removed default counts too: it would come back on the new build.
+    let hidden = std::mem::take(&mut store.default_hidden);
+    let all = list_checked_with_store(&backend::game_home(), &mut store)?;
+    store.default_hidden = hidden;
+    let selected = settings.selected.as_deref();
+    let held: Vec<(String, String)> = all
+        .iter()
+        .filter(|i| i.follows_horizon() && i.held_on(&installed).is_none())
+        .filter_map(|i| Some((i, i.installed_version(&installed, selected)?)))
+        .filter(|(_, on)| on != tag)
+        .filter(|(i, _)| keep(i))
+        .map(|(i, on)| (i.id.clone(), on))
+        .collect();
+    let (installed, certain) = backend::installed_with(installed, tag);
+    // Two of one day whose times aren't known: once they are, the new one can be the newest.
+    let may_lead = |next: &str| {
+        let day = nightly::date_of(tag);
+        next == tag || (!certain && day.is_some() && nightly::date_of(next) == day)
+    };
+    if held.is_empty()
+        || !nightly::latest_for(&installed, selected).is_some_and(|next| may_lead(&next))
+    {
+        return Ok(());
+    }
+    for (id, on) in held {
+        store.instances.entry(id).or_default().held.on = Some(on);
+    }
+    store.save(&data)
 }
 
 /// Applies a dialog's edits to the instance with exactly this id and verifies a new pin before
@@ -2031,7 +2230,7 @@ pub fn edit_installation(
         &backend::data_dir(),
         id,
         position_of_id,
-        |meta| {
+        |_, meta| {
             let before = meta.version.clone();
             change(meta);
             if meta.version != before {
@@ -2059,7 +2258,7 @@ fn edit_checked_in(
     data: &Path,
     query: &str,
     position: impl Fn(&[Instance], &str) -> Result<usize, String>,
-    change: impl FnOnce(&mut Meta) -> Result<(), String>,
+    change: impl FnOnce(&Instance, &mut Meta) -> Result<(), String>,
 ) -> Result<Instance, String> {
     let _lock = lock_store(data)?;
     let mut store = Store::load(data)?;
@@ -2069,7 +2268,13 @@ fn edit_checked_in(
     let instance = all.swap_remove(pos);
     let removed = removed_name(&store).map(String::from);
     let meta = store.instances.entry(instance.id.clone()).or_default();
-    change(meta)?;
+    let before = meta.version.clone();
+    let held = meta.held.on.clone();
+    change(&instance, meta)?;
+    // Choosing what it plays ends a hold on what it played, unless the change sets its own.
+    if meta.version != before && meta.held.on == held {
+        meta.held.on = None;
+    }
     meta.name = meta.name.take().map(|n| n.trim().to_string());
     meta.group = meta
         .group
@@ -2120,6 +2325,17 @@ fn record_play_in(
     meta.played_secs = meta.played_secs.saturating_add(played.as_secs());
     meta.last_played = ended.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
     store.save(data)
+}
+
+/// How long every instance was played together, with those removed since.
+pub fn total_played() -> Duration {
+    total_played_in(&backend::data_dir())
+}
+
+fn total_played_in(data: &Path) -> Duration {
+    let store = Store::load(data).unwrap_or_default();
+    let played = store.instances.values().map(|meta| meta.played_secs);
+    Duration::from_secs(played.fold(store.gone_secs, u64::saturating_add))
 }
 
 /// "12 min", "3 h 05 min", "140 h": the play time as players read it.

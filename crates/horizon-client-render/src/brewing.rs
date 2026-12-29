@@ -17,9 +17,10 @@ use std::{
 
 pub use horizon_client_core::potions::{
     BASE_POTION_COLOR, Category, EFFECTS, EffectDef, EffectModifierDef, ModEffectModifier,
-    ModEffectRegistration, POTIONS, PotionDef, all_effects, description_id, effect, is_mod_effect,
-    mod_effect_modifiers, mod_effects, namespaced, potion, potion_color, register_mod_effects,
-    register_mod_effects_full, register_mod_effects_owned, set_pack_colors,
+    ModEffectRegistration, ModPotionRegistration, POTIONS, PotionDef, all_effects, all_potions,
+    description_id, effect, is_mod_effect, mod_effect_modifiers, mod_effects, mod_potions,
+    namespaced, potion, potion_color, register_mod_effects, register_mod_effects_full,
+    register_mod_effects_owned, register_mod_potions, set_pack_colors,
 };
 /// `StringUtil.formatTickDuration`: mm:ss, or hh:mm:ss from an hour up, every
 /// field two digits.
@@ -519,7 +520,7 @@ impl Brewing {
             // BrewingRecipe.output is an ItemStackTemplate: decode the whole
             // stack, not just its potion id, so custom_name, custom_effects
             // and component removals from a data pack survive the brew.
-            let tag = horizon_client_core::scoreboard::json_to_tag(&v["output"]);
+            let tag = crate::item_data::item_json_to_tag(&v["output"]);
             let output = crate::item_data::template_from(&tag)
                 .unwrap_or_else(|| ItemStack::new("minecraft:potion", 1));
             recipes.push(BrewingRecipe {

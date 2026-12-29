@@ -1,4 +1,5 @@
 use super::*;
+use crate::gfx::{Frustum, JoinedFrusta, world_projection};
 
 #[path = "../../fixtures/empty_particle_level.rs"]
 mod empty_particle_level;
@@ -197,6 +198,30 @@ fn an_elder_guardian_particle_spawns_the_apparition_from_any_distance() {
         engine.tick(level);
         assert_eq!(engine.elder_guardians(), [29]);
     });
+}
+
+#[test]
+fn freezing_particle_construction_matches_vanilla_local_random_draws() {
+    // Bit-exact initial fields from the actual 26.4.1 FreezingParticle provider,
+    // using the particle-local seed recovered by VanillaParticleProvidersOracle.
+    let mut engine = empty_engine();
+    let particle = engine
+        .make(
+            &ParticleOptions::simple(ParticleType::Freezing),
+            [0.3125, 66.6875, -0.40625],
+            [0.0; 3],
+            -7_170_757_764_064_842_091,
+        )
+        .unwrap();
+    let fields = engine.snapshot(&particle);
+    assert_eq!(fields.lifetime, 34);
+    assert_eq!(
+        fields.velocity.map(f64::to_bits),
+        [0x3f8101d280000000, 0x3f5b858c20000000, 0x3f8279db60000000],
+    );
+    let quad = fields.quad.unwrap();
+    assert_eq!(quad.size.map(f32::to_bits), [0x3e007a1c; 2]);
+    assert_eq!(quad.roll.map(f32::to_bits), [0xbe44c49a, 0]);
 }
 
 #[test]
@@ -405,7 +430,6 @@ fn quad_vertices(engine: &ParticleEngine, view: Option<&crate::gfx::JoinedFrusta
 
 #[test]
 fn particles_outside_the_pulled_back_frustum_make_no_quads() {
-    use crate::gfx::{Frustum, JoinedFrusta, world_projection};
     let view = JoinedFrusta::from(Frustum::from_view_projection(world_projection(
         70.0,
         16.0 / 9.0,
@@ -443,7 +467,6 @@ fn particles_outside_the_pulled_back_frustum_make_no_quads() {
 
 #[test]
 fn the_culled_path_applies_the_same_frustum_test() {
-    use crate::gfx::{Frustum, JoinedFrusta, world_projection};
     let view = JoinedFrusta::from(Frustum::from_view_projection(world_projection(
         70.0,
         16.0 / 9.0,
@@ -471,7 +494,6 @@ fn the_culled_path_applies_the_same_frustum_test() {
 
 #[test]
 fn a_particle_is_tested_at_its_position_this_tick_not_an_interpolated_one() {
-    use crate::gfx::{Frustum, JoinedFrusta, world_projection};
     let view = JoinedFrusta::from(Frustum::from_view_projection(world_projection(
         70.0,
         16.0 / 9.0,
@@ -1803,11 +1825,7 @@ fn a_mod_hides_only_the_particles_it_names() {
     assert!(T::ALL.iter().all(|&ty| all.hides(ty)));
 }
 
-/// #20530: with the scene engine's exact construction (the packed GUI
-/// atlas over the pack source), a mod particle draws a frame of its own
-/// sprite set, not the smoke/dust fallback.
-#[test]
-fn a_mod_sprite_set_draws_its_own_frames_from_the_packed_atlas() {
+fn spark_resources(dir: &std::path::Path) -> ResourceSource {
     fn write_png(path: &std::path::Path, rgba: [u8; 4]) {
         horizon_os::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut encoded = Vec::new();
@@ -1820,12 +1838,9 @@ fn a_mod_sprite_set_draws_its_own_frames_from_the_packed_atlas() {
         }
         horizon_os::fs::write(path, encoded).unwrap();
     }
-    let dir = horizon_os::env::temp_dir()
-        .join(format!("horizon-scene-spark-{}", horizon_os::process::id()));
-    let _ = horizon_os::fs::remove_dir_all(&dir);
-    horizon_os::fs::create_dir_all(dir.join("assets/testmod/particles")).unwrap();
-    horizon_os::fs::create_dir_all(dir.join("assets/minecraft/particles")).unwrap();
-    horizon_os::fs::write(
+    std::fs::create_dir_all(dir.join("assets/testmod/particles")).unwrap();
+    std::fs::create_dir_all(dir.join("assets/minecraft/particles")).unwrap();
+    std::fs::write(
         dir.join("assets/testmod/particles/spark.json"),
         br#"{"textures":["testmod:spark_a","testmod:spark_b"]}"#,
     )
@@ -1847,7 +1862,16 @@ fn a_mod_sprite_set_draws_its_own_frames_from_the_packed_atlas() {
         &dir.join("assets/minecraft/textures/particle/generic_0.png"),
         [128, 128, 128, 255],
     );
-    let source = ResourceSource::directory(dir.clone());
+    ResourceSource::directory(dir.to_path_buf())
+}
+
+/// #20530: with the scene engine's exact construction (the packed GUI
+/// atlas over the pack source), a mod particle draws a frame of its own
+/// sprite set, not the smoke/dust fallback.
+#[test]
+fn a_mod_sprite_set_draws_its_own_frames_from_the_packed_atlas() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = spark_resources(dir.path());
     let atlas = crate::hud::HudAtlas::build(&source).unwrap();
     let spark_keys: Vec<&String> = atlas
         .sprites
@@ -1866,7 +1890,6 @@ fn a_mod_sprite_set_draws_its_own_frames_from_the_packed_atlas() {
         &|_| 0,
         &mut verts,
     );
-    let _ = horizon_os::fs::remove_dir_all(&dir);
     assert_eq!(
         verts.len(),
         4,
@@ -1911,48 +1934,8 @@ fn a_registered_provider_moves_its_particle_from_the_packed_atlas() {
         registered,
         "providers were already registered in this process"
     );
-    fn write_png(path: &std::path::Path, rgba: [u8; 4]) {
-        horizon_os::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut encoded = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut encoded, 2, 2);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().unwrap();
-            writer.write_image_data(&rgba.repeat(4)).unwrap();
-        }
-        horizon_os::fs::write(path, encoded).unwrap();
-    }
-    let dir = horizon_os::env::temp_dir().join(format!(
-        "horizon-provider-spark-{}",
-        horizon_os::process::id()
-    ));
-    let _ = horizon_os::fs::remove_dir_all(&dir);
-    horizon_os::fs::create_dir_all(dir.join("assets/testmod/particles")).unwrap();
-    horizon_os::fs::create_dir_all(dir.join("assets/minecraft/particles")).unwrap();
-    horizon_os::fs::write(
-        dir.join("assets/testmod/particles/spark.json"),
-        br#"{"textures":["testmod:spark_a","testmod:spark_b"]}"#,
-    )
-    .unwrap();
-    horizon_os::fs::write(
-        dir.join("assets/minecraft/particles/smoke.json"),
-        br#"{"textures":["generic_0"]}"#,
-    )
-    .unwrap();
-    write_png(
-        &dir.join("assets/testmod/textures/particle/spark_a.png"),
-        [255, 0, 0, 255],
-    );
-    write_png(
-        &dir.join("assets/testmod/textures/particle/spark_b.png"),
-        [0, 0, 255, 255],
-    );
-    write_png(
-        &dir.join("assets/minecraft/textures/particle/generic_0.png"),
-        [128, 128, 128, 255],
-    );
-    let source = ResourceSource::directory(dir.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let source = spark_resources(dir.path());
     let atlas = crate::hud::HudAtlas::build(&source).unwrap();
     let mut engine = ParticleEngine::new(&source, &atlas.sprites, &atlas.translucent);
     engine.add(
@@ -1976,7 +1959,6 @@ fn a_registered_provider_moves_its_particle_from_the_packed_atlas() {
         &|_| 0,
         &mut verts,
     );
-    let _ = horizon_os::fs::remove_dir_all(&dir);
     assert_eq!(verts.len(), 4, "one quad drew");
     let mut center = [0.0f32; 3];
     for v in &verts {

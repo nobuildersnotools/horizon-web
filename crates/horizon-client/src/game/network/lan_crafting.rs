@@ -222,18 +222,25 @@ impl Game<'_> {
         menu: &mut Menu,
         op: impl FnOnce(&mut Menu, &Env) -> R,
     ) -> Option<R> {
-        self.lan.as_ref()?;
+        let host = self.lan.as_ref()?;
+        let opened = host.hub.guests[gi].menu.as_ref();
+        let limits = opened
+            .map(|opened| opened.slots.stack_limits(&self.world, opened.size))
+            .unwrap_or_default();
+        let pos = opened.and_then(|opened| opened.pos);
+        menu.set_container_limits(limits);
+        menu.set_block_pos(pos.map(|(x, y, z)| [x, y, z]));
+        self.with_own_items(gi, |host| load_player(menu, &host.hub.guests[gi]))?;
         // Crafting and cartography read and derive this level's saved maps.
         let maps = matches!(
             menu.kind(),
             Kind::Cartography | Kind::Crafting | Kind::Inventory
         )
         .then(|| {
-            let g = &self.lan.as_ref().unwrap().hub.guests[gi];
             (0..menu.slot_count())
                 .filter_map(|s| menu.slot(s).cloned())
-                .chain(g.inventory.iter().flatten().cloned())
-                .chain(g.carried.clone())
+                .chain((0..36).filter_map(|i| menu.player_item(i).cloned()))
+                .chain(menu.carried.clone())
                 .collect::<Vec<_>>()
         })
         .filter(|held| {
@@ -261,20 +268,6 @@ impl Game<'_> {
             stonecutting: host.hub.stonecutter_table(host.hub.guests[gi].uuid),
             ..self.menu_env()
         };
-        let limits = host.hub.guests[gi]
-            .menu
-            .as_ref()
-            .map(|opened| opened.slots.stack_limits(&self.world, opened.size))
-            .unwrap_or_default();
-        menu.set_container_limits(limits);
-        menu.set_block_pos(
-            host.hub.guests[gi]
-                .menu
-                .as_ref()
-                .and_then(|opened| opened.pos)
-                .map(|(x, y, z)| [x, y, z]),
-        );
-        load_player(menu, &host.hub.guests[gi]);
         menu.brewed_potion_hook = !mod_api::__private::mods().is_empty();
         menu.item_smelted_hook = menu.brewed_potion_hook;
         menu.prepare_result_hook = match menu.kind() {
@@ -304,11 +297,12 @@ impl Game<'_> {
         let item_crafted = std::mem::take(&mut menu.item_crafted);
         let crafted_counts = std::mem::take(&mut menu.crafted_counts);
         menu.drops.clear();
-        let host = self.lan.as_mut()?;
-        host.hub
-            .guests
-            .update(gi, |guest| store_player(menu, guest));
-        let guest = &host.hub.guests[gi];
+        self.with_own_items(gi, |host| {
+            host.hub
+                .guests
+                .update(gi, |guest| store_player(menu, guest));
+        })?;
+        let guest = &self.lan.as_ref()?.hub.guests[gi];
         let (conn, uuid, entity_id) = (guest.conn, guest.uuid, guest.entity_id);
         if !brewed.is_empty() || !brewed_potion_takes.is_empty() {
             self.as_guest(conn, |g| {
@@ -356,13 +350,17 @@ impl Game<'_> {
     pub(in crate::game) fn prepare_menu_craft(
         &mut self,
         uuid: u128,
+        entity_id: i32,
         name: &str,
         pos: Option<[i32; 3]>,
         menu: &mut Menu,
     ) -> bool {
         let mut result = menu.crafting_recipe_result().cloned();
         self.native_prepare_item_craft(uuid, name, pos, &mut result);
-        self.native_prepare_item_craft_result(uuid, name, pos, menu.crafting_inputs(), &mut result);
+        if let Some(player) = self.player_handle_of(uuid, entity_id as u32) {
+            let inputs = menu.crafting_inputs();
+            self.native_prepare_item_craft_result(player, name, pos, inputs, &mut result);
+        }
         let changed = menu.slot(menu.mod_crafting().map_or(0, |c| c.result)) != result.as_ref();
         menu.set_prepared_craft(result);
         changed
@@ -375,8 +373,8 @@ impl Game<'_> {
         menu: &mut Menu,
     ) -> Option<bool> {
         let guest = self.lan.as_ref()?.hub.guests.get(gi)?;
-        let (uuid, name) = (guest.uuid, guest.name.clone());
-        Some(self.prepare_menu_craft(uuid, &name, pos, menu))
+        let (uuid, id, name) = (guest.uuid, guest.entity_id, guest.name.clone());
+        Some(self.prepare_menu_craft(uuid, id, &name, pos, menu))
     }
 
     /// `InventoryMenu.slotsChanged` for guest `uuid`'s crafting grid written outside a click
@@ -415,10 +413,12 @@ impl Game<'_> {
         if mod_api::__private::listened(mod_api::HookId::PrepareItemCraft)
             || mod_api::__private::listened(mod_api::HookId::PrepareItemCraftResult)
         {
-            let name = g.name.clone();
+            let (id, name) = (g.entity_id, g.name.clone());
             let inputs = g.craft_grid.clone();
             self.native_prepare_item_craft(uuid, &name, None, &mut result);
-            self.native_prepare_item_craft_result(uuid, &name, None, &inputs, &mut result);
+            if let Some(player) = self.player_handle_of(uuid, id as u32) {
+                self.native_prepare_item_craft_result(player, &name, None, &inputs, &mut result);
+            }
         }
         let Some(host) = self.lan.as_mut() else {
             return;
@@ -476,6 +476,10 @@ impl Game<'_> {
         // handleContainerClick: window 0 is the current menu only while no other
         // window is open; a click on it behind a chest or a trade changes nothing.
         if self.guest_window_open(conn) {
+            return true;
+        }
+        if input(p.input) == Input::QuickMove && self.quick_move_into_inventory_extra(conn, p.slot)
+        {
             return true;
         }
         let Some(host) = self.lan.as_mut() else {
@@ -637,6 +641,8 @@ impl Game<'_> {
             .filter(|(window, m)| *window == p.container && m.kind() == kind)
             .map_or_else(|| Box::new(Menu::new(kind)), |(_, m)| m);
         menu.set_registry_id(Some(&menu_id));
+        menu.mod_result_hook = matches!(kind, Kind::Mod(_))
+            && mod_api::__private::listened(mod_api::HookId::MenuSlotTake);
         for &slot in &hidden {
             menu.hide_slot(slot);
         }
@@ -779,6 +785,7 @@ impl Game<'_> {
         {
             changed.push(slot);
         }
+        let mod_result_takes = menu.take_mod_result_notices();
         if let Some(host) = self.lan.as_mut() {
             *host.menus.entry(conn).or_default().crafting.machine = Some((p.container, menu));
             host.hub.inventory_clicked(conn, p, &self.world, &changed);
@@ -794,6 +801,19 @@ impl Game<'_> {
             }
         }
         self.provenance_click_after(observation, p);
+        // The inventory, block and linked slots are committed, and the click's
+        // provenance has been observed. A listener's own writes are not part
+        // of the click and no snapshot copy-back can overwrite them.
+        for (slot, taken, left) in &mod_result_takes {
+            self.native_menu_slot_take(
+                uuid,
+                &menu_id,
+                Some([pos.0, pos.1, pos.2]),
+                *slot,
+                taken,
+                left.as_ref(),
+            );
+        }
         true
     }
 
@@ -2019,17 +2039,21 @@ impl Game<'_> {
     }
 
     pub(super) fn guest_return_retained_inputs(&mut self, gi: usize) {
-        let Some(guest) = self.lan.as_ref().map(|host| &host.hub.guests[gi]) else {
-            return;
-        };
-        if guest.retained_inputs.is_empty() || guest.inventory.iter().all(Option::is_some) {
+        if self
+            .lan
+            .as_ref()
+            .is_none_or(|host| host.hub.guests[gi].retained_inputs.is_empty())
+        {
             return;
         }
-        let items = self.res.items();
-        let host = self.lan.as_mut().unwrap();
-        host.hub
-            .guests
-            .update(gi, |guest| return_retained_inputs(guest, items));
+        let res = self.res.clone();
+        self.with_own_items(gi, |host| {
+            if host.hub.guests[gi].inventory.iter().any(Option::is_none) {
+                host.hub
+                    .guests
+                    .update(gi, |guest| return_retained_inputs(guest, res.items()));
+            }
+        });
     }
 
     /// `AbstractContainerMenu.dropOrPlaceInInventory` of `stacks` for guest `gi`:
@@ -2123,7 +2147,7 @@ fn host_recipe_test(game: &mut Game<'_>, name: &str, guest_commands: bool) {
 #[cfg(test)]
 mod machine_recipe_placement_tests {
     use super::*;
-    use horizon_client::lan::{Joined, PlayerSender, guest::Guest};
+    use horizon_client::lan::{Joined, PlayerSender};
     use horizon_core::position::ChunkPos;
     use horizon_protocol::packets::{
         configuration::ClientInformation,
@@ -2394,7 +2418,7 @@ mod recipe_check_tests {
     use super::*;
     use horizon_client::{
         containers::{ModBlockEntity, ModBlockEntityFields, ModCrafting},
-        lan::{Joined, Out, PlayerSender, guest::Guest, menu::Menu as HubMenu},
+        lan::{Joined, Out, PlayerSender, menu::Menu as HubMenu},
     };
     use horizon_protocol::packets::configuration::ClientInformation;
     use std::sync::{Arc, atomic::AtomicI32, mpsc};
@@ -2621,6 +2645,10 @@ mod recipe_check_tests {
 mod lending_tests;
 
 #[cfg(test)]
+#[path = "lan_crafting/mod_result_take_tests.rs"]
+mod mod_result_take_tests;
+
+#[cfg(test)]
 #[path = "lan_crafting/stonecutter_stat_tests.rs"]
 mod stonecutter_stat_tests;
 
@@ -2651,7 +2679,7 @@ mod empty_ingredient_placement_tests {
     }
 
     use super::*;
-    use horizon_client::lan::{Joined, PlayerSender, guest::Guest};
+    use horizon_client::lan::{Joined, PlayerSender};
     use horizon_protocol::packets::{configuration::ClientInformation, recipes::PlaceRecipe};
     use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
@@ -2685,31 +2713,30 @@ mod empty_ingredient_placement_tests {
                         r#"{"enabled":["file/empty"],"disabled":[]}"#,
                     )
                     .unwrap();
-                    for (id, ingredient) in [
-                        ("direct", serde_json::json!([])),
-                        ("missing", serde_json::json!("#empty_fixture:missing")),
-                        ("tag", serde_json::json!("#empty_fixture:empty")),
-                        (
-                            "custom",
-                            serde_json::json!({"type":"empty_fixture:predicate"}),
-                        ),
-                    ] {
-                        horizon_os::fs::write(
-                            pack.join(format!("data/empty_fixture/recipe/{id}.json")),
-                            serde_json::json!({"type":"minecraft:crafting_shaped","pattern":["A"],
+                    let shaped = |ingredient: serde_json::Value| {
+                        serde_json::json!({"type":"minecraft:crafting_shaped","pattern":["A"],
                         "key":{"A":ingredient},"result":{"id":"minecraft:stick"}})
-                            .to_string(),
-                        )
-                        .unwrap();
-                    }
-                    horizon_os::fs::write(
-                        pack.join("data/empty_fixture/recipe/a_invalid.json"),
+                    };
+                    let write = |id: &str, recipe: serde_json::Value| {
+                        let file = pack.join(format!("data/empty_fixture/recipe/{id}.json"));
+                        std::fs::write(&file, recipe.to_string()).unwrap();
+                        file
+                    };
+                    write(
+                        "missing",
+                        shaped(serde_json::json!("#empty_fixture:missing")),
+                    );
+                    write("tag", shaped(serde_json::json!("#empty_fixture:empty")));
+                    write(
+                        "a_invalid",
                         serde_json::json!({"type":"minecraft:crafting_transmute",
-                    "input":"minecraft:stone","material":"#empty_fixture:missing",
-                    "result":{"id":"minecraft:stick"}})
-                        .to_string(),
-                    )
-                    .unwrap();
+                        "input":"minecraft:stone","material":"#empty_fixture:missing",
+                        "result":{"id":"minecraft:stick"}}),
+                    );
+                    write(
+                        "custom",
+                        shaped(serde_json::json!({"type":"empty_fixture:predicate"})),
+                    );
                     horizon_os::fs::write(
                         pack.join("data/empty_fixture/recipe/b_neighbor.json"),
                         serde_json::json!({"type":"minecraft:crafting_shaped","pattern":["A"],
@@ -2730,6 +2757,12 @@ mod empty_ingredient_placement_tests {
                         &[],
                         &[],
                     );
+                    // Recipes are a registry: one that does not parse refuses the whole load.
+                    let direct = write("direct", shaped(serde_json::json!([])));
+                    let refused = game.stage_world_tables(&stack, false, &resources).err();
+                    let refused = refused.map(|e| e.to_string()).unwrap_or_default();
+                    assert!(refused.contains("direct.json"), "{refused:?}");
+                    std::fs::remove_file(direct).unwrap();
                     game.world_tables = game
                         .stage_world_tables(&stack, false, &resources)
                         .unwrap()
@@ -2789,7 +2822,6 @@ mod empty_ingredient_placement_tests {
                     let ids = ["empty_fixture:tag", "empty_fixture:custom"].map(str::to_owned);
                     let index = &world_stations!(game).recipe_index;
                     for id in [
-                        "empty_fixture:direct",
                         "empty_fixture:missing",
                         "empty_fixture:a_invalid",
                         "empty_fixture:tag",

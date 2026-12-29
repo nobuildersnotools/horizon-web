@@ -1,5 +1,7 @@
 //! Cargo builds the mod dylibs and their shared dependencies without relinking the SDK.
-use super::{api, dependencies, internals, prebuilt, registry_plan, registry_rustc};
+use super::{
+    api, dependencies, internals, prebuilt, registry_plan, registry_rustc, stopped::Stopped,
+};
 use crate::{
     i18n::{tr, trf},
     rust_toolchain::Toolchain,
@@ -184,10 +186,16 @@ fn stage_shared_libraries(
 }
 
 pub(super) struct Options<'a> {
-    pub consent: Option<&'a dyn Fn(&super::RegistryInventory) -> bool>,
+    pub consent: &'a super::approval::DependencyConsent<'a>,
     pub adapter: &'a Path,
     pub diagnostics: super::Diagnostics,
     pub on_timings: &'a dyn Fn(Option<PathBuf>),
+    /// Told cargo's units done and in all, as its progress bar counts them.
+    pub on_units: &'a dyn Fn(usize, usize),
+    /// Told the steps of copying and patching the game's functions.
+    pub on_step: &'a dyn Fn(super::Step),
+    /// Gets the mods that took other versions than the ones they locked.
+    pub moved: &'a std::cell::RefCell<std::collections::BTreeSet<String>>,
 }
 
 fn configure_cargo_timings(command: &mut std::process::Command, timings: bool) {
@@ -251,7 +259,7 @@ pub(super) fn compile(
     declared: &[Vec<dependencies::Dependency>],
     resolution: &dependencies::Resolution,
     options: Options<'_>,
-) -> Result<(PathBuf, Vec<PathBuf>), String> {
+) -> Result<(PathBuf, Vec<PathBuf>), Stopped> {
     let sdk = prebuilt::identity(game)?;
     let lock = sdk.registry_lock.as_ref().ok_or_else(|| tr("The prebuilt SDK does not declare a locked registry graph; install an SDK that supports registry-bearing native mods").to_string())?;
     let mut patches = sdk.registry_patches.clone().ok_or_else(|| {
@@ -298,7 +306,8 @@ pub(super) fn compile(
     if out.exists() {
         fs::rename(out, &previous).map_err(|e| e.to_string())?;
     }
-    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    // The mods' folder is there without any mod too ([`super::culprit`] builds that).
+    fs::create_dir_all(out.join("native-api")).map_err(|e| e.to_string())?;
     let template = api::template(&game.join(super::api_route::TEMPLATE))?;
     let mut bindings = BTreeMap::new();
     let mut members = Vec::new();
@@ -318,9 +327,10 @@ pub(super) fn compile(
         let project = &projects[index];
         let bundle = project.bundle;
         let id = &bundle.manifest.id;
+        let its_own = |error: String| Stopped::from(error).while_on(id);
         // Validate the whole local manifest closure without copying or executing its code.
         let inert = out.join("validation").join(id);
-        super::registry_generate::stage(bundle, &inert)?;
+        super::registry_generate::stage(bundle, &inert, false)?;
         let relative = format!("native-api/{id}");
         let dest = out.join(&relative);
         super::copy_bundle(bundle, &dest)?;
@@ -335,6 +345,7 @@ pub(super) fn compile(
                 .map_err(|e| e.to_string())?
                 .parse()
                 .map_err(|e| format!("Cargo.toml: {e}"))?;
+            prebuilt::leave_out_unused(&mut manifest);
             let mut named = super::registry_generate::rewrite_dependencies(
                 bundle,
                 &local,
@@ -372,7 +383,7 @@ pub(super) fn compile(
                     })
                     .collect();
                 let enabled = dependencies::rewrite(id, &mut manifest, &targets)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| its_own(e.to_string()))?;
                 let dependency = wrapper_edge(
                     &relative,
                     &project.package,
@@ -384,7 +395,7 @@ pub(super) fn compile(
                     .entry("lib")
                     .or_insert_with(|| toml::Table::new().into())
                     .as_table_mut()
-                    .ok_or(tr("Invalid lib table"))?;
+                    .ok_or_else(|| its_own(tr("Invalid lib table").into()))?;
                 lib.insert(
                     "crate-type".into(),
                     vec![toml::Value::String("dylib".into())].into(),
@@ -410,8 +421,8 @@ pub(super) fn compile(
                     ),
                 )
                 .map_err(|e| e.to_string())?;
-                let mut source = fs::read_to_string(&root).map_err(|e| e.to_string())?;
-                prebuilt::check_entry_root(&source, id)?;
+                let mut source = fs::read_to_string(&root).map_err(|e| its_own(e.to_string()))?;
+                prebuilt::check_entry_root(&source, id).map_err(its_own)?;
                 source.push_str("\n#[allow(unsafe_code)]\n#[path = \"__horizon_entry.rs\"] mod __horizon_entry;\n");
                 fs::write(root, source).map_err(|e| e.to_string())?;
             }
@@ -494,7 +505,9 @@ pub(super) fn compile(
         projects,
         &sdk,
         options.diagnostics.verbose,
-    )?;
+        options.on_step,
+    )
+    .map_err(Stopped::preparing_patch)?;
     if let Some(patch) = &patch {
         for name in &patch.names {
             let dir = patch.dir.join(name);
@@ -593,6 +606,10 @@ pub(super) fn compile(
         .collect();
     let wanted = super::crates::wanted(out, &declared_paths)?;
     let mut plan = registry_plan::Plan::read(lock, projects, &wanted)?;
+    options.moved.replace(plan.moved.clone());
+    for note in &plan.notes {
+        super::append_log(note)?;
+    }
     plan.authorize_game_patches(&patches);
     registry_plan::apply_patches(out, &patches)?;
     fs::write(
@@ -603,9 +620,12 @@ pub(super) fn compile(
     plan.fetch_with_patches(rust, out, &patches, options.diagnostics.verbose)?;
     let metadata = super::registry_inventory::read(rust, out)
         .map_err(|error| plan.explain_resolution(error))?;
-    let lock = super::read_lock(out)?;
+    let mut lock = super::read_lock(out)?;
     let resolved = super::registry_lock::RegistryLock::parse(&lock)?;
     plan.check(&resolved)?;
+    for note in plan.private_changes(&resolved)? {
+        super::append_log(&note)?;
+    }
     let mut game_names = plan.game.game_package_names();
     for registry in patches.values() {
         for name in registry.as_table().expect("validated SDK patches").keys() {
@@ -613,14 +633,17 @@ pub(super) fn compile(
         }
     }
     super::crates::check_game_graph_names(out, &lock, &game_names)?;
-    let (inventory, providers) = metadata.inventory(
+    let (mut inventory, providers) = metadata.inventory(
         &super::registry_lock::RegistryLock::default(),
         links,
         &plan.game,
     )?;
-    if inventory.added_crates > 0 && !options.consent.is_some_and(|ask| ask(&inventory)) {
-        return Err(crate::i18n::tr("Registry dependency compilation was not approved").into());
-    }
+    let local_macros = metadata.local_macros(&out.join("native-api"))?;
+    inventory.proc_macros.extend(local_macros);
+    inventory.proc_macros.sort_unstable();
+    let asks = inventory.added_crates > 0
+        || !inventory.build_scripts.is_empty()
+        || !inventory.proc_macros.is_empty();
     let shared = stage_shared_libraries(
         out,
         &sdk_root,
@@ -632,9 +655,10 @@ pub(super) fn compile(
     )?;
     if let Some((provider, _)) = &shared {
         // Resolve the new local edges offline. Their addition may not move any pinned
-        // identity or attach new registry edges to the already-approved dependency graph.
+        // identity or attach new registry edges to the validated dependency graph.
         super::registry_inventory::read(rust, out)?;
-        let linked = super::registry_lock::RegistryLock::parse(&super::read_lock(out)?)?;
+        lock = super::read_lock(out)?;
+        let linked = super::registry_lock::RegistryLock::parse(&lock)?;
         if !resolved.unchanged_with_added_local(linked, SHARED) {
             return Err(
                 tr("Sharing registry dependencies changed the pinned package graph").into(),
@@ -647,6 +671,16 @@ pub(super) fn compile(
                 link_args: sibling_link_args(),
             },
         );
+    }
+    if asks {
+        // Review the final lock consumed by the offline, locked build, including
+        // the shared library package when present.
+        (options.consent)(&inventory, &lock, sdk.commit())?;
+        if super::read_lock(out)? != lock {
+            return Err(
+                tr("Sharing registry dependencies changed the pinned package graph").into(),
+            );
+        }
     }
     let mut externs = prebuilt::wrapper_externs(&deps)?;
     externs.insert("mod_vocab".into(), prebuilt::library(&deps, "mod_vocab")?);
@@ -687,6 +721,10 @@ pub(super) fn compile(
     if options.diagnostics.timings {
         clear_stale_timing_report(target_dir);
     }
+    // Cargo draws its bar only on a terminal unless told to; into a pipe it needs a width too.
+    command
+        .env("CARGO_TERM_PROGRESS_WHEN", "always")
+        .env("CARGO_TERM_PROGRESS_WIDTH", "80");
     let wrapper = compiler_plan(rust, game, bindings);
     wrapper.configure(&mut command, &out.join("rustc-plan.json"), options.adapter)?;
     let messages = out.join("cargo-messages.jsonl");
@@ -697,10 +735,16 @@ pub(super) fn compile(
         command,
         tr("Compiling registry mod libraries"),
         verbose,
-        |_| {},
+        |line| {
+            for event in super::parse_cargo(line) {
+                if let super::Cargo::Progress(done, total) = event {
+                    (options.on_units)(done, total);
+                }
+            }
+        },
         |stdout| {
             streamed = Some(super::registry_runtime::Outputs::stream(
-                std::io::BufReader::new(stdout),
+                stdout,
                 &mut messages_file,
                 |rendered| {
                     if verbose {
@@ -713,11 +757,14 @@ pub(super) fn compile(
     if options.diagnostics.timings {
         (options.on_timings)(timing_report_path(target_dir));
     }
+    if matches!(&result, Err(failure) if failure.error == super::CANCELLED) {
+        return Err(super::CANCELLED.to_string().into());
+    }
     let outputs = match (streamed.transpose(), &result) {
         (Ok(Some(outputs)), _) => outputs,
-        (Ok(None), Err(failure)) => return Err(failure.error.clone()),
-        (Ok(None), Ok(())) => return Err("Cargo build messages were not read".to_string()),
-        (Err(error), _) => return Err(streamed_failure(error, &result)),
+        (Ok(None), Err(failure)) => return Err(failure.error.clone().into()),
+        (Ok(None), Ok(())) => return Err("Cargo build messages were not read".into()),
+        (Err(error), _) => return Err(streamed_failure(error, &result).into()),
     };
     if let Some(patch) = &patch {
         patch.log()?;
@@ -728,7 +775,7 @@ pub(super) fn compile(
         if error.contains("E0277") || error.contains("E0308") {
             error.push_str(&format!("\n\n{}", crate::i18n::tr("SDK values keep the SDK's Rust crate identities. A registry-built copy of a trait or type is not interchangeable, even at the same version. Type mismatches are refused; SDK libraries are never substituted.")));
         }
-        return Err(error);
+        return Err(error.into());
     }
     let binary = game.join("bin").join(if cfg!(windows) {
         "horizon-client.exe"
@@ -805,7 +852,8 @@ pub(super) fn compile(
                 return Err(format!(
                     "Native runtime output {} conflicts with an immutable SDK library",
                     library.display()
-                ));
+                )
+                .into());
             }
         } else {
             runtime.push(library);
@@ -1268,13 +1316,20 @@ mod tests {
             &declared,
             &resolution,
             Options {
-                consent: Some(&|inventory| {
+                consent: &|inventory, _, _| {
                     eprintln!("{}\n{}", inventory.label(), inventory.detail());
-                    approve
-                }),
+                    if approve {
+                        Ok(())
+                    } else {
+                        Err(inventory.refusal())
+                    }
+                },
                 adapter: &adapter,
                 diagnostics: super::super::Diagnostics::default(),
                 on_timings: &|_| {},
+                on_units: &|_, _| {},
+                on_step: &|_| {},
+                moved: &Default::default(),
             },
         );
         if approve {

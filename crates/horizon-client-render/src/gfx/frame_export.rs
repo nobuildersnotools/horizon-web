@@ -9,7 +9,7 @@
     )
 )]
 
-use super::{GpuChecks, Renderer, Result, copy_frame_into, drawable_size, padded_row};
+use super::{GpuChecks, Renderer, Result, copy_frame_into, drawable_size, gpu_wait, padded_row};
 use horizon_os::thread::{self, JoinHandle};
 use horizon_os::time::{Duration, Instant};
 use std::{
@@ -112,16 +112,31 @@ impl Readbacks {
                     slice.map_async(wgpu::MapMode::Read, move |status| {
                         let _ = mapped.try_send(status);
                     });
-                    device
-                        .poll(wgpu::PollType::Wait {
-                            submission_index: copy.submission,
-                            timeout: Some(Duration::from_secs(10)),
-                        })
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                    result
-                        .recv_timeout(Duration::from_secs(10))
-                        .map_err(|e| io::Error::other(e.to_string()))?
-                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    // A cancelled export must join before the device or driver tears
+                    // down. Bound the wait between checks even on non-GL backends.
+                    let limit = Duration::from_secs(10);
+                    gpu_wait::in_slices(limit, |slice| {
+                        if control.load(Ordering::Acquire) == ABORTED {
+                            return Ok(());
+                        }
+                        gpu_wait::wait(&device, copy.submission.clone(), Some(slice))
+                    })
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                    let started = Instant::now();
+                    loop {
+                        if control.load(Ordering::Acquire) == ABORTED {
+                            return Ok(());
+                        }
+                        match result.recv_timeout(Duration::from_millis(100)) {
+                            Ok(status) => {
+                                status.map_err(io::Error::other)?;
+                                break;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                                if started.elapsed() < limit => {}
+                            Err(error) => return Err(io::Error::other(error)),
+                        }
+                    }
                     let mut rgb = recycled.try_recv().unwrap_or_default();
                     {
                         let mapped = slice
@@ -255,9 +270,19 @@ impl Readbacks {
     fn abort(&mut self) {
         self.state.store(ABORTED, Ordering::Release);
         self.begin_finish();
-        // A mapped copy may still be waiting on the device. Its worker owns
-        // everything it needs until the wait returns.
-        self.worker.take();
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        // Give the worker two poll slices to release the device before driver
+        // shutdown. A driver stuck inside a call must not hang the game thread.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !worker.is_finished() {
+            if Instant::now() >= deadline {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = worker.join();
     }
 }
 
@@ -543,17 +568,11 @@ mod tests {
         assert!(!readbacks.is_finished());
         readbacks.abort();
         assert!(now.elapsed() < Duration::from_secs(5));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match receiver.try_recv() {
-                Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) if Instant::now() < deadline => thread::yield_now(),
-                frame => panic!(
-                    "expected the aborted worker to disconnect, got {}",
-                    frame.is_ok()
-                ),
-            }
-        }
+        // A detached worker still owns the sender until its next cancellation check.
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 
     #[test]

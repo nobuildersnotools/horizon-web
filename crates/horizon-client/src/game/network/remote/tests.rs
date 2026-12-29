@@ -1,4 +1,17 @@
 use super::super::api_values::TryIntoApi;
+use super::super::{
+    Screen,
+    execution_role::ExecutionRole,
+    native_entity_refs::tests::{with_client_game, with_game},
+};
+use horizon_client::{chunk::Chunk, level_loading::Reason, mobs::Mob, motion::PlayerMotion};
+use horizon_core::geometry::Vec3;
+use horizon_protocol::{
+    connection::Pipe,
+    entity_data::{Value, serializer},
+    packets::play::{self, Clientbound as C, SpawnInfo},
+};
+use std::sync::Arc;
 
 #[path = "sync_parity_tests.rs"]
 mod sync_parity_tests;
@@ -18,7 +31,7 @@ fn vehicle_tick_groups_boat_pushes_and_preserves_the_drivers_codec() {
     use crate::game::{boats::Boat, native_entity_refs::tests::with_client_game};
 
     with_client_game(|game| {
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "VehicleTick").unwrap();
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
         game.spawn_entity(9, 9, "minecraft:oak_boat", [1.5, 64.0, 0.5], [0.0; 3]);
@@ -68,7 +81,7 @@ fn vehicle_tick_missing_seat_still_collides_with_a_boat() {
     use crate::game::{boats::Boat, native_entity_refs::tests::with_client_game};
 
     with_client_game(|game| {
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "MissingSeat").unwrap();
         game.remote.as_mut().unwrap().level_load.finish();
         game.screen = Screen::Playing;
@@ -77,8 +90,8 @@ fn vehicle_tick_missing_seat_still_collides_with_a_boat() {
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
         game.boats
             .push(Boat::new(9, "oak".into(), Vec3::new(0.5, 64.0, 1.625), 0.0));
-        let me = game.remote.as_ref().unwrap().entity_id;
-        game.remote_set_passengers(42, &[me]);
+        // The vehicle the player sits in is gone: the tick detaches the rider and walks it.
+        game.riding = Some(42);
         game.tick_local_player(Vec::new(), Vec3::new(0.0, 0.0, 0.6), 7, None)
             .unwrap();
         let player = game.player.as_ref().unwrap();
@@ -160,8 +173,8 @@ fn vehicle_tick_travels_before_seating_and_crouches_after_dismount() {
 #[test]
 #[ignore = "daily"]
 fn menu_title_snapshot_tracks_open_replacement_and_close() {
-    super::super::native_entity_refs::tests::with_client_game(|game| {
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+    with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "menu-title-test").unwrap();
         let remote = game.remote.as_mut().unwrap();
         for value in [Some("first"), Some("replacement"), None] {
@@ -178,11 +191,10 @@ fn menu_title_snapshot_tracks_open_replacement_and_close() {
 #[test]
 #[ignore = "daily"]
 fn a_menu_the_server_opens_closes_an_open_dialog() {
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::packets::play::{self, Clientbound as C, DialogHolder};
+    use horizon_protocol::packets::play::DialogHolder;
 
-    super::super::native_entity_refs::tests::with_client_game(|game| {
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+    with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "dialog-then-menu").unwrap();
         let notice = Tag::compound([
             ("type", Tag::String("minecraft:notice".into())),
@@ -225,14 +237,10 @@ fn a_menu_the_server_opens_closes_an_open_dialog() {
 #[test]
 #[ignore = "daily"]
 fn menu_title_snapshot_follows_packet_and_close_paths() {
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::packets::play::{self, Clientbound as C};
-    use std::sync::Arc;
-
-    super::super::native_entity_refs::tests::with_client_game(|game| {
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+    with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "menu-title-paths").unwrap();
-        let menu_id = |game: &super::Game<'_>, name: &str| {
+        let menu_id = |game: &Game<'_>, name: &str| {
             game.remote
                 .as_ref()
                 .unwrap()
@@ -244,7 +252,7 @@ fn menu_title_snapshot_follows_packet_and_close_paths() {
         };
         let chest = menu_id(game, "minecraft:generic_9x3");
         let lectern = menu_id(game, "minecraft:lectern");
-        let open = |game: &mut super::Game<'_>, menu, title: &str| {
+        let open = |game: &mut Game<'_>, menu, title: &str| {
             game.handle_packet(C::OpenScreen(play::OpenScreen {
                 container: 7,
                 menu,
@@ -252,7 +260,7 @@ fn menu_title_snapshot_follows_packet_and_close_paths() {
             }))
             .unwrap();
         };
-        let snapshot = |game: &super::Game<'_>| {
+        let snapshot = |game: &Game<'_>| {
             let shared = game
                 .remote
                 .as_ref()
@@ -351,11 +359,9 @@ fn menu_title_snapshot_follows_packet_and_close_paths() {
 #[ignore = "daily"]
 fn a_vetoed_container_close_keeps_a_mod_screens_menu_reads_but_refuses_submits() {
     use horizon_client::menu::Input;
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::packets::play::{self, Clientbound as C};
     use mod_api::{ClientHost, Hooks, ModEntry, ScreenOpening, ScreenOpeningEvent};
     use mod_platform::testing::with_mods;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     /// Vetoes every screen change while armed, recording the current
     /// screen's title as the opening hook sees it.
@@ -389,8 +395,8 @@ fn a_vetoed_container_close_keeps_a_mod_screens_menu_reads_but_refuses_submits()
     )]
     .into();
     with_mods(mods, || {
-        super::super::native_entity_refs::tests::with_client_game(|game| {
-            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        with_client_game(|game| {
+            let (client, _server) = Pipe::pair();
             game.connect_local(client, "detached-menu-test").unwrap();
             let chest = game
                 .remote
@@ -401,7 +407,7 @@ fn a_vetoed_container_close_keeps_a_mod_screens_menu_reads_but_refuses_submits()
                 .unwrap()
                 .id("minecraft:generic_9x3")
                 .unwrap();
-            let open_chest = |game: &mut super::Game<'_>, title: &str| {
+            let open_chest = |game: &mut Game<'_>, title: &str| {
                 game.handle_packet(C::OpenScreen(play::OpenScreen {
                     container: 7,
                     menu: chest,
@@ -409,7 +415,7 @@ fn a_vetoed_container_close_keeps_a_mod_screens_menu_reads_but_refuses_submits()
                 }))
                 .unwrap();
             };
-            let close_chest = |game: &mut super::Game<'_>| {
+            let close_chest = |game: &mut Game<'_>| {
                 game.handle_packet(C::ContainerClose(play::ContainerClose { container: 7 }))
                     .unwrap();
             };
@@ -422,7 +428,7 @@ fn a_vetoed_container_close_keeps_a_mod_screens_menu_reads_but_refuses_submits()
                 .shared_menu_title_snapshot()
                 .unwrap();
             // The mod's own screen shows over the chest menu.
-            game.screen = super::super::Screen::Mod;
+            game.screen = Screen::Mod;
             game.native_mod_screen = Some("keeper".into());
 
             // The server closes the container; the hook vetoes taking
@@ -486,7 +492,7 @@ fn a_vetoed_container_close_keeps_a_mod_screens_menu_reads_but_refuses_submits()
             // snapshot in the removal path, the hook having seen the
             // title during the close.
             open_chest(game, "Again");
-            game.screen = super::super::Screen::Mod;
+            game.screen = Screen::Mod;
             game.native_mod_screen = Some("keeper".into());
             titles.lock().unwrap().clear();
             close_chest(game);
@@ -507,17 +513,11 @@ fn a_vetoed_container_close_keeps_a_mod_screens_menu_reads_but_refuses_submits()
 #[ignore = "daily"]
 fn stopping_a_retained_client_dig_aborts_only_once() {
     use crate::game::{Hit, native_entity_refs::tests::with_client_game};
-    use horizon_client::{chunk::Chunk, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::connection::Pipe;
     use mod_api::{
         ClientHost, ClientMiningPredictEvent, ClientPacketSendEvent, Flow, Hooks, ModEntry,
     };
     use mod_platform::testing::with_mods;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountActions {
         packets: Arc<AtomicUsize>,
@@ -606,16 +606,13 @@ fn stopping_a_retained_client_dig_aborts_only_once() {
 #[test]
 #[ignore = "daily"]
 fn remote_player_use_animation_dispatches_once() {
-    use mod_api::{Hooks, Host, ItemPart, ModEntry, Mods, Registrar, UseAnimationEvent};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use mod_api::{Hooks, Host, ItemPart, ModEntry, Mods, Registrar, UseAnimationV2Event};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     #[derive(Clone)]
     struct Part(Arc<AtomicUsize>);
     #[mod_api::horizon_part]
     impl ItemPart for Part {
-        fn use_animation(&self, _: &dyn Host, event: &mut UseAnimationEvent<'_>) {
+        fn use_animation_v2(&self, _: &dyn Host, event: &mut UseAnimationV2Event<'_>) {
             self.0.fetch_add(1, Ordering::Relaxed);
             *event.animation = mod_api::UseAnimation::Drink;
         }
@@ -636,19 +633,18 @@ fn remote_player_use_animation_dispatches_once() {
     .into();
     crate::game::api_values::install_parts(&mods).unwrap();
     mod_platform::testing::with_mods(mods, || {
-        super::super::native_entity_refs::tests::with_client_game(|game| {
-            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        with_client_game(|game| {
+            let (client, _server) = Pipe::pair();
             game.connect_local(client, "animation-client").unwrap();
             let remote = game.remote.as_mut().unwrap();
             remote.entity_id = 42;
             remote.level_players.insert(66, 789);
             let kind = remote.player_type.as_ref().unwrap().clone();
-            let mut mob =
-                horizon_client::mobs::Mob::new(66, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
+            let mut mob = Mob::new(66, kind, Vec3::ZERO, 0.0);
             mob.extra.using_item = 1;
             mob.extra.set_slot_stack(
                 horizon_items::equipment::MAINHAND,
-                Some(horizon_client::items::ItemStack::new("minecraft:bow", 1)),
+                Some(ItemStack::new("minecraft:bow", 1)),
             );
             game.mobs.push(mob);
             game.tick_remote_entities(false);
@@ -669,14 +665,7 @@ fn remote_player_use_animation_dispatches_once() {
 #[test]
 #[ignore = "daily"]
 fn update_attributes_answers_the_local_players_living_reads() {
-    use super::super::native_entity_refs::tests::with_client_game;
-    use horizon_client::{mobs::Mob, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::{
-        buf::Reader,
-        connection::Pipe,
-        packets::play::{self, Clientbound as C},
-    };
+    use horizon_protocol::buf::Reader;
 
     with_client_game(|game| {
         let (client, _server) = Pipe::pair();
@@ -764,15 +753,7 @@ fn update_attributes_answers_the_local_players_living_reads() {
 #[test]
 #[ignore = "daily"]
 fn client_sleep_metadata_and_tick_preserve_shape_and_authoritative_positions() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_client::{chunk::Chunk, mobs::Mob, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::{
-        buf::Reader,
-        connection::Pipe,
-        entity_data::{Value, serializer},
-        packets::play::{self, Clientbound as C},
-    };
+    use horizon_protocol::buf::Reader;
 
     let deliver = |game: &mut super::super::Game<'_>, packet: C| {
         let body = packet.encode();
@@ -895,6 +876,14 @@ fn client_sleep_metadata_and_tick_preserve_shape_and_authoritative_positions() {
             assert_eq!(other.position, at, "other metadata: {case:?}");
             assert_eq!(other.previous, at, "other old position: {case:?}");
             assert_eq!((other.head_pitch, other.previous_head_pitch), (0.0, 0.0));
+            // LivingEntity.getBedOrientation: the bed's, whole or not, and
+            // null where the client has no bed (`bed_facing_code`).
+            let bed = name != "minecraft:stone" && head[0] == 5;
+            assert_eq!(
+                other.extra.ints[1],
+                if bed { 1 } else { 5 },
+                "bed orientation: {case:?}"
+            );
             assert_eq!(game.sleeping, Some(head));
             assert_eq!(game.sleep_timer, 0);
 
@@ -954,13 +943,6 @@ fn client_sleep_metadata_and_tick_preserve_shape_and_authoritative_positions() {
 #[test]
 #[ignore = "daily"]
 fn mods_replace_and_cancel_received_chat() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{self, Clientbound as C},
-    };
-
     struct Censor;
     #[mod_api::__subscriptions]
     impl mod_api::Hooks for Censor {
@@ -991,7 +973,7 @@ fn mods_replace_and_cancel_received_chat() {
             mod_api::Flow::Continue
         }
     }
-    mod_platform::__private::install(std::sync::Arc::from([mod_api::ModEntry::new(
+    mod_platform::__private::install(Arc::from([mod_api::ModEntry::new(
         "test-chat-received",
         Box::new(Censor),
     )]));
@@ -1004,15 +986,23 @@ fn mods_replace_and_cancel_received_chat() {
             let chat = &game.remote.as_ref().unwrap().chat;
             chat.iter().map(|(line, _)| line.clone()).collect()
         };
-        let system = |content: &str| {
+        let system = |content: &str, overlay| {
             C::SystemChat(play::SystemChat {
                 content: Tag::String(content.into()),
-                overlay: false,
+                overlay,
             })
         };
-        game.handle_packet(system("hello")).unwrap();
-        game.handle_packet(system("drop me")).unwrap();
+        horizon_narrator::set_status(horizon_narrator::Status::All);
+        game.handle_packet(system("hello", false)).unwrap();
+        game.handle_packet(system("drop me", false)).unwrap();
         assert_eq!(lines(game), ["[server] hello"]);
+        game.handle_packet(system("bar hello", true)).unwrap();
+        let bar = game.titles.overlay.as_ref().unwrap().plain();
+        assert_eq!(bar, "[server] bar hello");
+        // The narrator says what the server sent, not what the mod shows, and nothing it dropped.
+        let mut said = horizon_narrator::recent();
+        said.retain(|line| line.contains("hello") || line.contains("drop me"));
+        assert_eq!(said, ["hello", "bar hello"]);
 
         game.settings.chat_delay = 1.0;
         let disguised = |message: &str| {
@@ -1038,291 +1028,12 @@ fn mods_replace_and_cancel_received_chat() {
     });
 }
 
-/// The split chat contracts: `client_chat_receive_game` edits and cancels
-/// non-overlay lines and `client_chat_receive_overlay` edits and cancels
-/// action-bar lines, each without the combined hook.
-#[test]
-#[ignore = "daily"]
-fn split_chat_contracts_edit_and_cancel_by_surface() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{self, Clientbound as C},
-    };
-
-    struct Split;
-    #[mod_api::__subscriptions]
-    impl mod_api::Hooks for Split {
-        fn client_chat_receive_game(
-            &self,
-            _: &mut dyn mod_api::ClientHost,
-            event: &mut mod_api::ClientChatReceiveGameEvent<'_>,
-        ) -> mod_api::Flow {
-            use mod_api::text::TextContent;
-            let TextContent::Literal(text) = &event.message.content else {
-                return mod_api::Flow::Continue;
-            };
-            if text.contains("drop") {
-                return mod_api::Flow::Cancel;
-            }
-            if event.system {
-                *event.message = mod_api::Text::literal(format!("[game] {text}"));
-            }
-            mod_api::Flow::Continue
-        }
-        fn client_chat_receive_overlay(
-            &self,
-            _: &mut dyn mod_api::ClientHost,
-            event: &mut mod_api::ClientChatReceiveOverlayEvent<'_>,
-        ) -> mod_api::Flow {
-            use mod_api::text::TextContent;
-            let TextContent::Literal(text) = &event.message.content else {
-                return mod_api::Flow::Continue;
-            };
-            if text.contains("hide") {
-                return mod_api::Flow::Cancel;
-            }
-            *event.message = mod_api::Text::literal(format!("[overlay] {text}"));
-            mod_api::Flow::Continue
-        }
-    }
-    mod_platform::__private::install(std::sync::Arc::from([mod_api::ModEntry::new(
-        "test-chat-split",
-        Box::new(Split),
-    )]));
-
-    with_game(|game| {
-        game.options.execution_role = ExecutionRole::Client;
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "ChatSplitTest").unwrap();
-        let lines = |game: &super::super::Game| -> Vec<String> {
-            game.remote
-                .as_ref()
-                .unwrap()
-                .chat
-                .iter()
-                .map(|(line, _)| line.clone())
-                .collect()
-        };
-        let system = |content: &str, overlay: bool| {
-            C::SystemChat(play::SystemChat {
-                content: Tag::String(content.into()),
-                overlay,
-            })
-        };
-        game.handle_packet(system("hello", false)).unwrap();
-        game.handle_packet(system("drop me", false)).unwrap();
-        assert_eq!(lines(game), ["[game] hello"]);
-
-        game.handle_packet(system("status", true)).unwrap();
-        assert_eq!(
-            game.titles
-                .overlay
-                .as_ref()
-                .map(horizon_client::text::Text::plain)
-                .as_deref(),
-            Some("[overlay] status")
-        );
-        game.titles.overlay = None;
-        game.handle_packet(system("hide this", true)).unwrap();
-        assert!(game.titles.overlay.is_none(), "cancelled overlay never shows");
-        assert_eq!(lines(game), ["[game] hello"], "overlay stays out of chat");
-    });
-}
-
-/// The split send contract dispatches after the combined hook: the
-/// combined edit reaches it, `original_message` stays as typed, its own
-/// edit and cancel apply, and a combined cancel means it is not asked.
-#[test]
-#[ignore = "daily"]
-fn split_chat_send_dispatches_after_combined() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_protocol::connection::Pipe;
-    use std::sync::Mutex;
-
-    static SEEN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-    struct Send;
-    #[mod_api::__subscriptions]
-    impl mod_api::Hooks for Send {
-        fn client_chat(
-            &self,
-            _: &mut dyn mod_api::ClientHost,
-            event: &mut mod_api::ClientChatEvent<'_>,
-        ) -> mod_api::Flow {
-            if event.message.contains("block") {
-                return mod_api::Flow::Cancel;
-            }
-            if event.message.contains("edit") {
-                *event.message = format!("{} combined", event.message);
-            }
-            mod_api::Flow::Continue
-        }
-        fn client_chat_send(
-            &self,
-            _: &mut dyn mod_api::ClientHost,
-            event: &mut mod_api::ClientChatSendEvent<'_>,
-        ) -> mod_api::Flow {
-            SEEN.lock()
-                .unwrap()
-                .push((event.original_message.to_string(), event.message.clone()));
-            if event.message.contains("drop") {
-                return mod_api::Flow::Cancel;
-            }
-            if event.message.contains("edit") {
-                *event.message = format!("{} split", event.message);
-            }
-            mod_api::Flow::Continue
-        }
-    }
-    mod_platform::__private::install(std::sync::Arc::from([mod_api::ModEntry::new(
-        "test-chat-send-split",
-        Box::new(Send),
-    )]));
-
-    with_game(|game| {
-        game.options.execution_role = ExecutionRole::Client;
-        let (client, _server) = Pipe::pair();
-        game.connect_local(client, "ChatSendSplitTest").unwrap();
-        game.send_chat_from_screen("hello");
-        game.send_chat_from_screen("edit me");
-        game.send_chat_from_screen("drop this");
-        game.send_chat_from_screen("block this");
-        assert_eq!(
-            *SEEN.lock().unwrap(),
-            [
-                ("hello".into(), "hello".into()),
-                ("edit me".into(), "edit me combined".into()),
-                ("drop this".into(), "drop this".into()),
-            ],
-            "combined cancel is not asked, original stays as typed"
-        );
-    });
-}
-
-/// With only the split send hook listened to, unchanged and edited
-/// messages reach the server and a cancel sends nothing, so the combined
-/// listener above cannot mask a missing split gate.
-#[test]
-#[ignore = "daily"]
-fn split_chat_send_only_listener_reaches_server() {
-    use super::super::{
-        execution_role::ExecutionRole, native_client_session::tests::logged_client,
-        native_entity_refs::tests::with_game,
-    };
-    use horizon_protocol::packets::{Empty, configuration as cfg, login, play::Serverbound as S};
-    use std::sync::Mutex;
-
-    static SEEN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-    struct SendOnly;
-    #[mod_api::__subscriptions]
-    impl mod_api::Hooks for SendOnly {
-        fn client_chat_send(
-            &self,
-            _: &mut dyn mod_api::ClientHost,
-            event: &mut mod_api::ClientChatSendEvent<'_>,
-        ) -> mod_api::Flow {
-            SEEN.lock()
-                .unwrap()
-                .push((event.original_message.to_string(), event.message.clone()));
-            if event.message.contains("drop") {
-                return mod_api::Flow::Cancel;
-            }
-            if event.message.contains("edit") {
-                *event.message = format!("{} split", event.message);
-            }
-            mod_api::Flow::Continue
-        }
-    }
-    mod_platform::testing::with_mods(
-        vec![mod_api::ModEntry::new(
-            "test-chat-send-split-only",
-            Box::new(SendOnly),
-        )]
-        .into(),
-        || {
-            with_game(|game| {
-                game.options.execution_role = ExecutionRole::Client;
-                let mut server =
-                    horizon_protocol::connection::Connection::local(logged_client(game));
-                server
-                    .reader
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                server.recv().unwrap(); // Intention.
-                server.recv().unwrap(); // Hello.
-                server
-                    .send(
-                        &login::Clientbound::LoginFinished(login::LoginFinished {
-                            profile: login::GameProfile {
-                                uuid: 42,
-                                name: "ChatSendSplitOnlyTest".into(),
-                                properties: vec![],
-                            },
-                            session: 1,
-                            options: 0,
-                        })
-                        .encode(),
-                    )
-                    .unwrap();
-                let (id, payload) = server.recv().unwrap();
-                assert!(matches!(
-                    login::Serverbound::decode(id, &payload).unwrap(),
-                    login::Serverbound::LoginAcknowledged(_)
-                ));
-                server.recv().unwrap(); // Brand.
-                server.recv().unwrap(); // Client information.
-                server
-                    .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
-                    .unwrap();
-                let (id, payload) = server.recv().unwrap();
-                assert!(matches!(
-                    cfg::Serverbound::decode(id, &payload).unwrap(),
-                    cfg::Serverbound::FinishConfiguration(_)
-                ));
-
-                game.send_chat_from_screen("hello");
-                game.send_chat_from_screen("edit me");
-                game.send_chat_from_screen("drop this");
-                // A FIFO punch fences the chat packets ahead of it.
-                game.send(S::Punch(Empty));
-                let mut sent = Vec::new();
-                loop {
-                    let (id, payload) = server.recv().unwrap();
-                    match S::decode(id, &payload).unwrap() {
-                        S::Chat(chat) => sent.push(chat.message),
-                        S::Punch(_) => break,
-                        _ => {}
-                    }
-                }
-                assert_eq!(sent, ["hello", "edit me split"]);
-                assert_eq!(
-                    *SEEN.lock().unwrap(),
-                    [
-                        ("hello".into(), "hello".into()),
-                        ("edit me".into(), "edit me".into()),
-                        ("drop this".into(), "drop this".into()),
-                    ],
-                    "original stays as typed, cancel sends nothing"
-                );
-            });
-        },
-    );
-}
-
 /// `ChatListener.handleSystemMessage`: with Hide Matched Names on (its default), a system
 /// line's `<Name>` is matched against the player list's discovered names, and a hidden
 /// player's line is dropped even after their player-list entry is gone.
 #[test]
 #[ignore = "daily"]
 fn hide_matched_names_drops_hidden_players_system_chat() {
-    use super::super::native_entity_refs::tests::with_client_game;
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{self, Clientbound as C},
-    };
-
     with_client_game(|game| {
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "hide-matched-names").unwrap();
@@ -1381,9 +1092,6 @@ fn hide_matched_names_drops_hidden_players_system_chat() {
 #[test]
 #[ignore = "daily"]
 fn mod_chat_needs_a_joined_player_and_what_the_chat_option_allows() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_protocol::connection::Pipe;
-
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
         assert!(mod_api::prelude::NetworkClientHost::send_chat(game, "/warp spawn").is_err());
@@ -1409,8 +1117,7 @@ fn mod_chat_needs_a_joined_player_and_what_the_chat_option_allows() {
 #[test]
 #[ignore = "daily"]
 fn a_mod_chat_line_shows_locally_and_sends_nothing() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_protocol::connection::{Connection, Pipe};
+    use horizon_protocol::connection::Connection;
 
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
@@ -1445,7 +1152,6 @@ fn a_mod_chat_line_shows_locally_and_sends_nothing() {
 #[test]
 #[ignore = "daily"]
 fn a_mods_tagged_chat_line_replaces_and_removes_on_the_windows_own_chat() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
     use horizon_client::{
         chat::{ChatAbilities, ChatVisibility},
         crash::{ModCall, enter_native_mod},
@@ -1522,9 +1228,7 @@ fn a_mods_tagged_chat_line_replaces_and_removes_on_the_windows_own_chat() {
 #[test]
 #[ignore = "daily"]
 fn a_mods_tagged_chat_line_replaces_and_removes_on_a_connections_chat() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
     use horizon_client::crash::{ModCall, enter_native_mod};
-    use horizon_protocol::connection::Pipe;
     use mod_api::prelude::NetworkClientHost;
 
     with_game(|game| {
@@ -1586,13 +1290,7 @@ fn a_mods_tagged_chat_line_replaces_and_removes_on_a_connections_chat() {
 #[test]
 #[ignore = "daily"]
 fn a_demo_server_opens_the_intro_and_adds_its_help_lines() {
-    use super::super::{
-        Screen, execution_role::ExecutionRole, native_entity_refs::tests::with_game,
-    };
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{Clientbound as C, GameEvent},
-    };
+    use horizon_protocol::packets::play::GameEvent;
 
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
@@ -1631,10 +1329,7 @@ fn a_demo_server_opens_the_intro_and_adds_its_help_lines() {
 #[test]
 #[ignore = "daily"]
 fn a_rejected_open_screen_retires_the_previous_menu_but_a_rejected_mount_does_not() {
-    use super::super::{Screen, native_entity_refs::tests::with_game};
-    use horizon_client::{items::ItemStack, mobs::Mob};
-    use horizon_core::{geometry::Vec3, nbt::Tag};
-    use horizon_protocol::packets::play::{self, Clientbound as C, MountScreenOpen, OpenScreen};
+    use horizon_protocol::packets::play::{MountScreenOpen, OpenScreen};
 
     with_game(|game| {
         let (mut reader, _writer) = connect_menu_test(game);
@@ -1653,7 +1348,7 @@ fn a_rejected_open_screen_retires_the_previous_menu_but_a_rejected_mount_does_no
             .set_read_timeout(Some(std::time::Duration::from_millis(200)))
             .unwrap();
         while reader.recv().is_ok() {}
-        let open_previous = |game: &mut super::Game<'_>| {
+        let open_previous = |game: &mut Game<'_>| {
             let remote = game.remote.as_mut().unwrap();
             remote.menu.set(Some((7, "minecraft:generic_9x3".into())));
             let generation = remote.menu.generation;
@@ -1717,10 +1412,8 @@ fn a_rejected_open_screen_retires_the_previous_menu_but_a_rejected_mount_does_no
 #[test]
 #[ignore = "daily"]
 fn a_remote_mount_screen_with_nine_columns_keeps_every_chest_slot() {
-    use super::super::{mount_menu::CHEST, native_entity_refs::tests::with_game};
-    use horizon_client::{items::ItemStack, mobs::Mob};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::packets::play::{Clientbound as C, MountScreenOpen};
+    use super::super::mount_menu::CHEST;
+    use horizon_protocol::packets::play::MountScreenOpen;
 
     with_game(|game| {
         let (_reader, _writer) = connect_menu_test(game);
@@ -1767,6 +1460,38 @@ fn a_remote_mount_screen_with_nine_columns_keeps_every_chest_slot() {
     });
 }
 
+/// `handleSetSpawn` keeps the spawn's dimension, so a compass points at a spawn
+/// outside the Overworld.
+#[test]
+#[ignore = "daily"]
+fn a_servers_spawn_keeps_its_dimension_for_the_compass() {
+    use horizon_protocol::packets::play::{GlobalPos, SetDefaultSpawnPosition};
+    with_game(|game| {
+        let (_reader, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        // The Nether's spawn lies outside the border of the level the player is in.
+        game.border.set_size(100.0);
+        for (dimension, pos) in [
+            ("minecraft:the_nether", [500, 70, -900]),
+            ("minecraft:overworld", [5, 70, -9]),
+        ] {
+            // The level state is kept for a frame.
+            game.frames += 1;
+            game.handle_packet(C::SetDefaultSpawnPosition(SetDefaultSpawnPosition {
+                pos: GlobalPos {
+                    dimension: dimension.into(),
+                    pos,
+                },
+                yaw: 0.0,
+                pitch: 0.0,
+            }))
+            .unwrap();
+            let target = game.with_item_level(|level| level.respawn.clone()).unwrap();
+            assert_eq!((&*target.dimension, target.pos), (dimension, pos));
+        }
+    });
+}
+
 /// A remote mount packet with zero or negative columns opens a mount menu
 /// with no chest (vanilla adds chest slots only for a positive count), and
 /// an absurd count is held in bounds: none of them divides by zero, indexes
@@ -1774,10 +1499,8 @@ fn a_remote_mount_screen_with_nine_columns_keeps_every_chest_slot() {
 #[test]
 #[ignore = "daily"]
 fn a_remote_mount_screen_with_zero_negative_or_absurd_columns_opens_safely() {
-    use super::super::{mount_menu::CHEST, native_entity_refs::tests::with_game};
-    use horizon_client::mobs::Mob;
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::packets::play::{Clientbound as C, MountScreenOpen};
+    use super::super::mount_menu::CHEST;
+    use horizon_protocol::packets::play::MountScreenOpen;
 
     with_game(|game| {
         let (_reader, _writer) = connect_menu_test(game);
@@ -1825,11 +1548,8 @@ fn a_remote_mount_screen_with_zero_negative_or_absurd_columns_opens_safely() {
 #[test]
 #[ignore = "daily"]
 fn the_hand_swap_event_keeps_whole_stacks() {
-    use super::super::native_entity_refs::tests::with_game;
-    use horizon_client::{items::ItemStack, mobs::Mob};
-    use horizon_core::geometry::Vec3;
     use horizon_items::equipment::{MAINHAND, OFFHAND};
-    use horizon_protocol::packets::play::{Clientbound as C, EntityEvent};
+    use horizon_protocol::packets::play::EntityEvent;
 
     with_game(|game| {
         let kind = game
@@ -1840,7 +1560,7 @@ fn the_hand_swap_event_keeps_whole_stacks() {
             .clone();
         let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
         sword.damage = 40;
-        sword.data_mut().custom_name = Some(horizon_core::nbt::Tag::String("Biter".into()));
+        sword.data_mut().custom_name = Some(Tag::String("Biter".into()));
         let mut shield = ItemStack::new("minecraft:shield", 1);
         shield.damage = 12;
         let mut mob = Mob::new(31, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
@@ -1926,20 +1646,15 @@ fn client_menu_slot_mapping_covers_inventory_and_containers() {
 #[test]
 #[ignore = "daily"]
 fn transactional_bucket_hands_reach_the_owning_client() {
-    use super::super::{
-        native_entity_refs::tests::with_client_game, native_guest_turn_tests::with_guests,
-    };
-    use horizon_client::{
-        items::ItemStack,
-        lan::{Out, PlayerSender},
-    };
-    use horizon_protocol::{buf::Reader, packets::play::Clientbound as C};
+    use super::super::native_guest_turn_tests::with_guests;
+    use horizon_client::lan::{Out, PlayerSender};
+    use horizon_protocol::buf::Reader;
     use mod_api::{HostTransaction, ITEM_FLUIDS, ItemPlace, ServerHost, move_resources};
 
     with_guests(|server| {
         let (tx, rx) = std::sync::mpsc::channel();
         server.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-            guest.sender = PlayerSender::new(tx, std::sync::Arc::default());
+            guest.sender = PlayerSender::new(tx, Arc::default());
             guest.selected = 2;
             guest.inventory[2] = Some(ItemStack::new("minecraft:bucket", 1));
             guest.offhand = Some(ItemStack::new("minecraft:water_bucket", 1));
@@ -1957,7 +1672,7 @@ fn transactional_bucket_hands_reach_the_owning_client() {
             spawn_menu_test(client);
             client.selected = 2;
             // Consume actual server packets through the client's ordinary handler.
-            let deliver = |client: &mut super::Game<'_>| {
+            let deliver = |client: &mut Game<'_>| {
                 let mut slots = Vec::new();
                 for out in rx.try_iter() {
                     let bodies = match out {
@@ -2041,9 +1756,8 @@ pub(crate) fn connect_menu_test(
     horizon_protocol::connection::ConnReader,
     horizon_protocol::connection::ConnWriter,
 ) {
-    use super::super::execution_role::ExecutionRole;
     use horizon_protocol::{
-        connection::{Connection, Pipe},
+        connection::Connection,
         packets::{Empty, configuration as cfg, login},
     };
     game.options.execution_role = ExecutionRole::Client;
@@ -2074,8 +1788,9 @@ pub(crate) fn connect_menu_test(
         login::Serverbound::decode(id, &body).unwrap(),
         login::Serverbound::LoginAcknowledged(_)
     ));
-    reader.recv().unwrap();
-    reader.recv().unwrap();
+    reader.recv().unwrap(); // Brand.
+    reader.recv().unwrap(); // Mod list.
+    reader.recv().unwrap(); // Client information.
     writer
         .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
         .unwrap();
@@ -2090,8 +1805,7 @@ pub(crate) fn connect_menu_test(
 #[test]
 #[ignore = "daily"]
 fn dimension_transition_screen_is_selected_at_entry_drawn_and_dropped() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_client::{hud::HudBatch, level_loading::Reason};
+    use horizon_client::hud::HudBatch;
     use mod_api::__private::game::RegistrationContextNew;
     use mod_api::{DimensionTransition, DimensionTransitionScreen};
 
@@ -2126,14 +1840,14 @@ fn dimension_transition_screen_is_selected_at_entry_drawn_and_dropped() {
         vec![mod_api::ModEntry::new("transition_test", Box::new(Arrival))].into(),
         || {
             let mut registrations = Vec::new();
-            super::Game::native_register_dimension_transition_screen(
+            Game::native_register_dimension_transition_screen(
                 &mod_api::RegistrationContext::new(),
                 &mut registrations,
             );
             horizon_client_render::dimension_transition::register(registrations);
             with_game(|game| {
                 game.options.execution_role = ExecutionRole::Client;
-                let (client, _server) = horizon_protocol::connection::Pipe::pair();
+                let (client, _server) = Pipe::pair();
                 game.connect_local(client, "TransitionTest").unwrap();
                 let mut spawn = horizon_protocol::packets::play::SpawnInfo {
                     dimension_type: 0,
@@ -2172,22 +1886,33 @@ fn dimension_transition_screen_is_selected_at_entry_drawn_and_dropped() {
     );
 }
 
+fn overworld_spawn(game_type: i32, flat: bool) -> SpawnInfo {
+    SpawnInfo {
+        dimension_type: 0,
+        dimension: "minecraft:overworld".into(),
+        game_type,
+        previous_game_type: None,
+        flat,
+        last_death: None,
+        portal_cooldown: 0,
+        sea_level: 63,
+    }
+}
+
+fn spawn_spectator(game: &mut super::Game<'_>) -> SpawnInfo {
+    let spawn = overworld_spawn(3, true);
+    game.enter_remote_dimension(&spawn, false, Reason::Other);
+    let remote = game.remote.as_mut().unwrap();
+    remote.logged_in = true;
+    remote.entity_id = 7;
+    spawn
+}
+
 /// Spawns the connected client in the overworld as entity 7, profile 42.
 pub(crate) fn spawn_menu_test(
     game: &mut super::Game<'_>,
 ) -> horizon_protocol::packets::play::SpawnInfo {
-    use horizon_client::level_loading::Reason;
-    use horizon_protocol::packets::play::SpawnInfo;
-    let spawn = SpawnInfo {
-        dimension_type: 0,
-        dimension: "minecraft:overworld".into(),
-        game_type: 0,
-        previous_game_type: None,
-        flat: true,
-        last_death: None,
-        portal_cooldown: 0,
-        sea_level: 63,
-    };
+    let spawn = overworld_spawn(0, true);
     game.enter_remote_dimension(&spawn, false, Reason::Other);
     let remote = game.remote.as_mut().unwrap();
     remote.logged_in = true;
@@ -2196,14 +1921,87 @@ pub(crate) fn spawn_menu_test(
     spawn
 }
 
+/// A player killed while away joins dead (#19556): the server sends its
+/// health, never the death packet (`handlePlayerCombatKill`). Once the level
+/// loading screen has closed, `Gui.tick` shows the death screen, or asks for
+/// the respawn when the server hides it, and the dead player doesn't fall.
+#[test]
+#[ignore = "daily"]
+fn a_player_who_joins_dead_gets_the_death_screen_or_asks_to_respawn() {
+    use horizon_protocol::packets::play::Serverbound as S;
+
+    with_game(|game| {
+        let (mut reader, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        // Its health can come before its new player (a level change on the way in).
+        game.handle_packet(C::SetHealth(play::SetHealth {
+            health: 0.0,
+            food: 20,
+            saturation: 5.0,
+        }))
+        .unwrap();
+        game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+            teleport: 1,
+            position: [8.5, 70.0, 8.5],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: 0,
+        }))
+        .unwrap();
+        assert_eq!(game.player.as_ref().unwrap().health.health(), 0.0);
+        game.streaming
+            .insert_remote(&mut game.world, Chunk::empty(0, 0));
+        let remote = game.remote.as_mut().unwrap();
+        remote.level_load.finish();
+        remote.loaded_sent = true;
+        game.tick_remote_player(true, false).unwrap();
+        assert_eq!(game.screen, Screen::Dead);
+
+        // The server hides the death screen (`immediate_respawn`): the respawn
+        // is asked for instead, and the dead player stays in the air meanwhile.
+        game.handle_packet(C::GameEvent(play::GameEvent {
+            event: 11,
+            param: 1.0,
+        }))
+        .unwrap();
+        game.screen = Screen::Playing;
+        game.tick_remote_player(true, false).unwrap();
+        assert_eq!(game.screen, Screen::Playing);
+        assert_eq!(game.player.as_ref().unwrap().position.y, 70.0);
+        reader
+            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        let respawns = std::iter::from_fn(|| reader.recv().ok())
+            .filter(|(id, body)| {
+                matches!(
+                    S::decode(*id, body),
+                    Ok(S::ClientCommand(play::ClientCommand { action: 0 }))
+                )
+            })
+            .count();
+        // One for the hidden screen; the death screen asked for none.
+        assert_eq!(respawns, 1);
+
+        // Nor is it driven by a vehicle it was riding.
+        let boat = Vec3::new(9.5, 70.0, 8.5);
+        game.boats
+            .push(crate::game::boats::Boat::new(9, "oak".into(), boat, 0.0));
+        game.riding = Some(9);
+        game.keys.insert(super::super::KeyCode::KeyW);
+        game.tick_remote_player(true, false).unwrap();
+        let at = game.player.as_ref().unwrap().position;
+        assert_eq!((at.x, at.y, at.z), (8.5, 70.0, 8.5));
+        assert_eq!(game.boats[0].position.z, 8.5);
+    });
+}
+
 /// A right-click with an empty hand on the inventory's crafting result goes to the server
 /// as a click on menu slot 0, whether the result is empty or a stack that could split.
 #[test]
 #[ignore = "daily"]
 fn an_empty_hand_right_click_on_the_crafting_result_is_sent() {
-    use super::super::{Screen, native_entity_refs::tests::with_game};
-    use horizon_client::{items::ItemStack, menu::Input};
-    use horizon_protocol::packets::play;
+    use horizon_client::menu::Input;
 
     with_game(|game| {
         let (mut reader, _writer) = connect_menu_test(game);
@@ -2240,19 +2038,14 @@ fn an_empty_hand_right_click_on_the_crafting_result_is_sent() {
 #[test]
 #[ignore = "daily"]
 fn stock_click_predictions_match_loopback_packets_with_or_without_listener() {
-    use super::super::native_entity_refs::tests::with_client_game;
     use horizon_client::menu::Input;
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::{
-        item::Stack,
-        packets::play::{self, Clientbound as C, Serverbound as S},
-    };
+    use horizon_protocol::{item::Stack, packets::play::Serverbound as S};
     use mod_api::{
         ClientHost, ContainerClickSentEvent, ContainerClickSnapshot, Hooks, ModEntry,
         PredictedClickStack,
     };
     use mod_platform::testing::with_mods;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     struct Observe(Arc<Mutex<Vec<ContainerClickSnapshot>>>);
     #[mod_api::__subscriptions]
@@ -2411,16 +2204,7 @@ fn stock_click_predictions_match_loopback_packets_with_or_without_listener() {
 #[test]
 #[ignore = "daily"]
 fn client_menu_reads_follow_packets_and_lifetimes() {
-    use super::super::{
-        Screen, execution_role::ExecutionRole, native_entity_refs::tests::with_game,
-    };
-    use horizon_client::level_loading::Reason;
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::{
-        connection::Pipe,
-        item::Stack,
-        packets::play::{self, Clientbound as C},
-    };
+    use horizon_protocol::item::Stack;
 
     with_game(|game| {
         let (mut reader, _writer) = connect_menu_test(game);
@@ -2742,12 +2526,6 @@ fn client_menu_reads_follow_packets_and_lifetimes() {
 #[test]
 #[ignore = "daily"]
 fn client_menu_close_and_button_click_reach_the_server() {
-    use super::super::{
-        Screen, execution_role::ExecutionRole, native_entity_refs::tests::with_game,
-    };
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::packets::play::{self, Clientbound as C};
-
     with_game(|game| {
         let (mut reader, _writer) = connect_menu_test(game);
         spawn_menu_test(game);
@@ -2778,7 +2556,7 @@ fn client_menu_close_and_button_click_reach_the_server() {
             .unwrap()
             .id("minecraft:loom")
             .unwrap();
-        let open = |game: &mut super::Game<'_>| {
+        let open = |game: &mut Game<'_>| {
             game.handle_packet(C::OpenScreen(play::OpenScreen {
                 container: 5,
                 menu: loom,
@@ -2839,13 +2617,6 @@ fn client_menu_close_and_button_click_reach_the_server() {
 #[test]
 #[ignore = "daily"]
 fn client_menu_destroy_carried_only_clears_creative_cursor() {
-    use super::super::{
-        Screen, execution_role::ExecutionRole, native_entity_refs::tests::with_game,
-    };
-    use horizon_client::items::ItemStack;
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::packets::play::{self, Clientbound as C};
-
     with_game(|game| {
         let (mut reader, _writer) = connect_menu_test(game);
         spawn_menu_test(game);
@@ -2932,9 +2703,9 @@ fn client_menu_destroy_carried_only_clears_creative_cursor() {
 #[test]
 #[ignore = "daily"]
 fn a_server_container_close_takes_down_any_screen() {
-    use super::super::{Screen, books::BookScreen, native_entity_refs::tests::with_game};
-    use horizon_client::{containers::BlockEntity, signs::SignData};
-    use horizon_protocol::packets::play::{self, Clientbound as C, Serverbound as S};
+    use super::super::books::BookScreen;
+    use horizon_client::signs::SignData;
+    use horizon_protocol::packets::play::Serverbound as S;
 
     with_game(|game| {
         let (mut reader, _writer) = connect_menu_test(game);
@@ -2960,7 +2731,7 @@ fn a_server_container_close_takes_down_any_screen() {
             }
             packets
         };
-        let close = |game: &mut super::Game<'_>| {
+        let close = |game: &mut Game<'_>| {
             game.handle_packet(C::ContainerClose(play::ContainerClose { container: 0 }))
                 .unwrap();
         };
@@ -3027,8 +2798,8 @@ fn a_server_container_close_takes_down_any_screen() {
 #[ignore = "daily"]
 fn broken_registry_configuration_stops_join_and_reconfiguration() {
     use super::{Dynamic, Event, Received};
-    use std::{sync::Arc, time::Instant};
-    super::super::native_entity_refs::tests::with_client_game(|game| {
+    use std::time::Instant;
+    with_client_game(|game| {
         let mut broken = Dynamic::default();
         broken.registries.insert(
             "minecraft:timeline".into(),
@@ -3048,7 +2819,7 @@ fn broken_registry_configuration_stops_join_and_reconfiguration() {
             },
             Event::Reconfigured(2, broken.clone()),
         ] {
-            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            let (client, _server) = Pipe::pair();
             game.connect_local(client, "BrokenRegistries").unwrap();
             let previous = game.remote.as_ref().unwrap().registries.clone();
             let why = game.set_registries(broken.clone()).unwrap_err();
@@ -3073,11 +2844,7 @@ fn broken_registry_configuration_stops_join_and_reconfiguration() {
 #[test]
 #[ignore = "daily"]
 fn client_handles_reach_a_custom_level() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_client::level_loading::Reason;
-    use horizon_protocol::{connection::Pipe, packets::play::SpawnInfo};
     use mod_api::{DimensionKey, LevelRef};
-    use std::sync::Arc;
 
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
@@ -3099,6 +2866,7 @@ fn client_handles_reach_a_custom_level() {
         assert_eq!(game.dimension_facts_for(stale_key).coordinate_scale, 1.0);
         let mut registries = (*game.remote.as_ref().unwrap().registries).clone();
         let json = serde_json::json!({"min_y": 0, "height": 256,
+        "logical_height": 256, "has_skylight": true, "has_ceiling": false,
         "coordinate_scale": 4.0, "ambient_light": 0.3,
         "attributes": {"minecraft:gameplay/fast_lava": true},
         "horizon": {"sky": {
@@ -3154,8 +2922,6 @@ fn client_handles_reach_a_custom_level() {
             ("coordinate_scale", serde_json::json!(0.0)),
             ("coordinate_scale", serde_json::json!("NaN")),
             ("coordinate_scale", serde_json::Value::Null),
-            ("ambient_light", serde_json::json!("NaN")),
-            ("ambient_light", serde_json::Value::Null),
             ("monster_spawn_block_light_limit", serde_json::json!(16)),
             ("monster_spawn_block_light_limit", serde_json::json!(-1)),
             ("skybox", serde_json::json!("invalid")),
@@ -3174,6 +2940,21 @@ fn client_handles_reach_a_custom_level() {
             game.enter_remote_dimension(&spawn, false, Reason::Other);
             assert_eq!(game.dimension_type().coordinate_scale, 8.0, "{field}");
             assert!(game.dimension_type().fast_lava);
+        }
+        // An ambient light that is no number refuses the registries, as vanilla's codec does.
+        for value in [serde_json::json!("NaN"), serde_json::Value::Null] {
+            let mut invalid = json.clone();
+            invalid["ambient_light"] = value;
+            let mut registries = (*game.remote.as_ref().unwrap().registries).clone();
+            registries.registries.insert(
+                "minecraft:dimension_type".into(),
+                vec![(
+                    "minecraft:the_nether".into(),
+                    Some(horizon_client::scoreboard::json_to_tag(&invalid)),
+                )],
+            );
+            let why = game.set_registries(Arc::new(registries)).unwrap_err();
+            assert!(why.to_string().contains("ambient_light"), "{why}");
         }
         let min = f64::from(1.0E-5_f32);
         let max = 30_000_000.0_f64;
@@ -3253,35 +3034,19 @@ fn client_handles_reach_a_custom_level() {
 #[test]
 #[ignore = "daily"]
 fn client_handle_reads_answer_from_the_clients_copy() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_client::{
-        chunk::Chunk, first_person::Hand, level_loading::Reason, motion::PlayerMotion,
-    };
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::{
-        connection::Pipe,
-        entity_data::{Value, serializer},
-        packets::play::{self, Clientbound as C, SpawnInfo},
-    };
+    use horizon_client::first_person::Hand;
     use mod_api::{EntityRef, EquipmentSlot, GlobalPos};
-    use std::sync::Arc;
 
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "HandleReadTest").unwrap();
         let spawn = SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            game_type: 1,
-            previous_game_type: None,
-            flat: true,
             last_death: Some(play::GlobalPos {
                 dimension: "minecraft:the_nether".into(),
                 pos: [4, 70, -9],
             }),
-            portal_cooldown: 0,
-            sea_level: 63,
+            ..overworld_spawn(1, true)
         };
         game.enter_remote_dimension(&spawn, false, Reason::Other);
         let remote = game.remote.as_mut().unwrap();
@@ -3481,13 +3246,7 @@ fn client_handle_reads_answer_from_the_clients_copy() {
 #[test]
 #[ignore = "daily"]
 fn client_day_time_reads_overworld_clock_across_packets_and_levels() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{self, Clientbound as C},
-    };
     use mod_api::LevelRef;
-    use std::sync::Arc;
 
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
@@ -3701,18 +3460,79 @@ fn client_day_time_reads_overworld_clock_across_packets_and_levels() {
     });
 }
 
+/// `LevelRenderer.extractVisibleEntities` leaves out the camera entity while the view is attached
+/// to it, its name tag with it. A server filming from a named armor stand (GameUI names its
+/// stand "Switch back to first person (F5)") shows that name only once F5 detaches the view.
+#[test]
+#[ignore = "daily"]
+fn the_camera_entitys_name_tag_shows_only_once_the_view_detaches() {
+    use super::super::native_lifecycle::NativeLifecycle;
+    use horizon_client::{entities::ArmorStand, text::Text};
+
+    with_client_game(|game| {
+        game.native_lifecycle = NativeLifecycle::default();
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "CameraNameTest").unwrap();
+        spawn_spectator(game);
+        let mut stand = ArmorStand::new(42, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        stand.custom_name = Some(Text::literal("Switch back to first person (F5)"));
+        stand.name_visible = true;
+        game.armor_stands.push(stand);
+        let hint = vec!["Switch back to first person (F5)".to_owned()];
+        let behind = glam::DVec3::new(0.5, 65.0, -3.5);
+        assert_eq!(game.shown_name_tags(behind), hint, "a stand shows its name");
+        game.remote_set_camera(42);
+        assert_eq!(game.remote_camera_id(), Some(42));
+        game.view.detached = false;
+        let eye = glam::DVec3::new(0.5, 65.7775, 0.5);
+        assert!(
+            game.shown_name_tags(eye).is_empty(),
+            "the stand the view is attached to draws no name"
+        );
+        game.view.detached = true;
+        assert_eq!(game.shown_name_tags(behind), hint, "F5 shows it again");
+    });
+}
+
+/// `LivingEntityRenderer.shouldShowName` asks for the viewer's team, which a server lists under
+/// the profile name: `hideForOtherTeams` hides a player's name from another team's viewer, and
+/// shows it to a teammate and to a viewer on no team.
+#[test]
+#[ignore = "daily"]
+fn a_servers_viewer_is_on_its_team_by_its_profile_name() {
+    use super::super::native_lifecycle::NativeLifecycle;
+    use horizon_client::scoreboard::Visibility;
+
+    with_client_game(|game| {
+        game.native_lifecycle = NativeLifecycle::default();
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "ViewerTeamTest").unwrap();
+        spawn_spectator(game);
+        let remote = game.remote.as_mut().unwrap();
+        remote.profile_name = "Viewer".into();
+        remote.level_players.insert(66, 789);
+        remote.players.insert(789, "Other".into());
+        let kind = remote.player_type.as_ref().unwrap().clone();
+        let at = Vec3::new(0.5, 64.0, 0.5);
+        game.mobs.push(Mob::new(66, kind, at, 0.0));
+        let board = &mut game.score.board;
+        board.add_team("red").nametag_visibility = Visibility::HideForOtherTeams;
+        board.add_team("blue");
+        board.add_to_team("Other", "red");
+        let from = glam::DVec3::new(0.5, 65.0, -3.5);
+        for (team, tags) in [(None, 1), (Some("red"), 1), (Some("blue"), 0)] {
+            if let Some(team) = team {
+                game.score.board.add_to_team("Viewer", team);
+            }
+            assert_eq!(game.shown_name_tags(from).len(), tags, "viewer on {team:?}");
+        }
+    });
+}
+
 #[test]
 #[ignore = "daily"]
 fn client_camera_entity_returns_to_player_after_removal() {
-    use super::super::{
-        Game, native_entity_refs::tests::with_client_game, native_lifecycle::NativeLifecycle,
-    };
-    use horizon_client::{level_loading::Reason, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{self, Clientbound as C, SpawnInfo},
-    };
+    use super::super::{Game, native_lifecycle::NativeLifecycle};
     use mod_api::ClientHost;
 
     with_client_game(|game| {
@@ -3721,20 +3541,7 @@ fn client_camera_entity_returns_to_player_after_removal() {
         game.native_lifecycle = NativeLifecycle::default();
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "CameraReadTest").unwrap();
-        let mut spawn = SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            game_type: 3,
-            previous_game_type: None,
-            flat: true,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        };
-        game.enter_remote_dimension(&spawn, false, Reason::Other);
-        let remote = game.remote.as_mut().unwrap();
-        remote.logged_in = true;
-        remote.entity_id = 7;
+        let mut spawn = spawn_spectator(game);
         assert!(camera(game).is_none(), "a level alone has no player");
         game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
         let local = camera(game).unwrap();
@@ -3847,39 +3654,15 @@ fn client_camera_entity_returns_to_player_after_removal() {
 #[test]
 #[ignore = "daily"]
 fn add_entity_refuses_a_player_with_no_player_info_entry() {
-    use super::super::{
-        native_entity_refs::tests::with_client_game, native_lifecycle::NativeLifecycle,
-    };
-    use horizon_client::{level_loading::Reason, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::{
-        connection::Pipe,
-        entity_data::Value,
-        packets::play::{self, Clientbound as C, MoveEntity, SpawnInfo},
-    };
+    use super::super::native_lifecycle::NativeLifecycle;
+    use horizon_protocol::packets::play::MoveEntity;
     use mod_api::ClientHost;
 
     with_client_game(|game| {
         game.native_lifecycle = NativeLifecycle::default();
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "RosterGateTest").unwrap();
-        game.enter_remote_dimension(
-            &SpawnInfo {
-                dimension_type: 0,
-                dimension: "minecraft:overworld".into(),
-                game_type: 3,
-                previous_game_type: None,
-                flat: true,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            },
-            false,
-            Reason::Other,
-        );
-        let remote = game.remote.as_mut().unwrap();
-        remote.logged_in = true;
-        remote.entity_id = 7;
+        spawn_spectator(game);
         game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
         assert!(
             (game as &dyn ClientHost).camera_entity().is_some(),
@@ -4033,37 +3816,13 @@ fn add_entity_refuses_a_player_with_no_player_info_entry() {
 #[test]
 #[ignore = "daily"]
 fn add_entity_spawns_a_known_but_unlisted_player() {
-    use super::super::{
-        native_entity_refs::tests::with_client_game, native_lifecycle::NativeLifecycle,
-    };
-    use horizon_client::{level_loading::Reason, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{self, Clientbound as C, SpawnInfo},
-    };
+    use super::super::native_lifecycle::NativeLifecycle;
 
     with_client_game(|game| {
         game.native_lifecycle = NativeLifecycle::default();
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "UnlistedPlayerTest").unwrap();
-        game.enter_remote_dimension(
-            &SpawnInfo {
-                dimension_type: 0,
-                dimension: "minecraft:overworld".into(),
-                game_type: 3,
-                previous_game_type: None,
-                flat: true,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            },
-            false,
-            Reason::Other,
-        );
-        let remote = game.remote.as_mut().unwrap();
-        remote.logged_in = true;
-        remote.entity_id = 7;
+        spawn_spectator(game);
         game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
 
         let known: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
@@ -4116,34 +3875,13 @@ fn add_entity_spawns_a_known_but_unlisted_player() {
 #[test]
 #[ignore = "daily"]
 fn client_player_reads_answer_from_the_local_players_copy() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_client::{level_loading::Reason, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{self, Clientbound as C, SpawnInfo},
-    };
     use mod_api::{EntityRef, GameMode};
 
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "PlayerReadTest").unwrap();
-        let spawn = SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            game_type: 0,
-            previous_game_type: None,
-            flat: true,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        };
-        game.enter_remote_dimension(&spawn, false, Reason::Other);
-        let remote = game.remote.as_mut().unwrap();
-        remote.logged_in = true;
-        remote.entity_id = 7;
-        remote.profile = 42;
+        spawn_menu_test(game);
         game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 65.0, 0.5)).unwrap());
         let player = game.local_player().unwrap();
 
@@ -4185,7 +3923,7 @@ fn client_player_reads_answer_from_the_local_players_copy() {
         game.player.as_mut().unwrap().flying = true;
         assert_eq!(player.abilities(game).map(|a| a.flying), Some(true));
 
-        // Food from SetHealth; the client keeps no exhaustion.
+        // Food from SetHealth; exhaustion stays the documented 0 until the channel delivers it.
         game.handle_packet(C::SetHealth(play::SetHealth {
             health: 20.0,
             food: 5,
@@ -4197,6 +3935,20 @@ fn client_player_reads_answer_from_the_local_players_copy() {
             (food.level, food.saturation, food.exhaustion),
             (5, 1.5, 0.0)
         );
+        assert_eq!(game.remote.as_ref().unwrap().exhaustion, None);
+        game.handle_packet(C::CustomPayload(
+            horizon_protocol::packets::configuration::CustomPayload {
+                channel: horizon_protocol::exhaustion_sync::CHANNEL.into(),
+                data: horizon_protocol::exhaustion_sync::encode(1.25).unwrap(),
+            },
+        ))
+        .unwrap();
+        let food = player.food(game).unwrap();
+        assert_eq!(
+            (food.level, food.saturation, food.exhaustion),
+            (5, 1.5, 1.25)
+        );
+        assert_eq!(game.remote.as_ref().unwrap().exhaustion, Some(1.25));
         assert_eq!(player.needs_food(game), Some(true));
         assert_eq!(player.has_enough_food(game), Some(false));
 
@@ -4215,11 +3967,11 @@ fn client_player_reads_answer_from_the_local_players_copy() {
         assert_eq!(player.xp_needed_for_next_level(game), Some(13));
 
         // The main inventory retains typed stacks and their damage, in slot order.
-        let mut stack = horizon_client::items::ItemStack::new("minecraft:diamond_pickaxe", 1);
+        let mut stack = ItemStack::new("minecraft:diamond_pickaxe", 1);
         stack.damage = 7;
         game.inventory.fill(None);
         game.inventory[3] = Some(stack.clone());
-        game.inventory[8] = Some(horizon_client::items::ItemStack::new("minecraft:stone", 12));
+        game.inventory[8] = Some(ItemStack::new("minecraft:stone", 12));
         assert_eq!(
             player.inventory(game),
             Some(
@@ -4259,16 +4011,8 @@ fn client_player_reads_answer_from_the_local_players_copy() {
 #[test]
 #[ignore = "daily"]
 fn client_epochs_follow_level_replacement_and_logout() {
-    use super::super::{
-        execution_role::ExecutionRole, native_entity_refs::tests::with_game,
-        native_lifecycle::NativeLifecycle,
-    };
-    use horizon_client::{level_loading::Reason, mobs::Mob, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{Clientbound, Respawn, SpawnInfo},
-    };
+    use super::super::native_lifecycle::NativeLifecycle;
+    use horizon_protocol::packets::play::{Clientbound, Respawn};
     use mod_api::{CrosshairTarget, EntityRef};
 
     with_game(|game| {
@@ -4278,16 +4022,7 @@ fn client_epochs_follow_level_replacement_and_logout() {
         game.connect_local(client, "EpochTest").unwrap();
         // A transport alone has no ClientLevel yet.
         assert!(game.native_lifecycle.epoch().is_none());
-        let mut spawn = SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            game_type: 1,
-            previous_game_type: None,
-            flat: true,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        };
+        let mut spawn = overworld_spawn(1, true);
         game.enter_remote_dimension(&spawn, false, Reason::Other);
         let joined = game.native_lifecycle.epoch().unwrap();
         let old = EntityRef::new(joined, 12);
@@ -4362,12 +4097,7 @@ fn client_epochs_follow_level_replacement_and_logout() {
 #[test]
 #[ignore = "daily"]
 fn connection_and_dimension_replacement_clear_every_particle_group() {
-    use super::super::{
-        execution_role::ExecutionRole, native_entity_refs::tests::with_game,
-        native_hooks::particle_count_tests::fill,
-    };
-    use horizon_client::level_loading::Reason;
-    use horizon_protocol::{connection::Pipe, packets::play::SpawnInfo};
+    use super::super::native_hooks::particle_count_tests::fill;
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
         fill(game);
@@ -4379,16 +4109,7 @@ fn connection_and_dimension_replacement_clear_every_particle_group() {
         assert!(game.pickups.live.is_empty());
         game.tick_particles();
         assert_eq!(game.client_particle_count(), 0);
-        let spawn = SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            game_type: 1,
-            previous_game_type: None,
-            flat: true,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        };
+        let spawn = overworld_spawn(1, true);
         fill(game);
         game.particles.elder_guardian();
         game.enter_remote_dimension(&spawn, false, Reason::Other);
@@ -4403,48 +4124,46 @@ fn connection_and_dimension_replacement_clear_every_particle_group() {
     });
 }
 
+fn air_chunk_packet(air: i32) -> impl Fn(i32, i32) -> C {
+    use horizon_protocol::chunk::{ChunkData, LightData, Paletted, Section, Strategy};
+
+    let sections: Vec<_> = (0..24)
+        .map(|_| Section {
+            non_empty: 0,
+            fluids: 0,
+            states: Paletted::from_values(&vec![air; 4096], Strategy::Blocks, 16),
+            biomes: Paletted::from_values(&[0; 64], Strategy::Biomes, 2),
+        })
+        .collect();
+    move |x, z| {
+        C::LevelChunkWithLight(play::LevelChunkWithLight {
+            x,
+            z,
+            chunk: ChunkData {
+                heightmaps: Vec::new(),
+                buffer: ChunkData::from_sections(&sections),
+                block_entities: Vec::new(),
+            },
+            light: LightData {
+                sky_mask: Vec::new(),
+                block_mask: Vec::new(),
+                empty_sky_mask: Vec::new(),
+                empty_block_mask: Vec::new(),
+                sky: Vec::new(),
+                block: Vec::new(),
+            },
+        })
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn transient_old_cache_center_keeps_the_destination_column() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_protocol::{
-        chunk::{ChunkData, LightData, Paletted, Section, Strategy},
-        connection::Pipe,
-        packets::play::{self, Clientbound as C},
-    };
-
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "ProxySwitch").unwrap();
-        let air = game.res.facts().air.0 as i32;
-        let sections: Vec<_> = (0..24)
-            .map(|_| Section {
-                non_empty: 0,
-                fluids: 0,
-                states: Paletted::from_values(&vec![air; 4096], Strategy::Blocks, 16),
-                biomes: Paletted::from_values(&[0; 64], Strategy::Biomes, 2),
-            })
-            .collect();
-        let chunk_pkt = |x, z| {
-            C::LevelChunkWithLight(play::LevelChunkWithLight {
-                x,
-                z,
-                chunk: ChunkData {
-                    heightmaps: Vec::new(),
-                    buffer: ChunkData::from_sections(&sections),
-                    block_entities: Vec::new(),
-                },
-                light: LightData {
-                    sky_mask: Vec::new(),
-                    block_mask: Vec::new(),
-                    empty_sky_mask: Vec::new(),
-                    empty_block_mask: Vec::new(),
-                    sky: Vec::new(),
-                    block: Vec::new(),
-                },
-            })
-        };
+        let chunk_pkt = air_chunk_packet(game.res.facts().air.0 as i32);
         let center = |x, z| C::SetChunkCacheCenter(play::SetChunkCacheCenter { x, z });
         let radius = |distance| C::SetChunkCacheRadius(play::Distance { distance });
         let forget = |x, z| C::ForgetLevelChunk(play::ForgetLevelChunk { pos: [x, z] });
@@ -4488,13 +4207,7 @@ fn transient_old_cache_center_keeps_the_destination_column() {
 #[test]
 #[ignore = "daily"]
 fn replay_playback_keeps_columns_until_their_slot_is_reused() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
     use horizon_client::studio::{McprWriter, Metadata, ReplayDriver};
-    use horizon_protocol::{
-        chunk::{ChunkData, LightData, Paletted, Section, Strategy},
-        connection::Pipe,
-        packets::play::{self, Clientbound as C},
-    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let dir = std::env::temp_dir().join(format!(
@@ -4518,16 +4231,7 @@ fn replay_playback_keeps_columns_until_their_slot_is_reused() {
         reduced_debug_info: false,
         show_death_screen: true,
         limited_crafting: false,
-        spawn: play::SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            game_type: 0,
-            previous_game_type: None,
-            flat: false,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        },
+        spawn: overworld_spawn(0, false),
         online_mode: false,
         enforces_secure_chat: false,
     })
@@ -4543,34 +4247,7 @@ fn replay_playback_keeps_columns_until_their_slot_is_reused() {
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "ReplayCenter").unwrap();
         game.replay.driver = Some(Box::new(driver));
-        let air = game.res.facts().air.0 as i32;
-        let sections: Vec<_> = (0..24)
-            .map(|_| Section {
-                non_empty: 0,
-                fluids: 0,
-                states: Paletted::from_values(&vec![air; 4096], Strategy::Blocks, 16),
-                biomes: Paletted::from_values(&[0; 64], Strategy::Biomes, 2),
-            })
-            .collect();
-        let chunk_pkt = |x, z| {
-            C::LevelChunkWithLight(play::LevelChunkWithLight {
-                x,
-                z,
-                chunk: ChunkData {
-                    heightmaps: Vec::new(),
-                    buffer: ChunkData::from_sections(&sections),
-                    block_entities: Vec::new(),
-                },
-                light: LightData {
-                    sky_mask: Vec::new(),
-                    block_mask: Vec::new(),
-                    empty_sky_mask: Vec::new(),
-                    empty_block_mask: Vec::new(),
-                    sky: Vec::new(),
-                    block: Vec::new(),
-                },
-            })
-        };
+        let chunk_pkt = air_chunk_packet(game.res.facts().air.0 as i32);
 
         game.handle_packet(C::SetChunkCacheRadius(play::Distance { distance: 2 }))
             .unwrap();
@@ -4589,8 +4266,11 @@ fn replay_playback_keeps_columns_until_their_slot_is_reused() {
 
         // The proxy switch's transient old centre, and back: nothing is lost.
         for x in [22, 0] {
-            game.handle_packet(C::SetChunkCacheCenter(play::SetChunkCacheCenter { x, z: 0 }))
-                .unwrap();
+            game.handle_packet(C::SetChunkCacheCenter(play::SetChunkCacheCenter {
+                x,
+                z: 0,
+            }))
+            .unwrap();
         }
         assert!(game.world.chunks.contains_key(&(0, 0)));
 
@@ -4620,13 +4300,6 @@ fn replay_playback_keeps_columns_until_their_slot_is_reused() {
 #[test]
 #[ignore = "daily"]
 fn client_chunk_storage_parity_fixture() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_protocol::{
-        chunk::{ChunkData, LightData, Paletted, Section, Strategy},
-        connection::Pipe,
-        packets::play::{self, Clientbound as C},
-    };
-
     #[derive(Clone, Copy)]
     enum Op {
         Radius(i32),
@@ -4684,34 +4357,7 @@ fn client_chunk_storage_parity_fixture() {
         game.options.execution_role = ExecutionRole::Client;
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "ChunkStorageParity").unwrap();
-        let air = game.res.facts().air.0 as i32;
-        let sections: Vec<_> = (0..24)
-            .map(|_| Section {
-                non_empty: 0,
-                fluids: 0,
-                states: Paletted::from_values(&vec![air; 4096], Strategy::Blocks, 16),
-                biomes: Paletted::from_values(&[0; 64], Strategy::Biomes, 2),
-            })
-            .collect();
-        let chunk_pkt = |x, z| {
-            C::LevelChunkWithLight(play::LevelChunkWithLight {
-                x,
-                z,
-                chunk: ChunkData {
-                    heightmaps: Vec::new(),
-                    buffer: ChunkData::from_sections(&sections),
-                    block_entities: Vec::new(),
-                },
-                light: LightData {
-                    sky_mask: Vec::new(),
-                    block_mask: Vec::new(),
-                    empty_sky_mask: Vec::new(),
-                    empty_block_mask: Vec::new(),
-                    sky: Vec::new(),
-                    block: Vec::new(),
-                },
-            })
-        };
+        let chunk_pkt = air_chunk_packet(game.res.facts().air.0 as i32);
 
         for op in ops {
             match op {
@@ -4767,9 +4413,6 @@ fn client_chunk_storage_parity_fixture() {
 #[test]
 #[ignore = "daily"]
 fn forgetting_and_closing_remote_columns_clear_their_data() {
-    use super::super::native_entity_refs::tests::with_game;
-    use horizon_client::{chunk::Chunk, containers::BlockEntity};
-
     with_game(|game| {
         for x in 0..2 {
             game.streaming
@@ -4827,9 +4470,6 @@ fn forgetting_and_closing_remote_columns_clear_their_data() {
 #[test]
 #[ignore = "daily"]
 fn every_free_route_returns_the_columns_it_freed_once() {
-    use super::super::native_entity_refs::tests::with_game;
-    use horizon_client::chunk::Chunk;
-
     with_game(|game| {
         for x in [0, 1] {
             game.streaming
@@ -4863,9 +4503,6 @@ fn every_free_route_returns_the_columns_it_freed_once() {
 #[test]
 #[ignore = "daily"]
 fn streaming_adoption_and_resend_stay_resident_until_the_forget() {
-    use super::super::native_entity_refs::tests::with_game;
-    use horizon_client::chunk::Chunk;
-
     with_game(|game| {
         game.streaming
             .insert_remote(&mut game.world, Chunk::empty(0, 0));
@@ -4886,7 +4523,6 @@ fn joining_a_server_empties_the_off_hand_too() {
     use crate::game::{
         Audio, Game, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
     };
-    use horizon_client::items::ItemStack;
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     let settings = Settings::default();
     let loaded = load_resources(
@@ -4917,13 +4553,13 @@ fn joining_a_server_empties_the_off_hand_too() {
         None,
     )
     .unwrap();
-    let (first, _first_server) = horizon_protocol::connection::Pipe::pair();
+    let (first, _first_server) = Pipe::pair();
     game.connect_local(first, "HopTest").unwrap();
     let stack = || Some(ItemStack::new("minecraft:shield", 1));
     game.inventory[0] = stack();
     game.armor[0] = stack();
     game.offhand = stack();
-    let (second, _second_server) = horizon_protocol::connection::Pipe::pair();
+    let (second, _second_server) = Pipe::pair();
     game.connect_local(second, "HopTest").unwrap();
     assert!(game.inventory[0].is_none() && game.armor[0].is_none());
     assert!(game.offhand.is_none());
@@ -4961,12 +4597,7 @@ fn tracking_emitters_follow_the_packet_target() {
         Audio, Game, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
         totem::TOTEM_EVENT,
     };
-    use horizon_client::{motion::PlayerMotion, particles::ParticleType, pose::Pose};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::{
-        entity_data::{Value, serializer},
-        packets::play::{self, Clientbound as C},
-    };
+    use horizon_client::{particles::ParticleType, pose::Pose};
 
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     let settings = Settings::default();
@@ -4998,7 +4629,7 @@ fn tracking_emitters_follow_the_packet_target() {
         None,
     )
     .unwrap();
-    let (client, _server) = horizon_protocol::connection::Pipe::pair();
+    let (client, _server) = Pipe::pair();
     game.connect_local(client, "EmitterTest").unwrap();
     game.remote.as_mut().unwrap().entity_id = 7;
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.0, 64.0, 0.0)).unwrap());
@@ -5141,13 +4772,9 @@ fn typed_chat_is_sent_as_the_client_chat_event_leaves_it() {
 #[ignore = "daily"]
 fn block_alias_survival_consumption_and_client_prediction() {
     use crate::game::World;
-    use horizon_client::{
-        chunk::Chunk,
-        items::ItemStack,
-        mod_content::{ContentMod, build},
-    };
+    use horizon_client::mod_content::{ContentMod, build};
     use horizon_mod_package::content::{Block, Content, Item};
-    use std::{path::PathBuf, sync::Arc};
+    use std::path::PathBuf;
     let base = PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
     );
@@ -5268,11 +4895,8 @@ use horizon_core::nbt::Tag;
 #[ignore = "daily"]
 fn a_servers_client_takes_its_speed_from_the_attributes_not_the_effect() {
     use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
-    use horizon_client::motion::PlayerMotion;
-    use horizon_core::geometry::Vec3;
     use horizon_protocol::packets::play::{
-        AttributeModifier, AttributeSnapshot, Clientbound as C, RemoveMobEffect, UpdateAttributes,
-        UpdateMobEffect,
+        AttributeModifier, AttributeSnapshot, RemoveMobEffect, UpdateAttributes, UpdateMobEffect,
     };
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
@@ -5415,10 +5039,7 @@ fn object_interactions_pass_and_swing_vanilla() {
 #[test]
 #[ignore = "daily"]
 fn mod_open_chat_fills_the_box_only_over_the_world() {
-    use super::super::{
-        Audio, Game, Options, Progress, Screen, Settings, execution_role::ExecutionRole,
-        load_resources,
-    };
+    use super::super::{Audio, Game, Options, Progress, Settings, load_resources};
 
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
@@ -5458,10 +5079,7 @@ fn mod_open_chat_fills_the_box_only_over_the_world() {
     game.player = None;
     assert!(game.open_chat("/tp ").is_err());
     assert!(game.ui.chat_screen.is_none());
-    game.player = Some(
-        horizon_client::motion::PlayerMotion::new(game.motion, horizon_core::geometry::Vec3::ZERO)
-            .unwrap(),
-    );
+    game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
     game.screen = Screen::Paused;
     assert!(game.open_chat("/tp ").is_err());
     assert!(game.ui.chat_screen.is_none());
@@ -5481,9 +5099,7 @@ fn mod_open_chat_fills_the_box_only_over_the_world() {
 #[ignore = "daily"]
 fn plugin_player_stack_follows_network_moves_and_local_carriers() {
     use super::super::Game;
-    use horizon_client::{motion::PlayerMotion, sprint::Keys};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::packets::play::{self, Clientbound as C};
+    use horizon_client::sprint::Keys;
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     let mut resources = None;
     let mut game = crate::game::game_tests::tests::loaded_game(
@@ -5491,7 +5107,7 @@ fn plugin_player_stack_follows_network_moves_and_local_carriers() {
         root,
         crate::game::execution_role::ExecutionRole::Client,
     );
-    let (client, _server) = horizon_protocol::connection::Pipe::pair();
+    let (client, _server) = Pipe::pair();
     game.connect_local(client, "SeatTest").unwrap();
     game.remote.as_mut().unwrap().entity_id = 7;
     game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
@@ -5583,7 +5199,7 @@ fn plugin_player_stack_follows_network_moves_and_local_carriers() {
 /// leaves it where it is.
 #[test]
 fn a_block_the_server_puts_back_snaps_the_player_out_of_it() {
-    use horizon_core::geometry::{Aabb, Vec3, VoxelShape};
+    use horizon_core::geometry::{Aabb, VoxelShape};
     // A player standing in block (0, 64, 0): 0.6 wide, 1.8 tall.
     let player = Aabb::new(Vec3::new(0.2, 64.0, 0.2), Vec3::new(0.8, 65.8, 0.8));
     let cube = VoxelShape::block();
@@ -5670,8 +5286,7 @@ fn tick_ends_need_the_level_the_login_makes() {
 #[ignore = "daily"]
 fn a_reconfiguring_client_plays_menu_music_and_never_indexes_past_the_biomes() {
     use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
-    use horizon_client::{chunk::Chunk, music::Music};
-    use horizon_core::geometry::Vec3;
+    use horizon_client::music::Music;
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
     );
@@ -5710,9 +5325,7 @@ fn a_reconfiguring_client_plays_menu_music_and_never_indexes_past_the_biomes() {
     let mut column = Chunk::empty(0, 0);
     // Quart 16 above the column's bottom at -64: block y 0.
     column.set_biome_cell(0, 16, 0, stale);
-    game.world
-        .chunks
-        .insert((0, 0), std::sync::Arc::new(column));
+    game.world.chunks.insert((0, 0), Arc::new(column));
     assert_eq!(game.biome_at([0.0; 3]), "minecraft:plains");
     assert_eq!(
         game.biome_name_at(Vec3::new(0.5, 0.5, 0.5)).as_deref(),
@@ -5726,6 +5339,9 @@ fn a_reconfiguring_client_plays_menu_music_and_never_indexes_past_the_biomes() {
     r.reconfiguring = Some(ticks);
     game.player = None;
     assert_eq!(game.situational_music().0, Some(Music::menu()));
+    // The silent output stands in for a loaded one: an engine that is not loaded starts nothing,
+    // and the manager keeps no track that did not start.
+    game.audio.engine.loaded = true;
     // A new manager waits its first 100 ticks, then starts the menu track.
     let menu = (0..=100).any(|_| {
         game.tick_music();
@@ -5746,7 +5362,6 @@ fn a_reconfiguring_client_plays_menu_music_and_never_indexes_past_the_biomes() {
 #[ignore = "daily"]
 fn a_standalone_replay_resolves_the_recorded_world_clock() {
     use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
-    use horizon_protocol::packets::play::{self, Clientbound as C};
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
     );
@@ -5779,16 +5394,7 @@ fn a_standalone_replay_resolves_the_recorded_world_clock() {
     )
     .unwrap();
     game.init_remote_for_replay().unwrap();
-    let spawn = play::SpawnInfo {
-        dimension_type: 0,
-        dimension: "minecraft:overworld".into(),
-        game_type: 0,
-        previous_game_type: None,
-        flat: false,
-        last_death: None,
-        portal_cooldown: 0,
-        sea_level: 63,
-    };
+    let spawn = overworld_spawn(0, false);
     game.enter_remote_dimension(&spawn, false, horizon_client::level_loading::Reason::Other);
     let overworld = game.remote.as_ref().unwrap().default_clock;
     assert!(
@@ -5931,7 +5537,7 @@ fn a_living_entitys_move_snaps_or_steps() {
     );
     assert_eq!(snap, Some(at(100.0, 90.0)));
     assert!(!handler.active());
-    assert_eq!(handler.interpolate(), None, "no step back toward x 5");
+    assert_eq!(handler.interpolate(1.0), None, "no step back toward x 5");
     // A rotation-only move packet.
     let turn = stepped_move(
         &mut handler,
@@ -5942,7 +5548,7 @@ fn a_living_entitys_move_snaps_or_steps() {
         Some((180.0, 0.0)),
     );
     assert_eq!(turn, None);
-    let steps: Vec<_> = std::iter::from_fn(|| handler.interpolate()).collect();
+    let steps: Vec<_> = std::iter::from_fn(|| handler.interpolate(1.0)).collect();
     assert_eq!(
         steps.iter().map(|s| s.yaw).collect::<Vec<_>>(),
         [120.0, 150.0, 180.0]
@@ -5962,7 +5568,7 @@ fn matching_flags_leave_a_running_use_alone() {
 #[test]
 fn chat_is_narrated_with_its_chat_types_narration_decoration() {
     use super::{Decoration, chat_type_decorate, play};
-    use horizon_core::nbt::{JavaString, Tag, parse_snbt};
+    use horizon_core::nbt::{JavaString, parse_snbt};
     use serde_json::json;
     let bound = play::ChatTypeBound {
         chat_type: play::ChatTypeHolder::Registry(0),
@@ -6028,22 +5634,6 @@ fn chat_is_narrated_with_its_chat_types_narration_decoration() {
     assert_eq!(inline_chat["with"], json!(["Steve", "hi"]));
 }
 
-/// A cauldron's fill level is a use this client predicts, and a guest's
-/// host forwards its sound: every cauldron state counts, not only the
-/// doors and levers.
-#[test]
-fn every_cauldron_counts_as_hand_operated() {
-    for name in [
-        "minecraft:cauldron",
-        "minecraft:water_cauldron",
-        "minecraft:lava_cauldron",
-        "minecraft:powder_snow_cauldron",
-    ] {
-        assert!(super::hand_operated(name), "{name}");
-    }
-    assert!(!super::hand_operated("minecraft:water"));
-}
-
 /// `Services.canValidateProfileKeys()` reads the PROFILE_KEY
 /// (player-certificate) set alone: a settled answer carrying only
 /// profile-property keys settles skin verification but validates no chat
@@ -6100,15 +5690,15 @@ fn a_player_entity_keeps_the_skin_its_entry_gave() {
         ..Textures::default()
     });
     let (mut listed, mut kept) = (HashMap::from([(7u128, npc.clone())]), HashMap::new());
-    let mut players = HashMap::from([(2i32, 7u128), (3, 8)]);
+    let mut players = HashMap::from([(2i32, 7u128), (3, 8), (4, 7)]);
     assert_eq!(
         super::skin_entries(&players, &listed, &mut kept),
-        [(7, npc.clone())]
+        [(7, &npc.textures)]
     );
     listed.remove(&7);
     assert_eq!(
         super::skin_entries(&players, &listed, &mut kept),
-        [(7, npc.clone())]
+        [(7, &npc.textures)]
     );
     // Player 8's entry comes after its entity.
     let late = stored(Textures {
@@ -6118,11 +5708,22 @@ fn a_player_entity_keeps_the_skin_its_entry_gave() {
     listed.insert(8, late.clone());
     let mut entries = super::skin_entries(&players, &listed, &mut kept);
     entries.sort_by_key(|(u, _)| *u);
-    assert_eq!(entries, [(7, npc), (8, late)]);
+    assert_eq!(entries, [(7, &npc.textures), (8, &late.textures)]);
+    // Both NPCs with UUID 7 use its new list entry while present, then
+    // share one retained answer again.
+    listed.clear();
+    listed.insert(7, late.clone());
+    let entries = super::skin_entries(&players, &listed, &mut kept);
+    assert_eq!(entries, [(7, &late.textures), (8, &late.textures)]);
+    listed.clear();
+    let mut entries = super::skin_entries(&players, &listed, &mut kept);
+    entries.sort_by_key(|(u, _)| *u);
+    assert_eq!(entries, [(7, &npc.textures), (8, &late.textures)]);
     // A removed entity forgets its profile with it.
     players.remove(&2);
     kept.remove(&2);
-    listed.clear();
+    players.remove(&4);
+    kept.remove(&4);
     assert_eq!(super::skin_entries(&players, &listed, &mut kept).len(), 1);
 }
 
@@ -6238,10 +5839,7 @@ fn look_at_turns_towards_the_target() {
 #[test]
 #[ignore = "daily"]
 fn look_at_turns_to_a_boats_live_anchor_and_snaps_the_old_look() {
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::packets::play::{self, Clientbound as C};
-
-    super::super::native_entity_refs::tests::with_client_game(|game| {
+    with_client_game(|game| {
         let _connection = connect_menu_test(game);
         game.handle_packet(C::Login(play::Login {
             player_id: 7,
@@ -6253,16 +5851,7 @@ fn look_at_turns_to_a_boats_live_anchor_and_snaps_the_old_look() {
             reduced_debug_info: false,
             show_death_screen: true,
             limited_crafting: false,
-            spawn: play::SpawnInfo {
-                dimension_type: 0,
-                dimension: "minecraft:overworld".into(),
-                game_type: 0,
-                previous_game_type: None,
-                flat: false,
-                last_death: None,
-                portal_cooldown: 0,
-                sea_level: 63,
-            },
+            spawn: overworld_spawn(0, false),
             online_mode: false,
             enforces_secure_chat: false,
         }))
@@ -6280,7 +5869,7 @@ fn look_at_turns_to_a_boats_live_anchor_and_snaps_the_old_look() {
         game.pitch = 30.0;
         game.rope_rot_old = (45.0, 30.0);
         let kind = game.res.player_type().clone().unwrap();
-        let mut model = horizon_client::mobs::Mob::new(0, kind, Vec3::new(10.5, 70.0, 10.5), 45.0);
+        let mut model = Mob::new(0, kind, Vec3::new(10.5, 70.0, 10.5), 45.0);
         model.head_yaw = 45.0;
         model.previous_head_yaw = 33.0;
         model.head_pitch = 30.0;
@@ -6432,10 +6021,7 @@ fn the_hurt_sound_follows_the_damage_events_type() {
     // A server-defined damage type with inline NBT effects needs no entry in
     // the client's built-in catalog.
     let mut custom = horizon_core::nbt::Compound::new();
-    custom.insert(
-        "effects".into(),
-        horizon_core::nbt::Tag::String("burning".into()),
-    );
+    custom.insert("effects".into(), Tag::String("burning".into()));
     registries.add(horizon_protocol::packets::configuration::RegistryData {
         registry: "minecraft:damage_type".into(),
         entries: vec![horizon_protocol::packets::configuration::RegistryEntry {
@@ -6726,7 +6312,7 @@ fn a_predicted_throw_from_a_slot_swings_the_hand() {
         crafting::Recipes,
         creative::Names,
         enchant::Enchantments,
-        items::{ItemStack, Items},
+        items::Items,
         menu::{Env, Input, Kind, Menu},
         stations::StationRecipes,
     };
@@ -6869,7 +6455,7 @@ fn placement_preview_checks_obstruction_without_changing_the_level() {
         let ctx = PlaceContext {
             clicked_pos: BlockPos::new(0, 0, 0),
             face: horizon_core::geometry::Direction::Up,
-            hit: horizon_core::geometry::Vec3::new(0.5, 1.0, 0.5),
+            hit: Vec3::new(0.5, 1.0, 0.5),
             inside: false,
             source: PlacementSource::Player {
                 yaw: 0.0,
@@ -6933,7 +6519,7 @@ fn placement_preview_checks_obstruction_without_changing_the_level() {
 fn the_creative_sync_covers_inventory_menu_slots_5_to_45_once_each() {
     // CreativeInventoryListener sends every InventoryMenu slot but the crafting ones: the
     // armour (5..=8), the inventory (9..=44) and the off hand (45).
-    let stack = |item: &str| Some(horizon_client::items::ItemStack::new(item, 1));
+    let stack = |item: &str| Some(ItemStack::new(item, 1));
     let inventory: Vec<_> = (0..36)
         .map(|i| stack(&format!("minecraft:item_{i}")))
         .collect();
@@ -6964,7 +6550,7 @@ fn the_creative_sync_covers_inventory_menu_slots_5_to_45_once_each() {
 
 #[test]
 fn a_server_slot_update_leaves_an_unsent_creative_click_to_be_sent() {
-    let stack = |item: &str| Some(horizon_client::items::ItemStack::new(item, 1));
+    let stack = |item: &str| Some(ItemStack::new(item, 1));
     let none = || vec![None; super::CREATIVE_SYNCED];
     // Synced: nothing. A click puts a helmet on (entry 37, not sent yet), then the server
     // sets hotbar slot 0 (a pickup): only that entry counts as synced.
@@ -7107,60 +6693,15 @@ fn a_rocket_used_while_gliding_ends_the_click() {
     }
 }
 
-/// `ClientPacketListener.handleGameEvent`: verify that the game event packet
-/// types for arrow hit, pufferfish sting and limited crafting match vanilla.
-#[test]
-fn game_event_constants_and_types_match_vanilla() {
-    use horizon_protocol::packets::play::GameEvent;
-    // Event types from ClientboundGameEventPacket:
-    // 6 = PLAY_ARROW_HIT_SOUND, 7 = RAIN_LEVEL_CHANGE, 8 = THUNDER_LEVEL_CHANGE,
-    // 9 = PUFFER_FISH_STING, 11 = IMMEDIATE_RESPAWN, 12 = LIMITED_CRAFTING.
-    let arrow = GameEvent {
-        event: 6,
-        param: 0.0,
-    };
-    let rain = GameEvent {
-        event: 7,
-        param: 0.5,
-    };
-    let thunder = GameEvent {
-        event: 8,
-        param: 0.2,
-    };
-    let puffer = GameEvent {
-        event: 9,
-        param: 0.0,
-    };
-    let respawn = GameEvent {
-        event: 11,
-        param: 1.0,
-    };
-    let crafting = GameEvent {
-        event: 12,
-        param: 1.0,
-    };
-
-    assert_eq!(arrow.event, 6);
-    assert_eq!(rain.event, 7);
-    assert_eq!(thunder.event, 8);
-    assert_eq!(puffer.event, 9);
-    assert_eq!(respawn.event, 11);
-    assert_eq!(crafting.event, 12);
-    assert!(crafting.param == 1.0);
-}
-
 /// #14773: Flint and steel and fire charge useOn on a client level ends the
 /// click (returning true), so when held with an unusable off-hand item, the
 /// click does not fall through to UseItem or try the off hand.
 #[test]
 #[ignore = "daily"]
 fn flint_and_steel_use_on_ends_the_click() {
-    use super::super::{
-        Audio, Game, Options, Progress, Settings, execution_role::ExecutionRole, load_resources,
-    };
+    use super::super::{Audio, Game, Options, Progress, Settings, load_resources};
     use crate::game::Hit;
-    use horizon_client::{first_person::Hand, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
+    use horizon_client::first_person::Hand;
 
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
@@ -7195,7 +6736,7 @@ fn flint_and_steel_use_on_ends_the_click() {
         None,
     )
     .unwrap();
-    let (client, _server) = horizon_protocol::connection::Pipe::pair();
+    let (client, _server) = Pipe::pair();
     game.connect_local(client, "FlintTest").unwrap();
     game.remote.as_mut().unwrap().entity_id = 7;
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
@@ -7213,27 +6754,71 @@ fn flint_and_steel_use_on_ends_the_click() {
     assert!(done, "flint and steel useOn must end the click");
 }
 
+#[test]
+#[ignore = "daily"]
+fn own_damage_rumbles_before_health_and_only_once() {
+    mod_platform::testing::with_mods(Vec::new().into(), || {
+        with_client_game(|game| {
+            let (client, _server) = Pipe::pair();
+            game.connect_local(client, "hurt-feedback").unwrap();
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.entity_id = 7;
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(3.0, 64.0, 4.0)).unwrap());
+            game.input_source = None;
+            game.settings.controller.enabled = true;
+            game.settings.controller.vibration = true;
+            game.pad.in_use = true;
+            let health = |health| {
+                C::SetHealth(play::SetHealth {
+                    health,
+                    food: 20,
+                    saturation: 5.0,
+                })
+            };
+            let hit = |id| {
+                C::DamageEvent(play::DamageEvent {
+                    id,
+                    source_type: 0,
+                    cause: None,
+                    direct: None,
+                    position: None,
+                })
+            };
+            let reason = |game: &mut Game<'_>| {
+                game.pad_command(&["pad", "status"]).unwrap()["last_rumble"]["reason"].clone()
+            };
+            game.handle_packet(health(20.0)).unwrap();
+            game.handle_packet(hit(8)).unwrap();
+            assert!(reason(game).is_null());
+            game.handle_packet(hit(7)).unwrap();
+            assert_eq!(reason(game), "hurt");
+            // A duplicate pulse would replace the intervening menu tick.
+            game.pad_rumble(horizon_client::gamepad::Rumble::RadialSlot);
+            let tick = reason(game);
+            assert_ne!(tick, "hurt");
+            game.handle_packet(health(16.0)).unwrap();
+            assert_eq!(reason(game), tick);
+            game.handle_packet(health(14.0)).unwrap();
+            assert_eq!(reason(game), "hurt");
+        });
+    });
+}
+
 /// `LivingEntity.handleDamageEvent`: the hurt player's own client plays its
 /// hurt sound at `(nextFloat() - nextFloat()) * 0.2F + 1.0F` from the player's
 /// own random, not at `getVoicePitch`, which is a constant 1.0 for a player.
 #[test]
 #[ignore = "daily"]
 fn a_damage_event_plays_the_hurt_sound_at_the_player_randoms_pitch() {
-    use horizon_protocol::packets::play::{self, Clientbound as C};
     mod_platform::testing::with_mods(Vec::new().into(), || {
-        super::super::native_entity_refs::tests::with_client_game(|game| {
-            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        with_client_game(|game| {
+            let (client, _server) = Pipe::pair();
             game.connect_local(client, "hurt-pitch").unwrap();
             let remote = game.remote.as_mut().unwrap();
             remote.logged_in = true;
             remote.entity_id = 7;
-            game.player = Some(
-                horizon_client::motion::PlayerMotion::new(
-                    game.motion,
-                    horizon_core::geometry::Vec3::new(3.0, 64.0, 4.0),
-                )
-                .unwrap(),
-            );
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(3.0, 64.0, 4.0)).unwrap());
             // A damage type the client's registries do not know: `hurt`'s own sound.
             let source = 0;
             // `new Random(42)`'s first four nextFloat()s are 0.7275637, 0.054665208,
@@ -7275,10 +6860,8 @@ fn a_damage_event_plays_the_hurt_sound_at_the_player_randoms_pitch() {
 #[test]
 #[ignore = "daily"]
 fn an_unfocused_window_waits_for_the_loading_screen_to_pause() {
-    use horizon_client::{level_loading::Reason, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
-    super::super::native_entity_refs::tests::with_client_game(|game| {
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+    with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "focus-pause-test").unwrap();
         game.title = None;
         game.screen = crate::game::Screen::Playing;
@@ -7313,10 +6896,10 @@ fn an_unfocused_window_waits_for_the_loading_screen_to_pause() {
 fn leaving_a_realm_returns_to_realms_and_a_server_to_its_list() {
     use horizon_client::multiplayer::{DisconnectBack, Screen as Multiplayer};
     use horizon_client::title::Mode;
-    super::super::native_entity_refs::tests::with_client_game(|game| {
+    with_client_game(|game| {
         let lost = || Some(horizon_client::text::Text::literal("Connection closed"));
         for (realm, reason) in [(true, None), (false, None), (true, lost()), (false, lost())] {
-            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            let (client, _server) = Pipe::pair();
             game.connect_local(client, "realm-leave-test").unwrap();
             game.last_server.realm = realm;
             let kicked = reason.is_some();
@@ -7354,12 +6937,7 @@ fn leaving_a_realm_returns_to_realms_and_a_server_to_its_list() {
 #[test]
 #[ignore = "daily"]
 fn a_servers_mannequin_is_drawn_in_its_pose() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
     use horizon_client::pose::Pose;
-    use horizon_protocol::{
-        entity_data::{Value, serializer},
-        packets::play::{self, Clientbound as C},
-    };
     let data = |game: &mut Game<'_>, values: Vec<(u8, i32, Value)>| {
         game.handle_packet(C::SetEntityData(play::SetEntityData { id: 66, values }))
             .unwrap();
@@ -7367,7 +6945,7 @@ fn a_servers_mannequin_is_drawn_in_its_pose() {
     let mannequin = |game: &Game<'_>| game.mobs.iter().find(|m| m.id == 66).unwrap().clone();
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "mannequin-client").unwrap();
         game.remote.as_mut().unwrap().entity_id = 42;
         game.spawn_entity(66, 66, "minecraft:mannequin", [0.5, 64.0, 0.5], [0.0; 3]);
@@ -7429,7 +7007,11 @@ fn a_servers_mannequin_is_drawn_in_its_pose() {
             game.tick_remote_entities(true);
         }
         assert_eq!(mannequin(game).extra.avatar_pose, Pose::Standing);
-        assert!(up_y(game) > 0.99, "standing again, the model stands");
+        // `AvatarRenderer.scale`: 0.9375.
+        assert!(
+            (up_y(game) - 0.9375).abs() < 1.0e-4,
+            "standing again, the model stands"
+        );
 
         // `hide_description`: an empty DATA_DESCRIPTION hides the label.
         use horizon_client::mobs::MannequinDescription as D;
@@ -7466,16 +7048,10 @@ fn a_servers_mannequin_is_drawn_in_its_pose() {
 #[test]
 #[ignore = "daily"]
 fn dropped_item_no_gravity_metadata_reaches_the_client() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::{
-        entity_data::{Value, serializer},
-        item::Stack,
-        packets::play::{self, Clientbound as C},
-    };
+    use horizon_protocol::item::Stack;
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "item-no-gravity-client")
             .unwrap();
         game.remote.as_mut().unwrap().pending_items.insert(
@@ -7516,12 +7092,10 @@ fn dropped_item_no_gravity_metadata_reaches_the_client() {
 #[test]
 #[ignore = "daily"]
 fn npc_skin_survives_same_frame_player_info_remove_and_respawn_clears_weather() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
     use horizon_client::skins::Textures;
-    use horizon_protocol::packets::play::{self, Clientbound as C};
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "npc-weather-client").unwrap();
 
         let npc_uuid: u128 = 0x1234_5678_9abc_def0_1234_5678_9abc_def0;
@@ -7614,16 +7188,12 @@ fn npc_skin_survives_same_frame_player_info_remove_and_respawn_clears_weather() 
 #[test]
 #[ignore = "daily"]
 fn open_screen_replacement_clears_station_and_separates_container_state_ids() {
-    use super::super::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
     use horizon_client::menu::Input;
-    use horizon_core::nbt::Tag;
-    use horizon_protocol::{
-        item::Stack,
-        packets::play::{self, Clientbound as C},
-    };
+    use horizon_protocol::item::Stack;
     with_game(|game| {
         game.options.execution_role = ExecutionRole::Client;
         let (mut reader, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
 
         let anvil = game
             .remote
@@ -7693,7 +7263,10 @@ fn open_screen_replacement_clears_station_and_separates_container_state_ids() {
         let r = game.remote.as_ref().unwrap();
         assert_eq!(r.inventory_state_id, 42);
         assert_eq!(r.menu_state_id, 7);
-        let open_menu = game.screen_menu().expect("open chest menu handle");
+        let open_menu = game
+            .local_player()
+            .and_then(|p| p.container_menu(game))
+            .expect("open chest menu handle");
         assert_eq!(open_menu.state_id(game), Some(7));
         game.handle_packet(C::ContainerSetSlot(play::ContainerSetSlot {
             container: 2,
@@ -7737,10 +7310,6 @@ fn open_screen_replacement_clears_station_and_separates_container_state_ids() {
 #[test]
 #[ignore = "daily"]
 fn mannequin_resolves_profile_texture_and_slim_model_overrides() {
-    use super::super::native_entity_refs::tests::with_client_game;
-    use horizon_client::mobs::Mob;
-    use horizon_core::geometry::Vec3;
-
     with_client_game(|game| {
         let Some(mannequin_type) = game.res.mob_types().get("minecraft:mannequin").cloned() else {
             return;
@@ -7806,12 +7375,8 @@ fn mannequin_resolves_profile_texture_and_slim_model_overrides() {
 #[test]
 #[ignore = "daily"]
 fn a_servers_player_gets_its_skin_with_chat_open_or_the_hud_hidden() {
-    use super::super::{Screen, native_entity_refs::tests::with_client_game};
-    use horizon_client::{mobs::Mob, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
-
     with_client_game(|game| {
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "skins-client").unwrap();
         game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
         game.player.as_mut().unwrap().entity_id = 42;
@@ -7823,8 +7388,7 @@ fn a_servers_player_gets_its_skin_with_chat_open_or_the_hud_hidden() {
         remote.entity_id = 42;
         remote.logged_in = true;
         remote.level_players.insert(66, 0x1234);
-        let skin =
-            |game: &super::Game<'_>| game.mobs.iter().find(|m| m.id == 66).unwrap().skin.clone();
+        let skin = |game: &Game<'_>| game.mobs.iter().find(|m| m.id == 66).unwrap().skin.clone();
 
         for (screen, hide_gui) in [
             (Screen::Chat, false),
@@ -7864,8 +7428,8 @@ fn a_servers_player_gets_its_skin_with_chat_open_or_the_hud_hidden() {
 #[ignore = "daily"]
 fn a_remote_mobs_use_draws_its_crumbs() {
     use horizon_client::particles::ParticleType;
-    super::super::native_entity_refs::tests::with_client_game(|game| {
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+    with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "trader-client").unwrap();
         let kind = game
             .res
@@ -7873,18 +7437,13 @@ fn a_remote_mobs_use_draws_its_crumbs() {
             .get("minecraft:wandering_trader")
             .unwrap()
             .clone();
-        let mut mob = horizon_client::mobs::Mob::new(
-            77,
-            kind,
-            horizon_core::geometry::Vec3::new(2.5, 64.0, 2.5),
-            0.0,
-        );
+        let mut mob = Mob::new(77, kind, Vec3::new(2.5, 64.0, 2.5), 0.0);
         // An apple's 32-tick use at its 9th tick leaves 24 remaining:
         // past the 21.875% threshold and on the every-4-ticks emit.
         mob.extra.using_item = 9;
         mob.extra.set_slot_stack(
             horizon_items::equipment::MAINHAND,
-            Some(horizon_client::items::ItemStack::new("minecraft:apple", 1)),
+            Some(ItemStack::new("minecraft:apple", 1)),
         );
         game.mobs.push(mob);
         game.particles.requested = Some(Vec::new());
@@ -7906,8 +7465,8 @@ fn a_remote_mobs_use_draws_its_crumbs() {
 #[ignore = "daily"]
 fn a_remote_mobs_use_with_particles_overridden_off_draws_no_crumbs() {
     use horizon_client::particles::ParticleType;
-    super::super::native_entity_refs::tests::with_client_game(|game| {
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+    with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "trader-client").unwrap();
         let kind = game
             .res
@@ -7915,14 +7474,9 @@ fn a_remote_mobs_use_with_particles_overridden_off_draws_no_crumbs() {
             .get("minecraft:wandering_trader")
             .unwrap()
             .clone();
-        let mut mob = horizon_client::mobs::Mob::new(
-            77,
-            kind,
-            horizon_core::geometry::Vec3::new(2.5, 64.0, 2.5),
-            0.0,
-        );
+        let mut mob = Mob::new(77, kind, Vec3::new(2.5, 64.0, 2.5), 0.0);
         mob.extra.using_item = 9;
-        let mut stack = horizon_client::items::ItemStack::new("minecraft:apple", 1);
+        let mut stack = ItemStack::new("minecraft:apple", 1);
         stack.data_mut().set_other(
             "minecraft:consumable",
             Some(
@@ -7955,18 +7509,14 @@ fn a_remote_mobs_use_with_particles_overridden_off_draws_no_crumbs() {
 #[test]
 #[ignore = "daily"]
 fn a_remote_minecart_wobbles_from_its_synched_hurt_counters() {
-    use horizon_protocol::{
-        entity_data::{Value, serializer},
-        packets::play::{self, Clientbound as C},
-    };
-    super::super::native_entity_refs::tests::with_client_game(|game| {
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+    with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "cart-wobble").unwrap();
         game.remote.as_mut().unwrap().entity_id = 7;
         game.carts.push(super::super::minecarts::Minecart::new(
             42,
             super::super::minecarts::CartKind::Rideable,
-            horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+            Vec3::new(0.5, 64.0, 0.5),
         ));
         assert_eq!(game.carts.len(), 1);
         game.handle_packet(C::SetEntityData(play::SetEntityData {
@@ -7997,7 +7547,7 @@ fn a_remote_minecart_wobbles_from_its_synched_hurt_counters() {
         game.boats.push(super::super::boats::Boat::new(
             43,
             "oak".into(),
-            horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+            Vec3::new(0.5, 64.0, 0.5),
             0.0,
         ));
         game.handle_packet(C::SetEntityData(play::SetEntityData {
@@ -8028,8 +7578,8 @@ fn a_remote_minecart_wobbles_from_its_synched_hurt_counters() {
 #[test]
 #[ignore = "daily"]
 fn listed_player_skins_read_the_resolved_and_default_models() {
-    super::super::native_entity_refs::tests::with_client_game(|game| {
-        let (client, _server) = horizon_protocol::connection::Pipe::pair();
+    with_client_game(|game| {
+        let (client, _server) = Pipe::pair();
         game.connect_local(client, "listed-skins-test").unwrap();
         let remote = game.remote.as_mut().unwrap();
         // Resolved skins: 1 slim, 2 wide, 3 the launcher's offline skin, slim,
@@ -8075,11 +7625,6 @@ fn listed_player_skins_read_the_resolved_and_default_models() {
 fn world_snapshot_keeps_retained_columns_and_the_view_radius() {
     use crate::game::{execution_role::ExecutionRole, native_entity_refs::tests::with_game};
     use horizon_client::studio::{McprReader, Metadata, StudioRecorder};
-    use horizon_protocol::{
-        chunk::{ChunkData, LightData, Paletted, Section, Strategy},
-        connection::Pipe,
-        packets::play::{self, Clientbound as C},
-    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let dir = std::env::temp_dir().join(format!(
@@ -8097,34 +7642,7 @@ fn world_snapshot_keeps_retained_columns_and_the_view_radius() {
         game.options.execution_role = ExecutionRole::Client;
         let (client, _server) = Pipe::pair();
         game.connect_local(client, "SnapshotWindow").unwrap();
-        let air = game.res.facts().air.0 as i32;
-        let sections: Vec<_> = (0..24)
-            .map(|_| Section {
-                non_empty: 0,
-                fluids: 0,
-                states: Paletted::from_values(&vec![air; 4096], Strategy::Blocks, 16),
-                biomes: Paletted::from_values(&[0; 64], Strategy::Biomes, 2),
-            })
-            .collect();
-        let chunk_pkt = |x, z| {
-            C::LevelChunkWithLight(play::LevelChunkWithLight {
-                x,
-                z,
-                chunk: ChunkData {
-                    heightmaps: Vec::new(),
-                    buffer: ChunkData::from_sections(&sections),
-                    block_entities: Vec::new(),
-                },
-                light: LightData {
-                    sky_mask: Vec::new(),
-                    block_mask: Vec::new(),
-                    empty_sky_mask: Vec::new(),
-                    empty_block_mask: Vec::new(),
-                    sky: Vec::new(),
-                    block: Vec::new(),
-                },
-            })
-        };
+        let chunk_pkt = air_chunk_packet(game.res.facts().air.0 as i32);
 
         game.handle_packet(C::SetChunkCacheRadius(play::Distance { distance: 2 }))
             .unwrap();
@@ -8137,8 +7655,11 @@ fn world_snapshot_keeps_retained_columns_and_the_view_radius() {
         // (0, 0) is where the player is; (40, 0) is left behind. The centre then sits on
         // (20, 0), as it briefly does on an old place during a proxy switch.
         for x in [40, 20] {
-            game.handle_packet(C::SetChunkCacheCenter(play::SetChunkCacheCenter { x, z: 0 }))
-                .unwrap();
+            game.handle_packet(C::SetChunkCacheCenter(play::SetChunkCacheCenter {
+                x,
+                z: 0,
+            }))
+            .unwrap();
             game.handle_packet(chunk_pkt(x, 0)).unwrap();
         }
         for x in [0, 40] {
@@ -8166,21 +7687,19 @@ fn world_snapshot_keeps_retained_columns_and_the_view_radius() {
     // The column in view goes first, then the retained ones.
     assert_eq!(recorded_chunks, vec![(20, 0), (0, 0), (40, 0)]);
     assert_eq!(radius, Some(2));
-    assert_eq!(center, Some((20, 0)), "the cache's centre, not the player's");
+    assert_eq!(
+        center,
+        Some((20, 0)),
+        "the cache's centre, not the player's"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 #[ignore = "daily"]
 fn client_five_reads_window_tick_count_bar_facts_and_channel() {
-    use super::super::native_entity_refs::tests::with_client_game;
-    use horizon_client::{mobs::Mob, motion::PlayerMotion};
-    use horizon_core::geometry::Vec3;
-    use horizon_protocol::{
-        connection::Pipe,
-        packets::play::{
-            self, Clientbound as C, TrackedWaypoint, WaypointId, WaypointTarget, waypoint_operation,
-        },
+    use horizon_protocol::packets::play::{
+        TrackedWaypoint, WaypointId, WaypointTarget, waypoint_operation,
     };
     use mod_api::{ClientHost, PayloadId};
 
@@ -8250,7 +7769,7 @@ fn client_five_reads_window_tick_count_bar_facts_and_channel() {
         assert_eq!(pig_ref.tick_count(game), Some(0));
         assert_eq!(display_ref.tick_count(game), Some(0));
 
-        let counts = |game: &super::Game<'_>| {
+        let counts = |game: &Game<'_>| {
             [player_ref, horse_ref, pig_ref].map(|entity| entity.tick_count(game).unwrap())
         };
         // The player has not loaded yet, but commonTick precedes LocalPlayer.tick.
@@ -8314,16 +7833,7 @@ fn client_five_reads_window_tick_count_bar_facts_and_channel() {
         assert!(!(&*game as &dyn ClientHost).has_waypoints());
 
         // Respawn resets local player tick_count to 0 while tracked entities keep theirs.
-        let spawn = play::SpawnInfo {
-            dimension_type: 0,
-            dimension: "minecraft:overworld".into(),
-            game_type: 0,
-            previous_game_type: None,
-            flat: true,
-            last_death: None,
-            portal_cooldown: 0,
-            sea_level: 63,
-        };
+        let spawn = overworld_spawn(0, true);
         game.handle_packet(C::Respawn(play::Respawn {
             spawn: spawn.clone(),
             keep: 0,
@@ -8376,3 +7886,361 @@ fn client_five_reads_window_tick_count_bar_facts_and_channel() {
         assert_eq!(game.entity(10).unwrap().tick_count(game), Some(0));
     });
 }
+
+/// A listener keeps the chat when the game would clear it; a mod's own
+/// `clear_chat` does not ask it.
+#[test]
+#[ignore = "daily"]
+fn client_chat_clear_can_keep_the_chat() {
+    use mod_api::prelude::NetworkClientHost;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ASKED: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+    static KEEP: AtomicBool = AtomicBool::new(false);
+    struct Keep;
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Keep {
+        fn client_chat_clear(
+            &self,
+            _: &mut dyn mod_api::ClientHost,
+            event: &mut mod_api::ClientChatClearEvent,
+        ) -> mod_api::Flow {
+            ASKED.lock().unwrap().push(event.clear_sent);
+            if KEEP.load(Ordering::Relaxed) {
+                return mod_api::Flow::Cancel;
+            }
+            mod_api::Flow::Continue
+        }
+    }
+    mod_platform::__private::install(Arc::from([mod_api::ModEntry::new(
+        "test-chat-clear",
+        Box::new(Keep),
+    )]));
+
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        let line = |game: &mut super::super::Game<'_>| {
+            NetworkClientHost::chat_line(game, mod_api::Text::literal("kept?")).unwrap();
+            game.ui.chat.add_recent("sent");
+        };
+        line(game);
+        ASKED.lock().unwrap().clear();
+
+        KEEP.store(true, Ordering::Relaxed);
+        game.clear_chat_unless_kept(true);
+        assert_eq!(game.ui.chat.recent_lines(10), ["kept?"]);
+        assert!(!game.ui.chat.recent.is_empty());
+
+        KEEP.store(false, Ordering::Relaxed);
+        game.clear_chat_unless_kept(false);
+        assert!(game.ui.chat.recent_lines(10).is_empty());
+        assert!(!game.ui.chat.recent.is_empty(), "sent history stays");
+
+        line(game);
+        NetworkClientHost::clear_chat(game, true);
+        assert!(game.ui.chat.recent_lines(10).is_empty());
+        assert!(game.ui.chat.recent.is_empty());
+        assert_eq!(*ASKED.lock().unwrap(), [true, false]);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_relative_teleport_after_a_client_position_write_counts_from_the_servers_position() {
+    use horizon_protocol::packets::play::relative as rel;
+    use horizon_protocol::player_displacement::{self, Displacement};
+
+    with_client_game(|game| {
+        let (_reader, _writer) = connect_menu_test(game);
+        spawn_menu_test(game);
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        for x in [0, 1] {
+            game.world
+                .chunks
+                .insert((x, 0), Arc::new(horizon_client::chunk::Chunk::empty(x, 0)));
+        }
+        // The server's first position packet creates the player.
+        game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+            teleport: 1,
+            position: [8.5, 70.0, 8.5],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: 0,
+        }))
+        .unwrap();
+        let start = game.player.as_ref().unwrap().position;
+        assert_eq!([start.x, start.y, start.z], [8.5, 70.0, 8.5]);
+        // Feet exactly on the top of stone under the destination, and contacts left from
+        // where the player was.
+        let target = [start.x + 3.0, 70.0, start.z];
+        game.world
+            .set(
+                target[0].floor() as i32,
+                69,
+                target[2].floor() as i32,
+                stone,
+            )
+            .unwrap();
+        {
+            let p = game.player.as_mut().unwrap();
+            p.ground.on_ground = false;
+            p.collision.horizontal = true;
+        }
+
+        assert!(<dyn mod_api::ClientHost>::set_local_player_position(
+            game, target
+        ));
+        let p = game.player.as_ref().unwrap();
+        assert!(p.ground.on_ground, "ground is found at the destination");
+        assert!(!p.collision.horizontal, "the last move's contacts are gone");
+
+        // The server moves the player it has (at `start`) 10 along x, and puts y and z
+        // exactly: x lands 10 from where the server had the player, not from the prediction.
+        game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+            teleport: 2,
+            position: [10.0, 80.0, 3.5],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: rel::X,
+        }))
+        .unwrap();
+        let at = game.player.as_ref().unwrap().position;
+        assert_eq!([at.x, at.y, at.z], [start.x + 10.0, 80.0, 3.5]);
+        assert_eq!(game.previous_position.x, start.x + 10.0);
+        assert!(game.remote.as_ref().unwrap().local_position_base.is_none());
+
+        // A move of the mod's, then a displacement of the server's before the report: the
+        // server's base moves by the displacement too, and a relative teleport counts from it.
+        assert!(<dyn mod_api::ClientHost>::set_local_player_position(
+            game,
+            [at.x + 4.0, at.y, at.z]
+        ));
+        // Its acknowledgement may not be deliverable in this fixture; the move is what counts.
+        let _ = game.remote_player_displacement(&player_displacement::encode(Displacement {
+            sequence: 1,
+            delta: [2.0, 0.0, 0.0],
+        }));
+        game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+            teleport: 3,
+            position: [10.0, 0.0, 0.0],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: rel::X | rel::Y | rel::Z,
+        }))
+        .unwrap();
+        let after = game.player.as_ref().unwrap().position;
+        assert_eq!(after.x, at.x + 2.0 + 10.0);
+
+        // A move of the mod's, then the player boards, rides off and gets down before the
+        // report: a relative teleport counts from where the player is, not from before the ride.
+        game.spawn_entity(40, 40, "minecraft:player", [2.0, 70.0, 3.0], [0.0; 3]);
+        assert!(<dyn mod_api::ClientHost>::set_local_player_position(
+            game,
+            [after.x - 4.0, after.y, after.z]
+        ));
+        for passengers in [vec![7], vec![]] {
+            game.handle_packet(C::SetPassengers(play::SetPassengers {
+                vehicle: 40,
+                passengers,
+            }))
+            .unwrap();
+        }
+        assert!(game.riding.is_none());
+        game.player.as_mut().unwrap().position.x = 40.5;
+        game.handle_packet(C::PlayerPosition(play::PlayerPosition {
+            teleport: 4,
+            position: [1.0, 0.0, 0.0],
+            delta: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            relatives: rel::X | rel::Y | rel::Z,
+        }))
+        .unwrap();
+        assert_eq!(game.player.as_ref().unwrap().position.x, 41.5);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn client_menu_contents_synced_fires_once_per_sync_of_the_open_menu() {
+    use horizon_protocol::item::Stack;
+    use mod_api::{ClientHost, ClientMenuContentsSyncedEvent, Hooks, MenuRef, ModEntry};
+    use mod_platform::testing::with_mods;
+    use std::sync::Mutex;
+
+    /// What the listener read through the host while the hook ran: the menu, its state id,
+    /// slot 3, slot 4 and the carried stack, as counts.
+    type Read = (MenuRef, Option<i32>, Option<u32>, Option<u32>, Option<u32>);
+    struct Observe(Arc<Mutex<Vec<Read>>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for Observe {
+        fn client_menu_contents_synced(
+            &self,
+            host: &mut dyn ClientHost,
+            event: &mut ClientMenuContentsSyncedEvent,
+        ) {
+            let host = &*host;
+            let count = |slot| event.menu.slot(host, slot)?.map(|stack| stack.count());
+            assert_eq!(event.menu.state_id(host), Some(event.state_id));
+            self.0.lock().unwrap().push((
+                event.menu,
+                event.menu.state_id(host),
+                count(3),
+                count(4),
+                event
+                    .menu
+                    .carried(host)
+                    .flatten()
+                    .map(|stack| stack.count()),
+            ));
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    with_mods(
+        vec![ModEntry::new(
+            "menu_sync_test",
+            Box::new(Observe(Arc::clone(&seen))),
+        )]
+        .into(),
+        || {
+            with_client_game(|game| {
+                let (_reader, _writer) = connect_menu_test(game);
+                spawn_menu_test(game);
+                let stone = game.item_id("minecraft:stone");
+                let chest = game
+                    .remote
+                    .as_ref()
+                    .unwrap()
+                    .builtin
+                    .get("minecraft:menu")
+                    .unwrap()
+                    .id("minecraft:generic_9x3")
+                    .unwrap();
+                game.handle_packet(C::OpenScreen(play::OpenScreen {
+                    container: 7,
+                    menu: chest,
+                    title: Tag::String("Chest".into()),
+                }))
+                .unwrap();
+                assert!(
+                    seen.lock().unwrap().is_empty(),
+                    "opening a menu is not a sync"
+                );
+                // No screen is up: the fixture stays on the level loading screen.
+                let open = game.local_client_menu().expect("open chest menu");
+
+                let mut items = vec![None; 27 + 36];
+                items[3] = Some(Stack::new(stone, 2));
+                game.handle_packet(C::ContainerSetContent(play::ContainerSetContent {
+                    container: 7,
+                    state: 11,
+                    items,
+                    carried: Some(Stack::new(stone, 7)),
+                }))
+                .unwrap();
+                game.handle_packet(C::ContainerSetSlot(play::ContainerSetSlot {
+                    container: 7,
+                    state: 12,
+                    slot: 4,
+                    item: Some(Stack::new(stone, 5)),
+                }))
+                .unwrap();
+                // The inventory menu's sync and a window the client does not have are not the
+                // open menu's.
+                game.handle_packet(C::ContainerSetContent(play::ContainerSetContent {
+                    container: 0,
+                    state: 40,
+                    items: vec![None; 46],
+                    carried: None,
+                }))
+                .unwrap();
+                game.handle_packet(C::ContainerSetSlot(play::ContainerSetSlot {
+                    container: 99,
+                    state: 41,
+                    slot: 0,
+                    item: None,
+                }))
+                .unwrap();
+
+                // Each read inside the hook already sees the packet's own contents: the state id, the
+                // slots and the carried stack of the content sync, then the one changed slot.
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    [
+                        (open, Some(11), Some(2), None, Some(7)),
+                        (open, Some(12), Some(2), Some(5), Some(7)),
+                    ]
+                );
+                assert_eq!(open.state_id(game), Some(12));
+            });
+        },
+    );
+}
+
+/// `ClientHost::client_item_entity_stack` after the server replaces a drawn stack with an empty
+/// one: the item is still drawn, and the read says what was sent.
+#[test]
+#[ignore = "daily"]
+fn an_emptied_dropped_item_reads_no_stack() {
+    use horizon_protocol::item::Stack;
+
+    with_game(|game| {
+        game.options.execution_role = ExecutionRole::Client;
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "EmptiedDropTest").unwrap();
+        let spawn = overworld_spawn(0, true);
+        game.enter_remote_dimension(&spawn, false, Reason::Other);
+        let remote = game.remote.as_mut().unwrap();
+        remote.logged_in = true;
+        remote.entity_id = 7;
+        let kind = remote
+            .builtin
+            .get("minecraft:entity_type")
+            .unwrap()
+            .id("minecraft:item")
+            .unwrap();
+        let stone = remote
+            .builtin
+            .get("minecraft:item")
+            .unwrap()
+            .id("minecraft:stone")
+            .unwrap();
+        game.handle_packet(C::AddEntity(play::AddEntity {
+            id: 31,
+            uuid: 9,
+            kind,
+            position: [10.0, 64.0, 12.0],
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        }))
+        .unwrap();
+        let item = game.entity(31).unwrap();
+        let mut send = |stack: Option<Stack>| {
+            game.handle_packet(C::SetEntityData(play::SetEntityData {
+                id: 31,
+                values: vec![(8, serializer::ITEM_STACK, Value::Item(stack))],
+            }))
+            .unwrap();
+            let host: &dyn mod_api::ClientHost = game;
+            host.client_item_entity_stack(item).map(|s| s.count())
+        };
+        assert_eq!(send(Some(Stack::new(stone, 5))), Some(5));
+        assert_eq!(send(None), None);
+    });
+}
+
+#[path = "replay_packet_tests.rs"]
+mod replay_packet_tests;

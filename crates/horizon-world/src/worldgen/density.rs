@@ -1,5 +1,6 @@
 //! Bounded decoding of density registries into the immutable core graph.
 //! Named registry holders and raw numeric tokens preserve compilation behavior.
+use super::anchor::{VerticalAnchor, WorldGenerationContext};
 use super::mod_density_functions::{
     MAX_REASONABLE, ModDensity, ModDensityFunctionTypes, mod_density_function_types,
 };
@@ -70,6 +71,31 @@ fn axis(raw: &RawValue) -> Result<Axis, DecodeError> {
     }
 }
 
+/// `GradientFunction.Coordinate`: a block coordinate, or on the Y axis a vertical anchor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coordinate {
+    Absolute(i32),
+    YAnchor(VerticalAnchor),
+}
+impl Coordinate {
+    fn decode(raw: &RawValue) -> Result<Self, DecodeError> {
+        if raw.get().starts_with('{') {
+            return VerticalAnchor::from_json(raw.get()).map(Self::YAnchor);
+        }
+        integer(raw).map(Self::Absolute)
+    }
+    fn resolve(self, heights: WorldGenerationContext) -> i32 {
+        match self {
+            Self::Absolute(coordinate) => coordinate,
+            Self::YAnchor(anchor) => anchor.resolve(heights),
+        }
+    }
+}
+
+/// Heights for a registry that is only checked or listed, never sampled: anchors resolve to some
+/// coordinate, and which one changes neither what decodes nor the names.
+const UNPLACED: WorldGenerationContext = WorldGenerationContext::new(-64, 384, 63);
+
 /// The mod density function types a registry's JSON may name.
 #[derive(Clone, Copy)]
 struct ModTypes(&'static ModDensityFunctionTypes);
@@ -87,6 +113,7 @@ pub struct DensityRegistry {
     values: BTreeMap<String, FunctionId>,
     noises: BTreeMap<String, NoiseId>,
     types: ModTypes,
+    heights: WorldGenerationContext,
 }
 impl DensityRegistry {
     /// Input keys are registry identifiers, and values contain original JSON.
@@ -97,38 +124,33 @@ impl DensityRegistry {
         noises: &BTreeMap<String, String>,
         densities: &BTreeMap<String, String>,
     ) -> Result<Self, DecodeError> {
-        Self::from_json_with_types(noises, densities, mod_density_function_types())
+        Self::from_json_in(noises, densities, UNPLACED)
+    }
+    /// [`Self::from_json`] for a level: the vertical anchors of its gradients resolve in `heights`
+    /// (`DensityFunction.CompileContext.verticalAnchors`).
+    pub fn from_json_in(
+        noises: &BTreeMap<String, String>,
+        densities: &BTreeMap<String, String>,
+        heights: WorldGenerationContext,
+    ) -> Result<Self, DecodeError> {
+        Self::load(noises, densities, mod_density_function_types(), heights)
     }
     /// [`Self::from_json`] with `types` in place of the installed mod types.
+    #[cfg(test)]
     pub(crate) fn from_json_with_types(
         noises: &BTreeMap<String, String>,
         densities: &BTreeMap<String, String>,
         types: &'static ModDensityFunctionTypes,
     ) -> Result<Self, DecodeError> {
-        let mut loader = Loader {
-            types: ModTypes(types),
-            graph: DensityGraph::new(),
-            noises: BTreeMap::new(),
-            definitions: BTreeMap::new(),
-            values: BTreeMap::new(),
-            active: BTreeSet::new(),
-        };
-        for (name, json) in noises {
-            let name = identifier(name)?;
-            let noise = loader
-                .graph
-                .register_noise(name.clone(), decode_noise(json)?)?;
-            loader.noises.insert(name, noise);
-        }
-        for (name, json) in densities {
-            let name = identifier(name)?;
-            let raw: &RawValue = serde_json::from_str(json)?;
-            if loader.definitions.insert(name.clone(), raw).is_some() {
-                return Err(DecodeError::Registry(format!(
-                    "duplicate density identifier: {name}"
-                )));
-            }
-        }
+        Self::load(noises, densities, types, UNPLACED)
+    }
+    fn load(
+        noises: &BTreeMap<String, String>,
+        densities: &BTreeMap<String, String>,
+        types: &'static ModDensityFunctionTypes,
+        heights: WorldGenerationContext,
+    ) -> Result<Self, DecodeError> {
+        let mut loader = Loader::new(noises, densities, types, heights)?;
         let names: Vec<_> = loader.definitions.keys().cloned().collect();
         for name in names {
             loader.resolve(&name, 0)?;
@@ -138,7 +160,26 @@ impl DensityRegistry {
             values: loader.values,
             noises: loader.noises,
             types: loader.types,
+            heights: loader.heights,
         })
+    }
+    /// Which of the density functions `ids` can't be decoded, with why: a data pack's filter or file
+    /// may have taken what they refer to. Empty when the registry can't be read at all.
+    pub(crate) fn undecodable<'a>(
+        noises: &BTreeMap<String, String>,
+        densities: &BTreeMap<String, String>,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> Vec<(String, DecodeError)> {
+        let Ok(mut loader) = Loader::new(noises, densities, mod_density_function_types(), UNPLACED)
+        else {
+            return Vec::new();
+        };
+        ids.filter_map(|id| {
+            loader.active.clear();
+            let error = loader.resolve(id, 0).err()?;
+            Some((id.to_owned(), error))
+        })
+        .collect()
     }
     pub fn graph(&self) -> &DensityGraph {
         &self.graph
@@ -161,6 +202,7 @@ impl DensityRegistry {
     pub fn decode_functions(&mut self, json: &[&str]) -> Result<Vec<FunctionId>, DecodeError> {
         let mut loader = Loader {
             types: self.types,
+            heights: self.heights,
             graph: self.graph.clone(),
             noises: self.noises.clone(),
             definitions: BTreeMap::new(),
@@ -180,11 +222,47 @@ impl DensityRegistry {
 }
 struct Loader<'a> {
     types: ModTypes,
+    heights: WorldGenerationContext,
     graph: DensityGraph,
     noises: BTreeMap<String, NoiseId>,
     definitions: BTreeMap<String, &'a RawValue>,
     values: BTreeMap<String, FunctionId>,
     active: BTreeSet<String>,
+}
+impl<'a> Loader<'a> {
+    fn new(
+        noises: &BTreeMap<String, String>,
+        densities: &'a BTreeMap<String, String>,
+        types: &'static ModDensityFunctionTypes,
+        heights: WorldGenerationContext,
+    ) -> Result<Self, DecodeError> {
+        let mut loader = Self {
+            types: ModTypes(types),
+            heights,
+            graph: DensityGraph::new(),
+            noises: BTreeMap::new(),
+            definitions: BTreeMap::new(),
+            values: BTreeMap::new(),
+            active: BTreeSet::new(),
+        };
+        for (name, json) in noises {
+            let name = identifier(name)?;
+            let noise = loader
+                .graph
+                .register_noise(name.clone(), decode_noise(json)?)?;
+            loader.noises.insert(name, noise);
+        }
+        for (name, json) in densities {
+            let name = identifier(name)?;
+            let raw: &RawValue = serde_json::from_str(json)?;
+            if loader.definitions.insert(name.clone(), raw).is_some() {
+                return Err(DecodeError::Registry(format!(
+                    "duplicate density identifier: {name}"
+                )));
+            }
+        }
+        Ok(loader)
+    }
 }
 impl Loader<'_> {
     fn resolve(&mut self, name: &str, depth: usize) -> Result<FunctionId, DecodeError> {
@@ -228,6 +306,21 @@ impl Loader<'_> {
             Some(raw) => self.decode(raw, depth + 1),
             None => Ok(self.graph.insert(GraphNode::Constant(fallback))?),
         }
+    }
+    /// `DomainWarpFunction.validate` compares the definitions to literal +0.
+    /// A named holder of zero and -0 are distinct.
+    fn domain_warp(&mut self, object: &Fields<'_>, depth: usize) -> Result<GraphNode, DecodeError> {
+        let input = self.input(object, "input", depth)?;
+        let offsets = [
+            self.optional_input(object, "offset_x", 0.0, depth)?,
+            self.optional_input(object, "offset_y", 0.0, depth)?,
+            self.optional_input(object, "offset_z", 0.0, depth)?,
+        ];
+        let zero = self.graph.insert(GraphNode::Constant(0.0))?;
+        if offsets == [zero; 3] {
+            return Err(DecodeError::Field("domain_warp offsets"));
+        }
+        Ok(GraphNode::DomainWarp { input, offsets })
     }
     fn noise(&self, object: &Fields<'_>) -> Result<NoiseId, DecodeError> {
         let raw = req(object, "noise")?;
@@ -314,13 +407,19 @@ impl Loader<'_> {
                     }
                 }
                 "minecraft:gradient" => {
-                    let from = integer(req(&object, "from_coordinate")?)?;
-                    let to = integer(req(&object, "to_coordinate")?)?;
-                    if from == to {
+                    let axis = axis(req(&object, "axis")?)?;
+                    let from = Coordinate::decode(req(&object, "from_coordinate")?)?;
+                    let to = Coordinate::decode(req(&object, "to_coordinate")?)?;
+                    // GradientFunction.validate compares the definitions, before they resolve:
+                    // different ones that meet at one coordinate compile to a one-block span.
+                    let anchored = [from, to]
+                        .iter()
+                        .any(|end| matches!(end, Coordinate::YAnchor(_)));
+                    if from == to || (axis != Axis::Y && anchored) {
                         return Err(DecodeError::Field("gradient coordinates"));
                     }
                     GraphNode::Gradient {
-                        axis: axis(req(&object, "axis")?)?,
+                        axis,
                         tiling: match opt(&object, "tiling")
                             .map(string)
                             .transpose()?
@@ -332,8 +431,8 @@ impl Loader<'_> {
                             "mirrored_repeat" => TilingMode::MirroredRepeat,
                             _ => return Err(DecodeError::Field("tiling")),
                         },
-                        from,
-                        to,
+                        from: from.resolve(self.heights),
+                        to: to.resolve(self.heights),
                         low: noise_value(req(&object, "from_value")?)?,
                         high: noise_value(req(&object, "to_value")?)?,
                     }
@@ -378,6 +477,7 @@ impl Loader<'_> {
                     coordinate: integer(req(&object, "coordinate")?)?,
                     input: self.input(&object, "input", depth)?,
                 },
+                "minecraft:domain_warp" => self.domain_warp(&object, depth)?,
                 "minecraft:interpolated" => GraphNode::Interpolated {
                     input: self.input(&object, "input", depth)?,
                     xz: int_range(req(&object, "cell_size_xz")?, "cell_size_xz", 1, i32::MAX)?,
@@ -556,6 +656,75 @@ mod tests {
     use super::*;
     use horizon_core::density::{SamplerContext, graph::DensityCompiler};
     #[test]
+    fn masked_choice_preserves_the_cached_zero_and_nan() {
+        use horizon_core::noise::DensityVolume;
+        // Bulk arithmetic produces -0 or NaN at Y=0. Scalar multiplication or division
+        // short-circuits the zero left operand and returns +0 in both cases.
+        for (op, right, reader, negative_infinity) in [
+            (
+                "mul",
+                r#"{"type":"gradient","axis":"y","from_coordinate":0,"to_coordinate":1,"from_value":-1,"to_value":-2}"#,
+                r#"{"type":"reciprocal","input":"test:zero"}"#,
+                true,
+            ),
+            (
+                "mul",
+                r#"{"type":"log","input":"test:y"}"#,
+                r#"{"type":"sub","left":"test:zero","right":1}"#,
+                false,
+            ),
+            (
+                "div",
+                // At Y=0 the interpolated endpoint rounds to zero: 1 + (1e-9 - 1).
+                r#"{"type":"gradient","axis":"y","from_coordinate":-1,"to_coordinate":0,"from_value":1,"to_value":1e-9}"#,
+                r#"{"type":"sub","left":"test:zero","right":1}"#,
+                false,
+            ),
+            (
+                "div",
+                // The min hides the large endpoint from a range-only check.
+                r#"{"type":"min","left":{"type":"gradient","axis":"y","from_coordinate":-1,"to_coordinate":0,"from_value":1e6,"to_value":0.001},"right":1}"#,
+                r#"{"type":"sub","left":"test:zero","right":1}"#,
+                false,
+            ),
+        ] {
+            let definitions = BTreeMap::from([
+                ("test:y".into(), r#"{"type":"gradient","axis":"y","from_coordinate":0,"to_coordinate":1,"from_value":0,"to_value":1}"#.into()),
+                ("test:zero".into(), format!(r#"{{"type":"cache","input":{{"type":"{op}","left":"test:y","right":{right}}}}}"#)),
+                ("test:reader".into(), reader.into()),
+            ]);
+            let mut registry = DensityRegistry::from_json(&BTreeMap::new(), &definitions).unwrap();
+            // Only Y=1 needs the inner choice, but its Y=0 branch populates a shared cache.
+            let roots = registry.decode_functions(&[
+                r#"{"type":"range_choice","input":"test:y","min_inclusive":0,"max_exclusive":1,
+                    "when_in_range":2,"when_out_of_range":{"type":"range_choice","input":"test:y",
+                    "min_inclusive":0,"max_exclusive":1,"when_in_range":"test:zero","when_out_of_range":3}}"#,
+                r#""test:reader""#,
+            ]).unwrap();
+            let mut compiler = DensityCompiler::new(registry.into_graph());
+            let mut context = SamplerContext::cached();
+            let volume = DensityVolume::new([1, 2, 1], [0; 3], [1; 3]).unwrap();
+            let mut values = [0.0; 2];
+            compiler
+                .get_sampler(roots[0])
+                .unwrap()
+                .sample_volume(&mut context, &mut values, volume)
+                .unwrap();
+            assert_eq!(values, [2.0, 3.0]);
+            let gap = compiler
+                .get_sampler(roots[1])
+                .unwrap()
+                .sample_value(&mut context, [0; 3])
+                .unwrap();
+            if negative_infinity {
+                assert_eq!(gap.to_bits(), f32::NEG_INFINITY.to_bits());
+            } else {
+                assert!(gap.is_nan(), "{gap}");
+            }
+        }
+    }
+
+    #[test]
     fn numeric_tokens_keep_negative_zero_and_avoid_double_rounding() {
         let densities = BTreeMap::from([
             ("minecraft:negative_zero".into(), "-0".into()),
@@ -658,9 +827,124 @@ mod tests {
     }
 
     #[test]
+    fn domain_warp_gathers_at_the_dense_limit_then_samples_points() {
+        use horizon_core::noise::DensityVolume;
+
+        // The shifted pair spans 32 or 33 blocks. At x=0 a bulk multiply
+        // writes -0, while scalar multiplication short-circuits to +0.
+        for (shift, zero) in [(30, -0.0_f32), (31, 0.0)] {
+            let root = serde_json::json!({
+                "type": "minecraft:domain_warp",
+                "input": {
+                    "type": "mul",
+                    "left": {"type":"gradient", "axis":"x", "from_coordinate":0,
+                             "to_coordinate":1, "from_value":0, "to_value":1},
+                    "right": {"type":"gradient", "axis":"y", "from_coordinate":0,
+                              "to_coordinate":1, "from_value":-1, "to_value":-2}
+                },
+                "offset_x": {"type":"gradient", "axis":"x", "from_coordinate":0,
+                             "to_coordinate":1, "from_value":0, "to_value":shift}
+            });
+            let mut registry =
+                DensityRegistry::from_json(&BTreeMap::new(), &BTreeMap::new()).unwrap();
+            let id = registry.decode_functions(&[&root.to_string()]).unwrap()[0];
+            let mut compiler = DensityCompiler::new(registry.into_graph());
+            let sampler = compiler.get_sampler(id).unwrap();
+            let mut values = [1.0; 2];
+            let volume = DensityVolume::new([2, 1, 1], [0; 3], [1; 3]).unwrap();
+            sampler
+                .sample_volume(&mut SamplerContext::cached(), &mut values, volume)
+                .unwrap();
+            assert_eq!(
+                values.map(f32::to_bits),
+                [zero.to_bits(), (-1.0_f32).to_bits()]
+            );
+        }
+    }
+
+    #[test]
+    fn gradient_anchors_resolve_in_the_levels_heights() {
+        // The gradient's value at `y` in a level of these heights.
+        let sample = |heights, from: &str, to: &str, y: i32| {
+            let mut registry =
+                DensityRegistry::from_json_in(&BTreeMap::new(), &BTreeMap::new(), heights).unwrap();
+            let json = format!(
+                r#"{{"type":"gradient","axis":"y","from_coordinate":{from},"to_coordinate":{to},"from_value":0,"to_value":1}}"#
+            );
+            let root = registry.decode_functions(&[&json]).unwrap()[0];
+            let sampler = DensityCompiler::new(registry.into_graph())
+                .get_sampler(root)
+                .unwrap();
+            sampler
+                .sample_value(&mut SamplerContext::cached(), [0, y, 0])
+                .unwrap()
+        };
+        let overworld = WorldGenerationContext::new(-64, 384, 63);
+        let nether = WorldGenerationContext::new(0, 128, 32);
+        let (bottom, top, sea) = (
+            r#"{"above_bottom":0}"#,
+            r#"{"below_top":0}"#,
+            r#"{"relative_to_sea_level":-2}"#,
+        );
+        // What 26.4.1's own GradientFunction samples at these heights. 0 and the Nether's bottom
+        // are different definitions of one coordinate.
+        let ys = [-64, 0, 1, 32, 126, 127, 318, 319];
+        for (heights, from, to, expected) in [
+            (
+                overworld,
+                bottom,
+                top,
+                [
+                    0.0, 0.16710183, 0.1697128, 0.25065273, 0.49608356, 0.49869454, 0.9973891, 1.0,
+                ],
+            ),
+            (
+                overworld,
+                sea,
+                "34",
+                [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                overworld,
+                "0",
+                bottom,
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                nether,
+                bottom,
+                top,
+                [0.0, 0.0, 0.007874016, 0.2519685, 0.992126, 1.0, 1.0, 1.0],
+            ),
+            (nether, sea, "34", [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]),
+            (
+                nether,
+                "0",
+                bottom,
+                [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            ),
+        ] {
+            assert_eq!(
+                ys.map(|y| sample(heights, from, to, y)),
+                expected,
+                "{heights:?} {from}..{to}"
+            );
+        }
+        // An integer and an absolute anchor differ as definitions, so vanilla accepts the pair.
+        assert_eq!(sample(overworld, r#"{"absolute":4}"#, "4", 5), 1.0);
+    }
+
+    #[test]
     fn codec_validation_rejects_invalid_gradients_intervals_and_splines() {
         for json in [
+            r#"{"type":"domain_warp","offset_x":1}"#,
+            r#"{"type":"domain_warp","input":1}"#,
+            r#"{"type":"domain_warp","input":1,"offset_y":0,"offset_z":{"type":"constant","value":0}}"#,
+            r#"{"type":"domain_warp","input":1,"offset_x":1,"offset_y":[]}"#,
             r#"{"type":"gradient","axis":"y","from_coordinate":0,"to_coordinate":0,"from_value":0,"to_value":1}"#,
+            r#"{"type":"gradient","axis":"y","from_coordinate":{"below_top":0},"to_coordinate":{"below_top":0},"from_value":0,"to_value":1}"#,
+            r#"{"type":"gradient","axis":"x","from_coordinate":{"above_bottom":0},"to_coordinate":16,"from_value":0,"to_value":1}"#,
+            r#"{"type":"gradient","axis":"z","from_coordinate":0,"to_coordinate":{"absolute":16},"from_value":0,"to_value":1}"#,
             r#"{"type":"interval_select","input":0,"thresholds":[0,-0],"functions":[0,1,2]}"#,
             r#"{"type":"interpolated","input":0,"cell_size_xz":0,"cell_size_y":8}"#,
             r#"{"type":"spline","spline":{"coordinate":0,"points":[]}}"#,
@@ -1437,6 +1721,54 @@ mod tests {
             let without = samples(empty);
             assert!(!without.is_empty());
             assert_eq!(without, samples(types()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    #[test]
+    fn classify_vanilla_density_types_for_cache_fills() {
+        // The density parity harness checks these names against both vanilla registries.
+        let cases: BTreeMap<String, (String, serde_json::Value)> =
+            serde_json::from_str(include_str!("density_cache_cases.json")).unwrap();
+        let noises = BTreeMap::from([("test:n".to_owned(), r#"{"base_octave":-1}"#.to_owned())]);
+        for (name, (expected, mut node)) in cases {
+            node["type"] = name.clone().into();
+            let mut registry = DensityRegistry::from_json(&noises, &BTreeMap::new()).unwrap();
+            let result = registry.decode_functions(&[&node.to_string()]);
+            if expected == "unsupported" {
+                assert!(
+                    matches!(result, Err(DecodeError::Registry(ref msg)) if msg.contains("unknown density type")),
+                    "{name}: {result:?}"
+                );
+            } else {
+                result.unwrap();
+                let policy = if registry.graph().can_skip_cache_fills() {
+                    "skip"
+                } else {
+                    "full"
+                };
+                assert_eq!(policy, expected, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsafe_intermediates_disable_skipping_even_under_a_clamp() {
+        for input in [
+            r#"{"type":"div","left":1,"right":-0.0}"#,
+            r#"{"type":"cube","input":{"type":"cube","input":{"type":"cube","input":100}}}"#,
+        ] {
+            let mut registry =
+                DensityRegistry::from_json(&BTreeMap::new(), &BTreeMap::new()).unwrap();
+            registry
+                .decode_functions(&[&format!(
+                    r#"{{"type":"clamp","input":{input},"min":0,"max":1}}"#
+                )])
+                .unwrap();
+            assert!(!registry.graph().can_skip_cache_fills(), "{input}");
         }
     }
 }

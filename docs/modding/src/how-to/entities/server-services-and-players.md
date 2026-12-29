@@ -29,6 +29,25 @@ line or update it in place. `host.chat_remove_tagged("status")` removes it
 from the HUD and scrollback. Tags are private to the calling mod. Earlier
 messages remain in logs and control events.
 
+`host.clear_chat(clear_sent)` clears the whole chat HUD, and with `clear_sent`
+the sent messages the up arrow walks (commands stay). To keep the chat when the
+game would clear it (a new world or server, F3+D), implement
+`Hooks::client_chat_clear` and return `Flow::Cancel`. Lines kept across a world or
+server change lose their command, dialog and custom clicks; links, copying and
+hover text stay. The hook is not asked about a
+mod's own `clear_chat`.
+
+### Fabric's chat events
+
+A chat mod ported from Fabric uses two hooks. Each both changes `message` and, with `Flow::Cancel`, keeps the line
+from being sent or shown, so an `ALLOW` and a `MODIFY` listener become one:
+
+| Fabric | Horizon |
+|---|---|
+| `ClientSendMessageEvents.ALLOW_CHAT`, `MODIFY_CHAT` | `client_chat`; `original_message` is the text as typed. Only chat typed on the chat screen, not commands. |
+| `ClientReceiveMessageEvents.ALLOW_CHAT` | `client_chat_received` with `system` false; `sender`, `chat_type` and `player_message` say who sent what |
+| `ClientReceiveMessageEvents.ALLOW_GAME`, `MODIFY_GAME` | `client_chat_received` with `system` true; `overlay` is true for the action bar |
+
 ### Client chat history
 
 Implement `Hooks::chat_history_capacity` to extend the local chat's history. The
@@ -68,10 +87,21 @@ NUL (where a proxy appends its data), and a transfer's is the one the transferri
 fake player, the single-player owner and a client that typed nothing. A mod can announce a resource pack URL under it
 that this client can reach.
 
+`player.protocol_version(host)` gives the network protocol number of the release the client is on, 769 for a 1.21.4
+client on a server that accepts older ones. A client on the server's own release has `host.game_protocol_version()`, so
+a mod can tell a player that their version can't show something, or put the version in a tab list. Behind a Horizon
+proxy that translates it is still the client's own. It is `None` for a fake player.
+
 The online list includes connected players during nested player turns. Name,
 permission and address reads work for connected players whose bodies are displaced
 by another player's turn; stale handles are refused. Entity and living handles
 provide world-state reads, which require a resolvable body.
+
+`player.locale(host)` reads the latest language code the player sent, such as `de_de`.
+A help menu can use it to pick a translation when the menu opens, even if the mod missed
+`client_information_updated` at login. Match the code against the languages the mod supports
+and fall back to a default for an unknown code. A stale handle, an unavailable player or a
+player without a client (such as a fake player) gives `None`.
 
 `player.level(host)` returns the authoritative `LevelRef`;
 `player.dimension(host)` returns its dimension `Identifier`, including registered
@@ -158,7 +188,11 @@ can still refuse the player.
 
 `player.set_sneaking(host, sneaking)` (`player_set_sneaking`) sets the shift-key state a server player or a guest crouches by, so the crouching pose and hitbox follow, as Paper's `Player#setSneaking` does. A fake player takes it too, which shows a fake player crouched. It returns `false` for a stale handle, a client, or a player the server does not hold in place.
 
+`player.hold_up(host)` (`player_hold_up`) says that your mod holds the player up on something the server doesn't know as a block or an entity, such as a turning platform or a train. It counts for the rest of the server tick and through the next, so call it every tick the player stands there. Meanwhile the player isn't kicked for flying, the anticheat's `ground` check takes their claim of the ground, and their fall distance stays zero. It moves nobody: on the client, correct your player in the `local_player_moved` hook, which runs after their own move and before it is reported to the server, with `move_local_player_by`, `set_local_player_on_ground` and `reset_local_fall_distance` (`set_local_player_velocity` there changes the next tick's move). `local_is_on_ground` and `local_fall_distance` read what the move left there. The anticheat's `prediction` check still compares the moves with the player's keys.
+
 `entity.set_swimming(host, swimming)` (`entity_set_swimming`) sets the swimming flag of a server player or a guest, the one the next water update reads, as Paper's `Entity#setSwimming` does. It returns `false` for a mob, which keeps its own swim, and for a stale handle.
+
+`entity.refresh_dimensions(host)` (`entity_refresh_dimensions`) recalculates a mob's or a server player's size the way vanilla's `Entity.refreshDimensions` does, asking `entity_size` again even though the pose and vanilla size did not change: for a form change that resizes the entity while the cached answer would still hold. The new answer's width, height and eye height take effect at once. A mob whose box grew is moved to the nearest free spot where it fits, as `fudgePositionAfterSizeChange` does for a small mob past its first tick; a player is never fudged, so it keeps its feet. It resizes the server's copy, including a guest's, where collision and movement read it. A client is not sent an arbitrary answer: as with `entity_size`, each side computes its own, so a guest's own client takes the answer on its next pose or `minecraft:scale` change. It returns `false` for another kind, a stale handle, or on a client.
 
 `entity.detonate(host)` (`entity_detonate`) explodes an entity now: a primed TNT explodes where it stands with its power, as `PrimedTnt.explode` does, and a creeper is lit and explodes at once, as `Creeper.explodeCreeper` does. The entity is gone after its explosion. It returns `false`, changing nothing, for a stale handle, a kind that does not explode, or when the explosion itself fails.
 
@@ -223,6 +257,17 @@ across a leave and rejoin. The `player_tab_list_name_format` hook still has the 
 and chat, name tags and commands keep the real name. The call returns `false` for a stale
 handle, an unavailable server list or a player who is not online.
 
+To show a number under one player's name on one client only, use
+`player.set_display_score(host, slot, target, Some(score))`: `PlayerScoreSlot::TabList` is next to
+the name in the Tab list and `PlayerScoreSlot::BelowName` is under the name in the world. `None`
+takes the target's number out of that slot. Only that viewer's client gets the scoreboard
+objective and display, so `/scoreboard` and the other players do not see it. It returns `false`
+for a stale or offline viewer or target, or a fake viewer without a client.
+
+To keep join, leave, death, advancement or private message lines about other players from one player, use
+`player.hide_messages(host, &[PlayerMessageKind::Join, PlayerMessageKind::Leave])`. The list replaces the one
+set before, an empty one sends everything again, and `player.hidden_messages(host)` reads it back.
+
 To hide one entity, a player included, from one player's client only, call
 `entity.set_visible_to(host, viewer, false)` (Paper's `Player.hideEntity`): the entity tracker
 stops pairing it with that client and removes it from it on the next pass, while everyone else
@@ -248,17 +293,11 @@ Four calls change what one player's client shows and nothing on the server; each
 gives it back to the player; `StaleEntity`); `player.set_profile_name(host, Some(name))` sets the name
 the other clients' player list gives the player, 1 to 16 printable ASCII characters (`InvalidName`), which
 shows once the player is sent again with `player.refresh(host)`, while chat, commands and scoreboards keep the real
-name; `player.set_display_score_text(host, slot, target, score, Some(text))` shows `text` instead of the
-number of `target`'s score in the objective shown in `slot` (`list`, `sidebar`, `below_name`; `NoObjective`,
-`EmptyTarget`, `TooLarge`), and `None` sends the score with the objective's own format; and
+name; `player.set_score_text(host, slot, target, score, Some(text))` shows `text` instead of the
+number of `target`'s score in the objective shown in `slot` (`DisplaySlot::List`, `Sidebar`, `BelowName` or
+`TeamSidebar(colour)`; `NoObjective`, `EmptyTarget`, `TooLarge`), and `None` sends the score with the objective's own format; and
 `player.show_block_entity(host, pos, state, nbt)` is `show_block` with a block entity's data for the
 client to draw (a sign's text, a banner, a skull), refusing `NoBlockEntity` for a state without one.
-
-To show an entity to one player only, spawn it with `player.spawn_viewer_entity(host, kind, pos)`.
-Its `AddEntity` goes to that client alone; the level does not hold it, and the other players do not
-see it. Move it with `player.move_viewer_entity(host, id, pos)` and remove it with
-`player.remove_viewer_entity(host, id)`. It has the type's default metadata only, and it is gone
-when the viewer leaves, so a mod that wants it kept re-spawns it on the next join.
 
 To show one player something nobody else sees, `viewer.spawn_client_entity(host, spec)` spawns
 an entity on that client alone (a text display for a name tag, say) and returns its id;
@@ -271,7 +310,7 @@ respawns or leaves. Refusals are `ClientEntityRefusal`: `Client`, `Stale`, `NoCo
 `UnknownKind`, `InvalidData`, `UnknownEntity` and `TooMany`.
 
 `player.send_entity_data` changes one viewer's view of a real entity once; the game's next data
-change for that entity replaces it. `host.player_watch_entity_data(viewer, entity, Some(data))`
+change for that entity replaces it. `viewer.watch_entity_data(host, entity, Some(data))`
 keeps the view: it is put over every data packet the game sends that viewer for the entity (and
 over its pairing), so a glow bit only teammates see survives the entity's own flag changes (a
 sneak). The whole flags byte is replaced, so the mod sends the bits it wants kept. `None` lets go
@@ -367,10 +406,24 @@ hook is asked once for each placed receiver, the sender included, before any of 
 `sender`, `sender_name`, the `message` players see and the `recipient`. Set `hidden` and that one receiver is sent
 nothing, no chat index and no pending acknowledgement; the others still get the line signed as it was sent, so its
 signature verifies for them. It covers a player's chat after `server_chat` let it through and `/say` and `/me`, signed
-or not; whispers (`/msg`) are not public and are not asked. It is not a second `server_chat`: that hook is heard once
+or not; whispers (`/msg`) are not public and are not asked here. It is not a second `server_chat`: that hook is heard once
 for a typed line and cancels it for everyone, while this one is per receiver and also covers `/say` and `/me`. With no
 listener nothing is asked or allocated. A wasm listener's fault or timeout answers nothing, so the line is sent. The
 server's log keeps every line, hidden or not.
+
+Keeping one player's whisper from one recipient (an ignore list that also covers `/msg`, a mute, a channel that
+restricts who may whisper whom): the `whisper_recipient` hook is asked once per target, before that target's incoming
+line is sent, with the `sender`, `sender_name`, the `message` the recipient would see and the `recipient`. Set `hidden`
+and that one target is not sent the incoming line; the sender's outgoing line is still sent, once per target, and the
+command result is unchanged, so an ignored sender cannot probe whether they are being ignored. It covers every
+player-to-player path: a guest's packet, a command, captured command output, region roster targets, and a command
+another region forwarded for its targets. Console, command-block,
+and other non-player whispers are not asked and are always delivered. It composes with
+`player_hide_messages` of `PlayerMessageKind::Whisper`: either control hiding the line is enough, and neither changes
+the other's state. With no listener nothing is asked or allocated. A wasm listener's fault or timeout answers nothing,
+so the line is sent. The sender's state may be swapped in: a guest's packet and command paths ask inside that guest's
+turn, so work that must run outside every player's hook (respawning, say) has to be deferred, to `server_tick` for
+example.
 
 `player.respawn(host)` presses the Respawn button for a dead player, as their client's does (`PERFORM_RESPAWN`): they
 are placed at their respawn point or the world spawn and `player_respawned` is heard. Call it outside every player's
@@ -395,8 +448,21 @@ Use it in the entity's active server level. A connected player must be loaded an
 that negotiated additive movement; vanilla and older Horizon clients are refused before anything moves.
 Players sleeping, spectating through another entity, riding, or waiting for a teleport or level arrival
 are not moved. Independently simulated mobs, armor stands, dropped items, orbs, falling blocks, TNT,
-projectiles, fireworks, tridents and empty vehicles can move; occupied vehicles, attached and
-unsimulated entities cannot.
+projectiles, fireworks, tridents, declared general entities and empty vehicles can move; occupied
+vehicles, attached and unsimulated entities cannot.
+
+For a declared general entity, `kind(host)` is its registered type, also used by `@e[type=…]`.
+`set_rotation` and `/rotate` turn it without leaving its seat. A same-level `teleport_to` or
+`/tp` moves the vehicle with its passengers. Targeting a rider directly first requests a
+dismount. A canceled dismount leaves the rider in place. Both forms of `/tp` still count
+the selected targets in feedback and `execute store result`, as vanilla does. Use `move_by`
+on the root to shift a tree by whole blocks without losing the root's velocity.
+
+A part can do this during `general_entity_tick`. A pending `discard` or `/kill` makes the row
+unavailable to handles and selectors immediately. Passengers leave at removal, subject to the
+mount hook. If the hook vetoes a player's dismount, the server retains the removed
+vehicle until the player can leave, including for LAN guests. A general tree cannot
+change levels during the general entity tick walk.
 
 ## Player rules and sleep
 
@@ -556,8 +622,8 @@ For mods that copy or edit a player whole (a player-data sync, `/invsee`, `/ende
 
 | Method | Behavior |
 |---|---|
-| `inventory_slots(host)` | The non-empty slots by `Inventory`'s numbers, lowest first: 0 to 35 the main inventory (0 to 8 the hotbar), 36 feet, 37 legs, 38 chest, 39 head, 40 off hand, 41 body, 42 saddle. `None` when no online player is behind the handle. |
-| `set_inventory_slot(host, slot, stack)` | `Inventory.setItem`: `None` empties the slot; there is no item check, so a worn slot takes any item. The client is sent the slot with the tick's inventory sync, and an open inventory menu shows the written stack. Returns `Result<(), PlayerDataRefusal>`; each refusal writes nothing: `Stale` (no online player), `Client`, `Dead`, `SlotOutOfRange { slot, last: 42 }` (never a panic) and `Stack(StackWriteError)` (a count or damage the item does not allow, an item the world lacks). |
+| `inventory_slots(host)` | The non-empty slots by `Inventory`'s numbers, lowest first: 0 to 35 the main inventory (0 to 8 the hotbar), 36 feet, 37 legs, 38 chest, 39 head, 40 off hand, 41 body, 42 saddle. A stack mods can't be handed (an item the world lacks, as a removed mod leaves in a save) is left out. `None` when no online player is behind the handle. |
+| `set_inventory_slot(host, slot, stack)` | `Inventory.setItem`: `None` empties the slot; there is no item check, so a worn slot takes any item. The client is sent the slot with the tick's inventory sync, and an open inventory menu shows the written stack. Returns `Result<(), PlayerDataRefusal>`; each refusal writes nothing: `Stale` (no online player), `Client`, `Dead`, `SlotOutOfRange { slot, last: 42 }` (never a panic), `Stack(StackWriteError)` (a count or damage the item does not allow, an item the world lacks) and `Unreadable` (the slot holds a stack `inventory_slots` leaves out; empty it with `None` first to give that stack up). |
 | `update_inventory_slot(host, slot, stack)` | The slot's own stack changed in place, as code edits it (an energy item charged in an armour slot): when the slot holds the same item, it takes `stack` with no equip sound and no equip game event, so a worn stack rewritten every tick is not heard each tick; attribute modifiers and the client's slot follow. Another item or an empty slot is an equip, written as `set_inventory_slot` writes it. Refuses as `set_inventory_slot` does. |
 | `ender_chest(host)` / `set_ender_chest_slot(host, slot, stack)` | The same pair for the 27 ender chest slots, 0 to 26, with `SlotOutOfRange { last: 26 }`; an open ender chest menu shows the written stack. |
 | `give_stack(host, stack)` | Gives one stack as `/give` does: matching stacks, then empty slots, and what does not fit is thrown from the player's eyes for that player alone, with no pickup delay. Refuses with `Stale`, `Client`, `Dead` or `Stack`, giving nothing. |
@@ -592,6 +658,71 @@ members take the color in every client from the next tick's sync. A team handle 
 stale when its team is removed or the world is opened again. Server only: a refused call changes nothing.
 
 `host.team_set_see_friendly_invisibles(team, false)` is `/team modify <team> seeFriendlyInvisibles`: whether members see their invisible teammates (a new team does). It returns whether the value changed, so the same value again, a stale team and a client all read `false`.
+
+Set the text around each member's name with `host.team_set_prefix(team.clone(), Text::literal("[A] "))?`
+and `host.team_set_suffix(team.clone(), Text::literal(" +"))?`. An empty component clears that decoration.
+Both return whether the text changed and refuse a component that would break the save or team packet.
+Use `host.team_set_name_tag_visibility(team.clone(), TeamNameTagVisibility::HideForOtherTeams)`
+and `host.team_set_collision_rule(team.clone(), TeamCollisionRule::Never)` for the other two rules.
+These correspond to the `nametagVisibility` and `collisionRule` options of `/team modify`.
+
+Read the synchronized values on either side with `team.clone().prefix(host)?`, `team.clone().suffix(host)?`,
+`team.clone().name_tag_visibility(host)` and `team.collision_rule(host)`. Each returns `None` if the team is gone.
+
+## Scoreboard objectives, display slots and scores
+
+Use the server host to change the same scoreboard that `/scoreboard` edits and the world saves.
+This example awards one point and shows the standings.
+
+```rust
+use mod_api::{DisplaySlot, PlayerRef, ScoreEntry, ScoreHolder, ScoreboardError, ServerHost, Text};
+
+fn award(host: &mut dyn ServerHost, player: PlayerRef) -> Result<i32, ScoreboardError> {
+    let points = match host.objective("points") {
+        Some(points) => points,
+        None => {
+            let points = host.add_objective("points", "dummy")?;
+            points.set_display_name(host, Text::literal("Points"))?;
+            points
+        }
+    };
+    host.set_display_objective(DisplaySlot::Sidebar, Some(points))?;
+    let entry = ScoreEntry::new(points, ScoreHolder::Player(player));
+    host.change_score(&entry, 1)
+}
+```
+
+`host.objectives()` includes objectives that aren't displayed. `points.settings(host)?` reads the name,
+criterion, `read_only` flag, title, render type and automatic display update setting.
+`points.set_render_type(host, ObjectiveRenderType::Hearts)` changes how the player list draws the value.
+`points.set_display_auto_update(host, true)` copies a live holder's display name on subsequent writes.
+`points.remove(host)` removes the objective, its scores and all its slot assignments. A command can do the same.
+An `ObjectiveRef` and entries made from it go stale on removal or reopening the world, even if a new objective
+has exactly the same name. Look it up again after a world load.
+
+`host.display_objective(slot)` reads exactly `List`, `Sidebar`, `BelowName` or `TeamSidebar(TeamColor::Red)`
+(and the other team colors). `host.set_display_objective(slot, None)` clears just that slot. The server
+sends an objective and its scores to clients when it is displayed, and stops when the last assignment goes away.
+
+`host.scoreboard_scores(points)?` returns every stored `ScoreRow` on the objective, including offline
+players, zero scores and hidden `#` names. Each row has a holder key, signed value and optional display name.
+The scoreboard's iteration order is independent of the HUD's sorting and display limit.
+
+`ScoreEntry::new` takes a `ScoreHolder` for a player by profile name, a non-player entity by UUID or a literal
+`Name` without selector or wildcard expansion. It doesn't create the score. `host.score_value(&entry)?`
+is `None` when absent and `Some(0)` for a stored zero. `host.set_score(&entry, value)` sets it.
+`host.change_score(&entry, delta)` adds a signed amount starting at zero and returns the result, wrapping as
+a Java integer. `host.reset_score(&entry)` removes it on that objective alone and returns whether it existed.
+Use `dummy` for mod-managed scores. As in commands, setting or changing a game-managed score like `health`
+returns `ScoreboardError::ReadOnly`, but a reset can still remove it.
+Names use command characters (`A-Z`, `a-z`, `0-9`, `_`, `.`, `+`, `-`). Invalid names or criteria, stale
+handles, unavailable world access and values that cannot be saved and sent are refused without a partial edit.
+
+`host.scoreboard_score(holder, objective)` reads a holder's score on one objective of the world's
+scoreboard, the value `/scoreboard players get <holder> <objective>` shows. The holder is the
+scoreboard's key: a player's name, an entity's UUID as text, or a name as written. It returns
+`None` when the holder has no score on that objective, the objective does not exist, or on a
+client and a remote world (the server keeps the scoreboard).
 
 ## Spectator target
 

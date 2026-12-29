@@ -69,7 +69,7 @@ entry leaves out.
 | `side`, `capabilities` | A mod's, read from its manifest during validation. |
 | `game` | The Minecraft version it is for. |
 | `requires` | A modpack's mods: `{ id, version, sha256 }`, each a version in this index with that hash. |
-| `wasm` | Optional object recorded for WebAssembly mods (`.hmod` with `[wasm]`): `denied_calls` (host `Owner::method` imports refused by this Horizon, omitted when empty), `legacy_transport` (true for pre-named-calls binaries importing `horizon::host` without named `Owner::method#<sig>` calls, omitted when false), and `sdk` (`made_for` build id from `uses.json`, when present). Absent for content mods and older index entries. |
+| `wasm` | Optional object recorded for WebAssembly mods (`.hmod` with `[wasm]`): `denied_calls` (host `Owner::method` imports refused by this Horizon, omitted when empty), `unused_denied_calls` (those of them the mod's `uses.json` doesn't list, which a game that loads mods by what they use tolerates, omitted when empty), `legacy_transport` (true for pre-named-calls binaries importing `horizon::host` without named `Owner::method#<sig>` calls, omitted when false), and `sdk` (`made_for` build id from `uses.json`, when present). Absent for content mods and older index entries. |
 | `file` | A plain name with the kind's extension (`.hmod`, `.hpack`, `.zip`, `.hshader`), an `https://` URL (the registry's release `https://github.com/horizon-rust/horizon-mods/releases/download/<id>-<version>/<name>`, or an asset of the project's own repository, `https://github.com/<owner>/<repo>/releases/download/<tag>/<name>`: the launcher accepts exactly these shapes), the size (at most 64 MiB), the lowercase hex SHA-256, and the `.minisig` text when the project has a key. |
 | `revoked` | Files taken down: one file by `sha256`, or every version of `id` without it. The launcher refuses to install them and turns installed copies off with the reason. |
 
@@ -80,8 +80,17 @@ changing what one means, makes schema 2.
 
 The registry's CI holds the whole index to these rules. A reader keeps what passes them: a version that breaks one is
 left out with its reason, a project left with no version goes too, a modpack version whose mod was left out goes with
-it, and an id listed twice leaves out every project with that id. The rest of the index still loads; only text that is
-not an index, or a newer schema, fails as a whole.
+it, and an id listed twice leaves out every project with that id. The rest of the index still loads. A project
+can have up to 2,048 versions, 64 authors and 64 owners. A version can list up to 1,024 requirements across both
+lists. Version names and the fields of each requirement are limited to 256 bytes each.
+
+Invalid JSON, unsupported schemas and documents over the following limits fail as a whole.
+
+- The encoded file is at most 16 MiB, including indentation and the final newline. JSON strings are at most
+  64 KiB including escapes. Nesting is limited to 32 levels and the file to 1,048,576 JSON separators (commas).
+- An index can list 4,096 projects, 16,384 revocations, 65,536 versions and 65,536 requirements in total.
+- Checking distinct dependency ranges can consider up to 1,048,576 candidate versions in total. Repeated
+  requests for the same range of the same project share one lookup. Exact modpack pins use direct lookups.
 
 Each version may list `native_binaries`, an array of records with `build` (the
 exact game build ID, at most 128 bytes with no ASCII control characters), `target` (the canonical Rust target triple), and `file`.

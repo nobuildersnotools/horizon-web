@@ -212,6 +212,26 @@ impl CustomCompletionAction {
         }
     }
 }
+/// The completions a server can make the client keep, and their bytes together.
+const MOST_COMPLETIONS: usize = 16_384;
+const MOST_COMPLETION_BYTES: usize = 4 << 20;
+
+fn add_completions(set: &mut std::collections::BTreeSet<String>, entries: &[String]) {
+    // A full set takes nothing: no need to weigh it.
+    if set.len() >= MOST_COMPLETIONS || entries.is_empty() {
+        return;
+    }
+    let mut bytes: usize = set.iter().map(String::len).sum();
+    for entry in entries {
+        if set.len() >= MOST_COMPLETIONS {
+            break;
+        }
+        if bytes + entry.len() <= MOST_COMPLETION_BYTES && set.insert(entry.clone()) {
+            bytes += entry.len();
+        }
+    }
+}
+
 /// `ClientSuggestionProvider.modifyCustomCompletions`: the server adds,
 /// removes or replaces the extra chat completions.
 pub fn modify_custom_completions(
@@ -220,7 +240,7 @@ pub fn modify_custom_completions(
     entries: &[String],
 ) {
     match action {
-        CustomCompletionAction::Add => set.extend(entries.iter().cloned()),
+        CustomCompletionAction::Add => add_completions(set, entries),
         CustomCompletionAction::Remove => {
             for e in entries {
                 set.remove(e);
@@ -228,7 +248,7 @@ pub fn modify_custom_completions(
         }
         CustomCompletionAction::Set => {
             set.clear();
-            set.extend(entries.iter().cloned());
+            add_completions(set, entries);
         }
     }
 }
@@ -347,7 +367,14 @@ impl Registries {
             self.entity_types.dedup();
         }
         for (name, ids) in e.by_registry.iter() {
-            if RELOADED.contains(&name.as_str()) || self.by_registry.contains_key(name) {
+            if RELOADED.contains(&name.as_str()) {
+                continue;
+            }
+            if let Some(own) = self.by_registry.get_mut(name) {
+                // The world's damage types join before the export is read on its first open.
+                if own.tags.is_empty() {
+                    own.tags.clone_from(&ids.tags);
+                }
                 continue;
             }
             self.by_registry.insert(name.clone(), ids.clone());
@@ -443,6 +470,18 @@ impl Registries {
 mod tests {
     use super::{Registries, RegistryIds};
 
+    #[test]
+    fn a_server_cannot_add_completions_without_end() {
+        use super::{CustomCompletionAction as Action, modify_custom_completions};
+        let mut set = std::collections::BTreeSet::new();
+        let many: Vec<String> = (0..20_000).map(|i| i.to_string()).collect();
+        modify_custom_completions(&mut set, Action::Add, &many);
+        assert_eq!(set.len(), 16_384);
+        let long = vec!["x".repeat(3 << 20), "y".repeat(3 << 20)];
+        modify_custom_completions(&mut set, Action::Set, &long);
+        assert_eq!(set.len(), 1);
+    }
+
     /// A reloaded registry's ids are the game's live field's: an exported
     /// `by_registry` entry for recipes or advancements (vanilla-only lists)
     /// never shadows them, and neither does an entry left empty.
@@ -536,5 +575,13 @@ mod tests {
             reg.ids("minecraft:damage_type"),
             ["minecraft:fall", "minecraft:magic"]
         );
+        // A world's first open lists its types before the export is read.
+        let mut first = Registries {
+            damage_types: reg.damage_types.clone(),
+            ..Registries::default()
+        };
+        first.sync_damage_type_ids();
+        first.fill_from_exported(&export);
+        assert_eq!(first.tags("minecraft:damage_type"), ["minecraft:is_fall"]);
     }
 }

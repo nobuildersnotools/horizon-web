@@ -2,6 +2,33 @@
 
 Call `host.disconnect(reason)` through `ClientHost` to leave the joined server or world at the end of the frame, outside hooks. Pass `Some(Text)` to show a disconnect reason or `None` for the normal leave flow. The disconnect screen renders the reason in the player's language, like other translatable text: a translatable component shows its translated text and a plain-text reason is unchanged. The call returns `Result<(), DisconnectError>`: `Unavailable` means no world is joined, it is closing, or a save is pending, and `Text` reports an invalid reason (a malformed or too-deep component is refused by that name and nothing changes). A pending request belongs to its current world epoch and cannot leave a later world. Server code continues to use the separate player disconnect operation.
 
+## Before joining a server
+
+`client_connect_pre` runs once before the client attempts a multiplayer connection.
+It covers saved servers, Direct Connection, LAN games, quick play, retries and
+server transfers. A server-list ping or a single-player memory connection skips it.
+You can cancel a join even if the address would fail to resolve.
+
+```rust,ignore
+fn client_connect_pre(
+    &self,
+    _host: &dyn ClientHost,
+    event: &mut ClientConnectPreEvent<'_>,
+) -> Flow {
+    if event.name == Some("Retired test server") && event.address == "localhost:25570" {
+        return Flow::Cancel;
+    }
+    Flow::Continue
+}
+```
+
+Each listener receives the original address with friend-invite secrets redacted.
+`name` is the display name of the selected saved row. It is absent for invites
+and joins without a saved row. Only the cancellation decision affects the
+connection. Cancelling leaves the current menu open. On transfer the previous
+connection has ended, so the client leaves that server. Use
+`client_connection_init` for initialization after successful configuration.
+
 ## Typed payloads
 
 A typed payload sends a value of your own type on a registered channel. Its body is the value's
@@ -103,7 +130,16 @@ On the server, `host.player_send_packet(player, ClientboundPlayPacket::new(id, b
 
 `Hooks::serverbound_packet` is the other direction on the server: a `ServerboundPacketEvent` with the sender's `player` (UUID) and the same read-only `ClientPacket` view `client_packet_send` gives a client mod, the packet's protocol type id and, for a custom payload, its channel and bytes. It is heard for each play packet a player's client sent, in order, before the server handles it (movement, digging, placing, the end of the client tick, pongs). Return `Flow::Cancel` and the packet is dropped as if it had never arrived; nothing is rewritten and no decoded field is exposed, so a mod reads state through the host and uses the id for what it counts or filters. The packet is held at the head of the player's queue while the mods rule on it, in the same tick, and the player's later packets wait behind it. With no listener nothing is held; with one, every packet of every player costs one view and one pause of that player's turn. Not heard: a custom payload on a channel a mod registered (it goes to its handler) and the acknowledgements read while a player is frozen in a handover.
 
-`Hooks::serverbound_packet_body` is heard right after it, for the same packet, and only when a mod listens: a `ServerboundPacketBodyEvent` with the sender's `player` (UUID), the same `packet` view `serverbound_packet` gets and `body`, the packet's bytes after its id in the wire format of the version the server speaks. Return `Flow::Cancel` to drop the packet, or edit `body` and the server handles the changed packet under the same id (bytes that no longer decode as that packet drop it). A packet `serverbound_packet` cancelled never reaches it. It costs one copy of the body per packet.
+`Hooks::serverbound_packet_body` is heard right after it, for the same packet, and only when a mod listens: a `ServerboundPacketBodyEvent` with the sender's `player` (UUID), the same `packet` view `serverbound_packet` gets and `body`, the packet's bytes after its id in the wire format of the version the server speaks. Return `Flow::Cancel` to drop the packet, or edit `body` and the server handles the changed packet under the same id (bytes that no longer decode as that packet drop it). A packet `serverbound_packet` cancelled never reaches it. A native listener can select packet type ids with `#[listener(packets = ["minecraft:sign_update"])]` (a single string or an array; a missing namespace means `minecraft`); without it the listener hears every packet, and only selected packets are copied and held for this hook. Selection does not change listener order, edits or cancellation, and `serverbound_packet` listeners still hear every packet.
 
 `Hooks::server_packet` is the same moment for what the server sends: a `ServerPacketEvent` with the receiver's `player` (UUID), the `packet_id`, the `packet` view and `body`, the bytes after the id, for each play packet sent to a player, in order. `Flow::Cancel` drops the packet; editing `body` sends the changed packet under the same id. A mod names the ids it wants with `watch_outgoing_packets`; other packets are sent at once. The first watched packet a player is sent holds that player's packets until the end of the tick, so order is kept, and they are ruled on then. With nothing watched a packet costs one flag read. Not heard: the connection's own packets (keep-alives, the configuration phase, disconnects), packets a mod sends to the player while it rules, and outbound packets captured directly by the dedicated server's console-only virtual operator (`[virtual_operator]`).
 
+## UDP beside the connection
+
+`client.open_udp_socket()` opens a non-blocking UDP socket, for a voice chat or a tracker that talks
+to a side channel of the server; the manifest declares `[native] udp_socket`. `poll()` gives the waiting
+`UdpDatagram`s, each with its `source`, and
+`send_to("203.0.113.7:24454", &bytes)` sends one. A host name in place of the IP address is looked up
+again on every send and blocks the calling thread until the name server answers, so look it up once,
+on a thread of a native mod's own, or send to the address the server gave the mod. Tests build the
+datagram a mod would receive with `UdpDatagram::new`.

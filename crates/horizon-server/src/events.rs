@@ -283,6 +283,8 @@ mod tests {
                 Err(error) => panic!("timed out accepting control client: {error}"),
             }
         };
+        // On macOS an accepted connection takes over the listener's non-blocking mode.
+        stream.set_nonblocking(false).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut auth = String::new();
         reader.read_line(&mut auth).unwrap();
@@ -451,7 +453,8 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let served = shared.clone();
-        crate::http::serve(listener, move |request| route(&served, request)).unwrap();
+        let _listener =
+            crate::http::serve(listener, move |request| route(&served, request)).unwrap();
         let mut stream = std::net::TcpStream::connect(address).unwrap();
         write!(
             stream,

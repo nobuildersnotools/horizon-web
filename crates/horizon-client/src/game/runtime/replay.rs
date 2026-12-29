@@ -131,6 +131,10 @@ impl Replay {
     pub(super) fn playing(&self) -> bool {
         self.driver.is_some()
     }
+    /// A replay on its own synthetic connection, until that session is replaced.
+    pub(super) fn owns_session(&self) -> bool {
+        self.standalone && self.playing() && self.connection == self.connections
+    }
     /// How far the replay's player is between its last two ticks, while a replay plays: it
     /// moves on the replay's clock, not the game's.
     pub(super) fn player_alpha(&self) -> Option<f64> {
@@ -180,9 +184,11 @@ impl Game<'_> {
             }
             KeyCode::KeyP => {
                 self.pause_focus = None;
-                self.screen = Screen::Paused;
-                self.pause_menu = true;
-                self.capture(false);
+                self.set_screen(Screen::Paused);
+                if self.screen == Screen::Paused {
+                    self.pause_menu = true;
+                    self.capture(false);
+                }
             }
             _ => {}
         }
@@ -560,6 +566,8 @@ impl Game<'_> {
     /// `init_remote_for_replay` makes anew), back as a fresh open has it, so the world rebuilt
     /// from the start shows only what the packets replayed set.
     fn reset_replay_world_extras(&mut self) {
+        // A swing that starts after the seek target must not survive the rebuild.
+        self.swing = Default::default();
         // A new LocalPlayer holds nothing (vanilla's handleLogin): the snapshot sends only the
         // slots that were full, so an item the replaced session held must not stay in an empty
         // slot.
@@ -1091,7 +1099,7 @@ impl Game<'_> {
             // A replay opened over another: mods hear the old one close before the new one opens.
             // The kept synthetic session isn't made anew, so what the old recording set outside
             // it goes here.
-            self.ui.chat.clear();
+            self.clear_chat_for_new_session(false);
             self.reset_replay_world_extras();
             self.native_replay_closed(&previous);
         } else {
@@ -1107,8 +1115,10 @@ impl Game<'_> {
         self.replay.driver = Some(Box::new(driver));
         self.camera_type = horizon_client::camera::CameraType::FirstPerson;
         self.title = None;
-        self.screen = Screen::Playing;
-        self.audio.resume();
+        self.set_screen(Screen::Playing);
+        if self.screen == Screen::Playing {
+            self.audio.resume();
+        }
         self.capture(false);
         self.dragging = false;
         // A standalone replay is a fresh ClientLevel; one opened over another already reset
@@ -1493,5 +1503,4 @@ mod tests {
         assert_eq!(replay.recording_error(Some(&status)), status.error);
         assert_eq!(replay.recording_error(Some(&status)), None);
     }
-
 }

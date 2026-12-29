@@ -31,9 +31,18 @@ const TURNS: [(&str, f64, f32); 2] = [("ground", 0.0, 5.0), ("above", 40.0, 35.0
 enum Step {
     /// Until a world is there and has loaded.
     Load { since: Option<Instant>, quiet: u32 },
-    Turn { index: usize, started: Instant, counting: bool },
+    Turn {
+        index: usize,
+        started: Instant,
+        counting: bool,
+    },
     /// `seen`: the sections waiting were counted; `ended`: when they first were done.
-    Mesh { started: Instant, seen: bool, quiet: u32, ended: Option<Instant> },
+    Mesh {
+        started: Instant,
+        seen: bool,
+        quiet: u32,
+        ended: Option<Instant>,
+    },
 }
 
 struct Bench {
@@ -135,7 +144,9 @@ impl Game<'_> {
                 if *quiet >= QUIET || now - since > PATIENCE {
                     bench.eyes = eyes;
                     bench.yaw = self.yaw;
-                    bench.result.insert("loaded".into(), (*quiet >= QUIET).into());
+                    bench
+                        .result
+                        .insert("loaded".into(), (*quiet >= QUIET).into());
                     if bench.mesh_only {
                         self.start_mesh(bench, now);
                     } else {
@@ -157,9 +168,7 @@ impl Game<'_> {
                 }
                 let turned = past.saturating_sub(SETTLE).as_secs_f64() / TURN.as_secs_f64();
                 if turned >= 1.0 {
-                    bench
-                        .result
-                        .insert(name.into(), self.summary_with_passes());
+                    bench.result.insert(name.into(), self.summary_with_passes());
                     if index + 1 < TURNS.len() {
                         self.start_turn(bench, index + 1, now);
                         return true;
@@ -193,8 +202,7 @@ impl Game<'_> {
                 if *quiet >= QUIET || late {
                     let mut summary = self.summary_with_passes();
                     summary["done"] = (!late).into();
-                    summary["sections"] =
-                        (self.streaming.meshed_total - bench.meshed).into();
+                    summary["sections"] = (self.streaming.meshed_total - bench.meshed).into();
                     summary["mesh_seconds"] =
                         (ended.unwrap_or(now) - *started).as_secs_f64().into();
                     bench.result.insert("mesh".into(), summary);

@@ -40,6 +40,16 @@ pub(super) fn chat_tree(
         None => horizon_client::command::vanilla::game_dispatcher(),
     }
 }
+pub(super) fn chat_commands<'a>(
+    remote: &'a Option<super::remote::Remote>,
+    registries: &'a Registries,
+) -> Commands<'a> {
+    Commands {
+        dispatcher: chat_tree(remote),
+        registries,
+    }
+}
+
 /// `SharedSuggestionProvider.suggest` of `TagCommand.getTags`: the tags
 /// `SharedSuggestionProvider.matchesSubStr` matches the word at `start`.
 pub(in crate::game) fn tag_suggestions(
@@ -948,6 +958,22 @@ impl Game<'_> {
                 break;
             }
         }
+        // The features the open world can place, its data packs' and mods' among them. Like
+        // vanilla's worldgen registries they change with the world, not with `/reload`.
+        if self.remote.is_none()
+            && let Some(features) = self.res.behaviours().live_features()
+        {
+            let registries = &mut self.ui.registries.by_registry;
+            for registry in [
+                "minecraft:worldgen/feature",
+                "minecraft:worldgen/placed_feature",
+            ] {
+                if let Some(ids) = features.registry_ids(registry) {
+                    registries.entry(registry.to_owned()).or_default().ids =
+                        ids.iter().cloned().collect();
+                }
+            }
+        }
         // After the export: its damage type entry brings vanilla's tags, which the ids join.
         self.sync_damage_type_registry();
         let reg = &mut self.ui.registries;
@@ -965,6 +991,29 @@ impl Game<'_> {
             reg.entity_types.sort_unstable();
             reg.entity_types.dedup();
             keyed.ids.clone_from(&reg.entity_types);
+        }
+        // Mod-declared attributes (`Registrar::declare_attribute`) join both the
+        // flat list and the exported `minecraft:attribute` registry so `/attribute`
+        // accepts and completes them.
+        let mut mod_attributes: Vec<String> = self
+            .motion
+            .attributes
+            .attributes()
+            .map(|(_, attr)| attr.name.clone())
+            .filter(|id| !id.starts_with("minecraft:"))
+            .collect();
+        if !mod_attributes.is_empty() {
+            mod_attributes.sort_unstable();
+            mod_attributes.dedup();
+            let keyed = reg
+                .by_registry
+                .entry("minecraft:attribute".into())
+                .or_default();
+            reg.attributes.extend(keyed.ids.iter().cloned());
+            reg.attributes.extend(mod_attributes);
+            reg.attributes.sort_unstable();
+            reg.attributes.dedup();
+            keyed.ids.clone_from(&reg.attributes);
         }
         // Native component names were validated and frozen before resources loaded.
         // The same inventory supplies both wire IDs and command components.
@@ -1156,10 +1205,7 @@ impl Game<'_> {
             .map_or([1280, 720], |r| [r.config.width, r.config.height]);
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = chat_commands(&self.remote, &self.ui.registries);
         let mut screen = ChatScreen::new(
             &m,
             &c,
@@ -1407,6 +1453,36 @@ impl Game<'_> {
             .chat
             .remove_keyed(&self.gui.atlas, owner, tag, focused)
     }
+    /// `ChatComponent.clearMessages`, as a mod asks for it.
+    pub(super) fn clear_chat(&mut self, clear_sent: bool) {
+        if clear_sent {
+            self.ui.chat.clear_with_history();
+        } else {
+            self.ui.chat.clear();
+        }
+    }
+    /// The game's own clear of the chat: a `client_chat_clear` listener may
+    /// keep it. Whether it was cleared.
+    pub(super) fn clear_chat_unless_kept(&mut self, clear_sent: bool) -> bool {
+        let mut cancel = false;
+        if mod_api::__private::listened(mod_api::HookId::ClientChatClear) {
+            self.native_client_chat_clear(mod_api::__private::ClientChatClearCall {
+                clear_sent,
+                cancel: &mut cancel,
+            });
+        }
+        if !cancel {
+            self.clear_chat(clear_sent);
+        }
+        !cancel
+    }
+    /// `clear_chat_unless_kept` as the world or connection changes: lines kept
+    /// from the old one can no longer run commands on the new one.
+    pub(super) fn clear_chat_for_new_session(&mut self, clear_sent: bool) {
+        if !self.clear_chat_unless_kept(clear_sent) {
+            self.ui.chat.retire_server_clicks();
+        }
+    }
     /// A player's chat line on the window's own chat: a guest's message on
     /// the server's own chat (`HostEvent::Chat`). `ChatListener`
     /// checks `canReceivePlayerMessages` for these, so Commands Only and
@@ -1439,26 +1515,28 @@ impl Game<'_> {
             focused,
         );
     }
+    /// Ctrl+A/C/V/X in the chat's input.
+    pub(super) fn chat_shortcut(&mut self, shortcut: horizon_client::clipboard::EditShortcut) {
+        let m = Measure(&self.gui.atlas.font);
+        let c = chat_commands(&self.remote, &self.ui.registries);
+        if let Some(screen) = self.ui.chat_screen.as_mut() {
+            screen.shortcut(&m, &c, shortcut, &mut self.clipboard);
+        }
+    }
     /// Keys while the chat screen is open.
     pub(super) fn chat_key(&mut self, event: &KeyEvent) {
         if let Some(shortcut) = self.edit_shortcut(event) {
-            let m = Measure(&self.gui.atlas.font);
-            let c = Commands {
-                dispatcher: chat_tree(&self.remote),
-                registries: &self.ui.registries,
-            };
-            if let Some(screen) = self.ui.chat_screen.as_mut() {
-                screen.shortcut(&m, &c, shortcut, &mut self.clipboard);
-            }
+            self.chat_shortcut(shortcut);
             return;
         }
         let PhysicalKey::Code(key) = event.physical_key else {
             return;
         };
-        self.chat_key_code(key, event.text.as_deref());
+        self.chat_key_code(key, Some(event));
     }
-    /// A key (and the text it typed) while the chat screen is open.
-    pub(super) fn chat_key_code(&mut self, key: KeyCode, typed_text: Option<&str>) {
+    /// A key that is no edit shortcut: from the window, or only a code (the
+    /// control socket, a controller's on-screen keyboard).
+    pub(super) fn chat_key_code(&mut self, key: KeyCode, event: Option<&KeyEvent>) {
         // Tab shows the list with what mods add to the text so far.
         self.ask_chat_suggestions();
         // The live modifiers, not `self.keys`: every ModifiersChanged runs
@@ -1498,10 +1576,7 @@ impl Game<'_> {
             return;
         };
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = chat_commands(&self.remote, &self.ui.registries);
         match screen.key(&m, &c, &self.ui.chat.recent, key, shift, ctrl) {
             ChatAction::Close => {
                 // Escape: the box still holds its text, which close_chat keeps as the draft
@@ -1514,7 +1589,7 @@ impl Game<'_> {
             }
             ChatAction::None => {
                 // charTyped: the text the key typed.
-                if let Some(text) = typed_text
+                if let Some(text) = event.and_then(|e| e.text.as_deref())
                     && self.types_text()
                 {
                     screen.type_text(&m, &c, text);
@@ -1570,10 +1645,7 @@ impl Game<'_> {
         list: Vec<(String, Option<String>)>,
     ) {
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = chat_commands(&self.remote, &self.ui.registries);
         if let Some(screen) = self.ui.chat_screen.as_mut() {
             screen.server_suggestions(&m, &c, id, range, list);
         }
@@ -1581,10 +1653,7 @@ impl Game<'_> {
     /// Text typed into the chat box (control socket `chat`).
     pub(super) fn chat_type(&mut self, text: &str) {
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = chat_commands(&self.remote, &self.ui.registries);
         if let Some(screen) = self.ui.chat_screen.as_mut() {
             screen.type_text(&m, &c, text);
         }
@@ -1610,6 +1679,7 @@ impl Game<'_> {
         // unless a client mod owns the command.
         if self.remote.is_some() {
             if let Some(command) = message.strip_prefix('/')
+                && !self.agent.mods_passed
                 && self.client_mod_command(command)
             {
                 return;
@@ -1681,10 +1751,7 @@ impl Game<'_> {
             .height
         });
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = chat_commands(&self.remote, &self.ui.registries);
         if self.ui.in_bed_chat && self.sleeping.is_some() {
             let width = self.renderer.as_ref().map_or(1280.0, |r| {
                 HudBatch::new(
@@ -1915,10 +1982,7 @@ impl Game<'_> {
         };
         self.pvp.chat_search = !self.pvp.chat_search;
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = chat_commands(&self.remote, &self.ui.registries);
         if let Some(screen) = self.ui.chat_screen.as_mut() {
             screen.suggest_command(&m, &c, &next);
         }
@@ -2050,11 +2114,11 @@ impl Game<'_> {
         // on a draft) reaches mods by the next frame.
         self.ask_chat_suggestions();
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
+        let chat = self.gui_layer("minecraft:chat", batch, |g, batch| g.draw_chat(batch));
+        // The mod layers above the chat, under the screen's own widgets.
+        self.end_hud_layers(batch);
         // A mod that hid the chat's layer hid its links with it.
-        if self
-            .gui_layer("minecraft:chat", batch, |g, batch| g.draw_chat(batch))
-            .is_some()
-        {
+        if chat.is_some() {
             self.register_chat_log_targets(batch.height as i32);
         }
         let Some(mut screen) = self.ui.chat_screen.take() else {
@@ -2156,7 +2220,7 @@ impl Game<'_> {
             .and_then(horizon_client::item_data::stack_from_hover)
             .filter(|s| self.items().get(&s.item).is_some())
         {
-            self.draw_stack_tooltip(batch, &stack, at.0, at.1);
+            self.draw_unsplit_stack_tooltip(batch, &stack, at.0, at.1);
         } else if let Some(entity) = style
             .hover_entity
             .as_deref()
@@ -2224,6 +2288,10 @@ impl Game<'_> {
             &self.ui.command_clocks,
             self.active_clock(),
         ) {
+            // A dimension type with a held time runs on a clock that stands still at it.
+            if horizon_world::dimension_type::DimensionFacts::fixed_time_of_clock(&name).is_some() {
+                continue;
+            }
             let state = self.command_clock_state(&name);
             if state.paused {
                 continue;
@@ -2245,8 +2313,14 @@ impl Game<'_> {
         }
     }
     /// `ServerClockManager.getTotalTicks` of `clock`: the active one's is the world's day time,
-    /// another's the table's (0 for a clock the world has not met).
+    /// another's the table's (0 for a clock the world has not met), and a clock a level's type
+    /// holds at a time is always that time.
     pub(in crate::game) fn command_clock_time(&self, clock: &str) -> i64 {
+        if let Some(time) =
+            horizon_world::dimension_type::DimensionFacts::fixed_time_of_clock(clock)
+        {
+            return time;
+        }
         clock_total(
             clock,
             self.active_clock(),
@@ -2255,15 +2329,33 @@ impl Game<'_> {
             &self.ui.command_clocks,
         )
     }
+    /// Every clock this world has met with its total, for a loot roll's `time_check`.
+    pub(in crate::game) fn loot_clocks(&self) -> Vec<(String, i64)> {
+        [self.active_clock(), "minecraft:the_end"]
+            .into_iter()
+            .chain(self.ui.command_clocks.keys().map(String::as_str))
+            .map(|clock| (clock.to_owned(), self.command_clock_time(clock)))
+            .collect()
+    }
     /// The named clock's total the sky samples a timeline on: a remote
     /// client's `ClientClockManager` total, else the integrated server's.
     pub(in crate::game) fn named_clock_time(&self, clock: &str) -> i64 {
+        if let Some(time) =
+            horizon_world::dimension_type::DimensionFacts::fixed_time_of_clock(clock)
+        {
+            return time;
+        }
         match &self.remote {
             Some(remote) => remote.clock_time_by_name(clock),
             None => self.command_clock_time(clock),
         }
     }
     pub(in crate::game) fn set_command_clock_time(&mut self, clock: &str, total: i64) {
+        // A held time is the dimension type's, not the world's: `/time` and a clock's tick
+        // leave it where it is.
+        if horizon_world::dimension_type::DimensionFacts::fixed_time_of_clock(clock).is_some() {
+            return;
+        }
         if clock == "minecraft:the_end" {
             self.world.end_clock = total;
         }
@@ -2347,6 +2439,16 @@ impl Game<'_> {
         let from = self.active_clock().to_owned();
         if from == to {
             return self.world.day_time;
+        }
+        // A level whose type holds its time answers that time, whatever the table holds.
+        if let Some(time) = horizon_world::dimension_type::DimensionFacts::fixed_time_of_clock(to) {
+            let total = self.world.day_time;
+            if from == "minecraft:the_end" {
+                self.world.end_clock = total;
+            }
+            self.ui.command_clocks.entry(from).or_default().0 = total;
+            self.ui.active_clock = to.to_owned();
+            return time;
         }
         let total = self.world.day_time;
         if from == "minecraft:the_end" {
@@ -2487,8 +2589,10 @@ impl Game<'_> {
         // (level.dat's day time, already in World.day_time) goes to the table.
         let clock = self.level_clock_name(self.dim);
         self.world.day_time = self.switch_clock(&clock);
-        self.ui.chat.clear();
+        self.sync_hub_clocks();
+        self.clear_chat_for_new_session(false);
         self.build_registries();
+        self.load_scoreboard();
         // `ServerClockManager.init`: one instance per registered world clock,
         // loaded above where the save had it; the rest start at 0 here and
         // tick from the first tick, never-met clocks included.
@@ -2625,6 +2729,9 @@ impl Game<'_> {
         &mut self,
         mut pending: horizon_client::gfx::PendingScreenshot,
     ) -> Option<std::result::Result<[u32; 2], String>> {
+        if self.options.agent_session.is_some() {
+            pending.no_replace = true;
+        }
         if !self.ui.screenshot_messages.contains(&pending.path) {
             if !pending.background {
                 return Some(pending.save().map_err(|e| e.to_string()));
@@ -2836,6 +2943,9 @@ fn clock_total(
     end_clock: i64,
     command_clocks: &BTreeMap<String, (i64, WorldClock)>,
 ) -> i64 {
+    if let Some(time) = horizon_world::dimension_type::DimensionFacts::fixed_time_of_clock(clock) {
+        return time;
+    }
     if clock == active {
         day_time
     } else if clock == "minecraft:the_end" {
@@ -2855,9 +2965,13 @@ fn collect_hub_clocks(
     registered: &[String],
     advancing: bool,
 ) -> HubClockSync {
-    // A paused clock, or `advance_time` off, is a rate of 0 to the guests.
-    let effective_rate = |state: WorldClock| {
-        if advancing && !state.paused {
+    // A paused clock, a clock a level's type holds at a time, or `advance_time` off, is a
+    // rate of 0 to the guests, as for the Overworld's.
+    let effective_rate = |name: &str, state: WorldClock| {
+        if advancing
+            && !state.paused
+            && horizon_world::dimension_type::DimensionFacts::fixed_time_of_clock(name).is_none()
+        {
             state.rate
         } else {
             0.0
@@ -2879,11 +2993,14 @@ fn collect_hub_clocks(
     for name in world_clock_names(registered, command_clocks, active) {
         let state = read_state(&name);
         let total = clock_total(&name, active, day_time, end_clock, command_clocks);
-        clocks.insert(name, (total, state.partial, effective_rate(state)));
+        clocks.insert(
+            name.clone(),
+            (total, state.partial, effective_rate(&name, state)),
+        );
     }
 
     let active_state = read_state(active);
-    let active_rate = effective_rate(active_state);
+    let active_rate = effective_rate(active, active_state);
     let (overworld_day, level_clock) = if active == OVERWORLD_CLOCK {
         (None, None)
     } else {

@@ -26,6 +26,11 @@ pub(super) fn load(
         )
         .ok()
     };
+    // A texture the generated sprites cut is decoded once for all of them.
+    let shared = atlas_sources::SharedTextures::new(|file: &str| {
+        crate::hud::decode_bytes(&root.read(file).ok()?).ok()
+    });
+    let load = |name: &str, dir: &str| shared.get(&atlas_sources::texture_resource(name, dir));
     let mut entries = vec![("minecraft:missingno".into(), 16, 16)];
     let mut names = Vec::new();
     for (id, origin) in atlas_sources::list(sources, &textures, &mut atlas_sources::unasked) {
@@ -63,7 +68,7 @@ pub(super) fn load(
                 .then_some((size[0], size[1]))
             })(),
             // Generated sprites have empty resource metadata, so their whole image is one frame.
-            _ => atlas_sources::generate(&origin, &decode).map(|(w, h, _)| (w, h)),
+            _ => atlas_sources::generate(&origin, &load).map(|(w, h, _)| (w, h)),
         };
         if let Some((w, h)) = dimensions {
             entries.push((id, w, h));
@@ -83,6 +88,34 @@ pub(super) fn load(
         }
     }
     Ok(sprites)
+}
+
+/// The blocks atlas's sprites, for a pack's `core/item`. `atlas` already holds them, so their
+/// sizes come from there and no texture is read again.
+pub(super) fn blocks(
+    root: &ResourceSource,
+    atlas: &crate::hud::HudAtlas,
+    padding: u32,
+    maximum: u32,
+) -> HashMap<String, Rect> {
+    let sources = atlas_sources::atlases(root);
+    let Some(sources) = sources.get("minecraft:blocks") else {
+        return HashMap::new();
+    };
+    let textures = atlas_sources::list_textures(root);
+    let mut entries: Vec<Entry> = vec![("minecraft:missingno".into(), 16, 16)];
+    for (id, _) in atlas_sources::list(sources, &textures, &mut atlas_sources::unasked) {
+        if let Some(rect) = atlas.sprites.get(super::sprite_name(&id)) {
+            let (w, h) = rect.texels((atlas.width, atlas.height));
+            if w > 0 && h > 0 {
+                entries.push((id, w, h));
+            }
+        }
+    }
+    stitch(&entries, padding, maximum).unwrap_or_else(|| {
+        log::warn!("the blocks atlas does not fit texture limit {maximum}: core/item skips it");
+        HashMap::new()
+    })
 }
 
 /// `TextureMetadataSection.CODEC`: invalid fields reject the sprite, even without mipmaps.

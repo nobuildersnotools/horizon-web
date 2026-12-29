@@ -618,6 +618,46 @@ fn unresolved_namespaced_functions_are_not_stubbed() {
     })
 }
 
+/// The std member exports only some of core's panicking functions. A mod that imports another
+/// loads, and stops when it panics through it; a function with an answer is no panic.
+#[test]
+fn a_missing_panicking_function_stops_the_mod_that_calls_it() {
+    crate::test_stack::on_guest_stack(|| {
+        const UNWRAP: &str = "_RNvNtCs1SJTbsAhpUU_4core6option13unwrap_failed";
+        let link = |symbol: &str, result: &str| {
+            let bytes = wat::parse_str(format!(
+                r#"(module (@custom "dylink.0" "\01\04\00\00\00\00")
+                    (import "env" "{symbol}" (func $panic (param i32) {result}))
+                    (func (export "run") i32.const 0 call $panic unreachable))"#
+            ))
+            .unwrap();
+            Group::link(
+                &crate::runtime::test_engine(),
+                &[Member {
+                    name: "test",
+                    module: &bytes,
+                }],
+            )
+        };
+        let mut group = link(UNWRAP, "").unwrap();
+        let instance = group.members[0].1;
+        let error = instance
+            .get_typed_func::<(), ()>(&mut group.store, "run")
+            .unwrap()
+            .call(&mut group.store, ())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(UNWRAP), "{error:#}");
+        assert!(link("_RNvNtCslMj7PST8iHo_5alloc7raw_vec12handle_error", "").is_ok());
+        for (symbol, result) in [
+            (UNWRAP, "(result i32)"),
+            ("_RNvNtCs1SJTbsAhpUU_4core6option4take", ""),
+            ("_RNvNtCs1SJTbsAhpUU_5other6option13unwrap_failed", ""),
+        ] {
+            assert!(link(symbol, result).is_err(), "{symbol} {result}");
+        }
+    });
+}
+
 #[test]
 fn linker_heap_symbols_follow_all_members_static_data() {
     crate::test_stack::on_guest_stack(|| {
@@ -659,18 +699,22 @@ fn linker_heap_symbols_follow_all_members_static_data() {
     })
 }
 
-#[test]
-fn boundary_exports_are_per_member_but_other_horizon_symbols_are_not() {
-    crate::test_stack::on_guest_stack(|| {
-        let bytes = guest_with_exports(
-            *mod_api::wire::LAYOUT,
-            "i64.const 0",
-            r#"
+fn equipment_guest() -> Vec<u8> {
+    guest_with_exports(
+        *mod_api::wire::LAYOUT,
+        "i64.const 0",
+        r#"
             (func (export "prepare_can_equip") (result i64) i64.const 2199023255560)
             (func (export "ask_can_equip") (result i64) i64.const 0)
             (func (export "release_can_equip") (result i64) i64.const 0)
         "#,
-        );
+    )
+}
+
+#[test]
+fn boundary_exports_are_per_member_but_other_horizon_symbols_are_not() {
+    crate::test_stack::on_guest_stack(|| {
+        let bytes = equipment_guest();
         let engine = engine().unwrap();
         let modules = WasmMod::instantiate(
             &engine,
@@ -751,7 +795,7 @@ fn loader_refuses_poi_registration_before_unsupported_metadata_can_run() {
         let module = guest(*mod_api::wire::LAYOUT, &body);
         let manifest = horizon_mod_package::manifest::Manifest::parse(&format!("id = 'poi_probe'\nname = 'POI probe'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n[wasm]\nsha512 = '{}'\ntoolchain = 'test'\nbuilt_with = 'test'\n", "a".repeat(128))).unwrap();
         let loaded = crate::load(&std, vec![crate::WasmPackage { manifest, module }]);
-        assert!(loaded.mods.is_empty());
+        assert!(loaded.members.is_empty());
         assert_eq!(loaded.refused.len(), 1);
         assert!(
             loaded.refused[0]
@@ -785,9 +829,8 @@ fn loader_initializes_and_installs_a_wasm_entry() {
         let manifest = horizon_mod_package::manifest::Manifest::parse(&format!("id = 'roundtrip'\nname = 'Roundtrip'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n[wasm]\nsha512 = '{}'\ntoolchain = 'test'\nbuilt_with = 'test'\n", "a".repeat(128))).unwrap();
         let loaded = crate::load(&std, vec![crate::WasmPackage { manifest, module }]);
         assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
-        assert_eq!(loaded.mods.len(), 1);
-        assert_eq!(loaded.mods[0].fields().id, "roundtrip");
-        assert_eq!(loaded.manifests[0].id, "roundtrip");
+        assert_eq!(loaded.members.len(), 1);
+        assert_eq!(loaded.members[0].manifest.id, "roundtrip");
         let inventory: Vec<_> = ["native", "roundtrip", "content"]
             .into_iter()
             .map(|id| {
@@ -801,8 +844,9 @@ fn loader_initializes_and_installs_a_wasm_entry() {
                 )
             })
             .collect();
-        crate::initialize_modules(&loaded.modules, &inventory);
-        let echoed: Vec<mod_api::PackageInfo> = loaded.modules[0]
+        loaded.initialize(&inventory).unwrap();
+        let echoed: Vec<mod_api::PackageInfo> = loaded.members[0]
+            .module
             .call(
                 CallClass::Hook,
                 Frame::default(),
@@ -816,6 +860,7 @@ fn loader_initializes_and_installs_a_wasm_entry() {
             echoed.iter().map(|p| p.id()).collect::<Vec<_>>(),
             ["native", "roundtrip", "content"]
         );
+        assert_eq!(loaded.into_mods()[0].fields().id, "roundtrip");
     })
 }
 
@@ -2147,15 +2192,7 @@ fn a_guest_call_that_answers_nothing_names_why() {
 fn prepared_runtime_writes_payload_once_for_eight_scalar_asks() {
     crate::test_stack::on_guest_stack(|| {
         // Protocol-only guest: slice B supplies the owned-stack slot dispatcher.
-        let bytes = guest_with_exports(
-            *mod_api::wire::LAYOUT,
-            "i64.const 0",
-            r#"
-            (func (export "prepare_can_equip") (result i64) i64.const 2199023255560)
-            (func (export "ask_can_equip") (result i64) i64.const 0)
-            (func (export "release_can_equip") (result i64) i64.const 0)
-        "#,
-        );
+        let bytes = equipment_guest();
         let engine = engine().unwrap();
         let module = WasmMod::instantiate(
             &engine,

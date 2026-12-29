@@ -222,6 +222,36 @@ impl Game<'_> {
             self.swing_arm();
             return true;
         }
+        if !self.resident_entities.general.rows.is_empty()
+            && let Some((distance, Some(id))) = self.pick_entity_hit_at()
+            && let Some(target @ super::commands::Target::General(_)) = self.level_entity(id)
+        {
+            if !self.held_range_allows(distance) {
+                return false;
+            }
+            let kind = self.target_type(target);
+            let at = self.target_position(target).unwrap_or_default();
+            let mut canceled = false;
+            let dimension = self.dim.id();
+            self.native_attack_entity(dimension, id, &kind, at, &mut canceled);
+            if canceled || self.native_left_click_entity_event(id, &kind) {
+                return false;
+            }
+            if !self.entity_is_attackable(target) {
+                return false;
+            }
+            if self.level_entity(id) == Some(target) {
+                let ((_, scale, _, _), admitted) = self.melee_damage_with_admission(
+                    &kind,
+                    false,
+                    Some(super::wire_entity_id_to_u32(id)),
+                );
+                self.attack_nonliving_without_damage(&kind, scale, admitted);
+                self.swing_arm();
+                return true;
+            }
+            return false;
+        }
         // A painting nearer than the targeted block and mob breaks instead.
         if let Some((i, d)) = self.painting_hit()
             && self.mob_hit().is_none_or(|m| d < m.1)
@@ -262,8 +292,7 @@ impl Game<'_> {
     /// sounds.
     pub(super) fn attack_mob(&mut self, index: usize) {
         let attack = self.attack_of(self.player.as_ref().map_or(0, |p| p.entity_id));
-        let target_kind = self.mobs[index].kind.id.clone();
-        let target_kind = format!("minecraft:{}", target_kind.trim_start_matches("minecraft:"));
+        let target_kind = super::native_hooks::mob_kind(&self.mobs[index]);
         let ((amount, scale, crit, magic), admitted) =
             self.melee_damage_with_admission(&target_kind, true, Some(self.mobs[index].id));
         // Player.onAttack: the hit starts the attack strength again, hurt or not.
@@ -472,6 +501,23 @@ impl Game<'_> {
                 .play("minecraft:entity.player.attack.nodamage", from, 1.0, 1.0);
         }
     }
+
+    /// `Player.attack`'s critical decision for an admitted living hit. The
+    /// server-only API runs first; the wider hook inherits its changes.
+    pub(super) fn decide_critical_hit(
+        &mut self,
+        target: &str,
+        vanilla: bool,
+        multiplier: &mut f32,
+    ) -> bool {
+        let mut critical = vanilla;
+        if self.is_logical_server() {
+            self.native_critical_hit(target, vanilla, &mut critical, multiplier);
+        }
+        self.native_critical_hit_v2(target, vanilla, &mut critical, multiplier);
+        critical
+    }
+
     /// `Player.attack`'s damage against `target_kind` (with the attack
     /// strength and whether it is a critical hit): the weapon and effects
     /// scaled by the attack strength, a mace's smash, the critical hit, then
@@ -508,7 +554,7 @@ impl Game<'_> {
         let mut crit = vanilla_crit;
         let mut multiplier = if vanilla_crit { 1.5 } else { 1.0 };
         if living && damaging {
-            self.native_critical_hit(target_kind, vanilla_crit, &mut crit, &mut multiplier);
+            crit = self.decide_critical_hit(target_kind, vanilla_crit, &mut multiplier);
         }
         if crit {
             amount *= multiplier;

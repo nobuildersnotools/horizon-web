@@ -43,7 +43,10 @@ pub(in crate::game) enum Ask {
     Stop,
     CancelUpgrade,
     Pregen(bool),
-    WorldOptions(super::super::lan_screen::Snapshot, super::super::lan_screen::Snapshot),
+    WorldOptions(
+        super::super::lan_screen::Snapshot,
+        super::super::lan_screen::Snapshot,
+    ),
 }
 
 /// The window's half of [`Flags`].
@@ -53,7 +56,7 @@ pub(in crate::game) struct State {
     render_distance: i32,
     simulation_distance: i32,
     entity_distance: u32,
-    debug_at: Option<(String, [i32; 3])>,
+    debug_at: Option<(String, [i32; 3], bool)>,
 }
 impl State {
     fn of(flags: &Flags) -> Self {
@@ -64,7 +67,7 @@ impl State {
             entity_distance: flags.entity_distance.load(Ordering::Relaxed),
             debug_at: horizon_os::sync::lock(&flags.debug_at)
                 .ok()
-                .and_then(|at| at.map(|(dim, feet)| (dim.id().to_owned(), feet))),
+                .and_then(|at| at.map(|(dim, feet, map)| (dim.id().to_owned(), feet, map))),
         }
     }
     fn set(self, flags: &Flags) {
@@ -79,7 +82,9 @@ impl State {
             .entity_distance
             .store(self.entity_distance, Ordering::Relaxed);
         if let Ok(mut at) = horizon_os::sync::lock(&flags.debug_at) {
-            *at = self.debug_at.map(|(dim, feet)| (Dim::from_id(&dim), feet));
+            *at = self
+                .debug_at
+                .map(|(dim, feet, map)| (Dim::from_id(&dim), feet, map));
         }
     }
 }
@@ -93,7 +98,7 @@ enum Told {
     /// The shared world's join code, or why it isn't shared.
     Shared(std::result::Result<String, String>),
     /// The server ended, and why if it failed. Its files came before.
-    Finished(Option<String>),
+    Finished(Option<OpenFailure>),
 }
 
 /// The server's half of [`Flags`].
@@ -117,6 +122,8 @@ struct Setup {
     name: Option<String>,
     seed: Option<i64>,
     creative: bool,
+    /// Load in safe mode: the server selects the packs itself, in its own copy of the files.
+    safe_mode: bool,
     create: Option<Vec<u8>>,
     owner: String,
     player: String,
@@ -164,6 +171,7 @@ impl Elsewhere {
 /// with the server.
 pub(super) fn start(
     launch: &Launch,
+    safe_mode: bool,
     options: &Options,
     flags: Arc<Flags>,
     ready: Sender<Ready>,
@@ -174,7 +182,12 @@ pub(super) fn start(
         name: launch.name.clone(),
         seed: launch.seed,
         creative: launch.creative,
-        create: launch.create.as_ref().map(WorldOptions::to_bytes).transpose()?,
+        safe_mode,
+        create: launch
+            .create
+            .as_ref()
+            .map(WorldOptions::to_bytes)
+            .transpose()?,
         owner: format!("{:032x}", launch.owner),
         player: launch.player.clone(),
         properties: Vec::new(),
@@ -221,7 +234,7 @@ pub(super) fn start(
             };
             if let Err(why) = bridge.run(&asked) {
                 log::error!("Horizon: integrated server: {why}");
-                *horizon_os::sync::lock(&bridge.flags.failure).unwrap() = Some(why.clone());
+                *horizon_os::sync::lock(&bridge.flags.failure).unwrap() = Some(why.to_string());
                 let _ = bridge.ready.send(Err(why));
             }
         })?;
@@ -239,7 +252,7 @@ struct Bridge {
 }
 impl Bridge {
     /// Carries messages until the server ends; an error says why it failed.
-    fn run(&mut self, asked: &Receiver<Ask>) -> std::result::Result<(), String> {
+    fn run(&mut self, asked: &Receiver<Ask>) -> std::result::Result<(), OpenFailure> {
         let mut jobs = Jobs::default();
         let (mut stopping, mut canceled) = (false, false);
         let mut fixed = [0; 2];
@@ -247,7 +260,7 @@ impl Bridge {
             while let Some(event) = self.helper.take() {
                 let message = match event {
                     Event::Ready(_) => continue,
-                    Event::Failed(why) => return Err(why),
+                    Event::Failed(why) => return Err(OpenFailure::Other(why)),
                     Event::Answer(message) => message,
                 };
                 match message.split_first() {
@@ -260,7 +273,9 @@ impl Bridge {
                         }
                     }
                     Some((&SAID, bytes)) => {
-                        match serde_json::from_slice(bytes).map_err(|e| e.to_string())? {
+                        match serde_json::from_slice(bytes)
+                            .map_err(|e| OpenFailure::Other(e.to_string()))?
+                        {
                             Told::Ready(name) => {
                                 let (ours, theirs) = Pipe::pair();
                                 self.pipe = Some(carried(ours));
@@ -306,7 +321,9 @@ impl Bridge {
 
     fn take_status(&self, status: Status, fixed: &mut [i32; 2]) {
         let flags = &self.flags;
-        flags.smoothed_tick_ms.store(status.tick_ms, Ordering::Relaxed);
+        flags
+            .smoothed_tick_ms
+            .store(status.tick_ms, Ordering::Relaxed);
         flags.saving.store(status.saving, Ordering::Relaxed);
         flags.published.store(status.published, Ordering::Relaxed);
         if let Ok(mut options) = horizon_os::sync::lock(&self.options) {
@@ -372,7 +389,7 @@ fn tell(message: &Told) {
         Err(e) => log::error!("Horizon: a message of the world's server: {e}"),
     }
 }
-fn tell_end(failure: Option<String>) {
+fn tell_end(failure: Option<OpenFailure>) {
     if !TOLD_END.swap(true, Ordering::Relaxed) {
         // The page has every file before it hears that the world is closed.
         helpers::save_files();
@@ -387,9 +404,11 @@ pub fn program(setup: &[u8], start: impl FnOnce()) {
         Ok(setup) => {
             *SETUP.lock().unwrap_or_else(|e| e.into_inner()) = Some(setup);
             start();
-            tell_end(Some("the world's server did not start".into()));
+            tell_end(Some(OpenFailure::Other(
+                "the world's server did not start".into(),
+            )));
         }
-        Err(e) => tell_end(Some(e.to_string())),
+        Err(e) => tell_end(Some(OpenFailure::Other(e.to_string()))),
     }
 }
 
@@ -426,9 +445,17 @@ pub(in crate::game) fn run(
     options: Options,
     settings: Settings,
 ) -> Result<()> {
-    let result = serve_page(res, pack, options, settings);
-    tell_end(result.as_ref().err().map(ToString::to_string));
-    result
+    match serve_page(res, pack, options, settings) {
+        Ok(()) => {
+            tell_end(None);
+            Ok(())
+        }
+        Err(e) => {
+            let (why, failure) = (e.to_string(), OpenFailure::classify(e));
+            tell_end(Some(failure));
+            Err(why.into())
+        }
+    }
 }
 
 fn serve_page(
@@ -437,8 +464,7 @@ fn serve_page(
     options: Options,
     settings: Settings,
 ) -> Result<()> {
-    let setup = SETUP
-        .lock()
+    let setup = horizon_os::sync::lock(&SETUP)
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or("the page named no world")?;
@@ -447,7 +473,16 @@ fn serve_page(
         .create
         .map(|bytes| WorldOptions::from_bytes(&bytes, rule_registry.clone()))
         .transpose()?;
+    let safe_mode = if setup.safe_mode {
+        let world = horizon_os::env::current_dir()?
+            .join("saves")
+            .join(&setup.folder);
+        Some(SafeRetry::begin(&world, &options.resources)?)
+    } else {
+        None
+    };
     let launch = Launch {
+        safe_mode,
         folder: setup.folder,
         rule_registry,
         name: setup.name,
@@ -492,13 +527,14 @@ fn serve_page(
                 server_tasks,
                 &ready_tx,
             );
-            if let Err(e) = result {
-                *horizon_os::sync::lock(&server_flags.failure).unwrap() = Some(e.to_string());
-            }
+            result.map_err(OpenFailure::classify)
         })?;
     carry_until_end(&flags, &tasks, &ready, &thread);
-    let failure = horizon_os::sync::lock(&flags.failure).unwrap().clone();
-    failure.map_or(Ok(()), |why| Err(why.into()))
+    // The thread has ended.
+    thread
+        .join()
+        .unwrap_or_else(|_| Err(OpenFailure::Other("the server panicked".into())))
+        .map_err(Into::into)
 }
 
 /// The worker's side, until the server's thread ends.
@@ -506,7 +542,7 @@ fn carry_until_end(
     flags: &Arc<Flags>,
     tasks: &Sender<Task>,
     ready: &Receiver<Ready>,
-    server: &JoinHandle<()>,
+    server: &JoinHandle<std::result::Result<(), OpenFailure>>,
 ) {
     let mut pipe: Option<Pipe> = None;
     let options = Arc::new(Mutex::new(None));

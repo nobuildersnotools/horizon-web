@@ -3,8 +3,7 @@ use super::Facts;
 use horizon_os::fs::PathExt;
 use std::{collections::BTreeMap, io::Read, path::Path};
 
-/// Where the prebuilt game (arismoko/horizon#589) is released: one `prebuilt-<commit>` prerelease per daily build
-/// of this fork's main (Diverges from upstream: horizon-rust/horizon has none).
+/// Repository for exact-build SDK prereleases tagged `sdk-<commit>` (arismoko/horizon#589).
 pub const PREBUILT_REPO: &str = "horizon-rust/horizon";
 
 /// Every prebuilt archive's name starts with this. The `v<N>` is the package layout the launcher
@@ -253,24 +252,28 @@ pub fn legacy_format(path: &Path) -> bool {
     })
 }
 
+/// The mod id `path`'s manifest declares, whether or not the rest of the file can be read: the on/off
+/// list is keyed by it. None when the file, its manifest or the id can't be read.
+pub fn declared_id(path: &Path) -> Option<String> {
+    let id = manifest_table(path)?.get("id")?.as_str()?.to_owned();
+    crate::manifest::valid_mod_id(&id).then_some(id)
+}
+
+fn manifest_table(path: &Path) -> Option<toml::Table> {
+    let mut zip = zip::ZipArchive::new(horizon_os::fs::File::open(path).ok()?).ok()?;
+    let entry = zip.by_name(crate::manifest::MANIFEST).ok()?;
+    let text = crate::manifest::read_manifest_text(entry).ok()?;
+    toml::from_str(&text).ok()
+}
+
 /// The manifest id of the flat `.hmod` at `path` when its manifest declares the removed `[[inject]]`
 /// ([`crate::manifest::INJECT_REMOVED`]), which no read of the package accepts any more. It lets
 /// the on/off list, keyed by that id, say whether the player still wants it. An id a manifest could
 /// not have ([`crate::manifest::valid_mod_id`]) gives none: it would be written into that list.
 pub fn retired_inject(path: &Path) -> Option<String> {
-    let mut zip = zip::ZipArchive::new(horizon_os::fs::File::open(path).ok()?).ok()?;
-    let mut text = String::new();
-    zip.by_name(crate::manifest::MANIFEST)
-        .ok()?
-        .take(crate::manifest::MAX_MANIFEST + 1)
-        .read_to_string(&mut text)
-        .ok()?;
-    let table = toml::from_str::<toml::Table>(&text).ok()?;
-    if !table.contains_key("inject") {
-        return None;
-    }
-    let id = table.get("id")?.as_str()?;
-    crate::manifest::valid_mod_id(id).then(|| id.to_owned())
+    manifest_table(path)?
+        .contains_key("inject")
+        .then(|| declared_id(path))?
 }
 
 /// A flat native mod and its checked, archive-relative files.
@@ -335,6 +338,26 @@ impl Bundle {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn an_oversized_manifest_cannot_supply_a_declared_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.hmod");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file(
+            crate::manifest::MANIFEST,
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"id = 'example'\n#").unwrap();
+        std::io::copy(
+            &mut std::io::repeat(b' ').take(crate::manifest::MAX_MANIFEST),
+            &mut zip,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+        assert_eq!(declared_id(&path), None);
+    }
 
     #[test]
     fn a_retired_inject_gives_only_an_id_a_manifest_could_have() {

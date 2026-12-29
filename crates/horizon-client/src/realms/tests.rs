@@ -50,16 +50,29 @@ fn cancelling_removal_returns_to_the_original_players_page() {
     }
 }
 
+fn failed_request_start<T>() -> Job<Result<T, RealmsError>> {
+    request_job(Err(std::io::Error::other("worker unavailable")))
+}
+
 #[test]
 fn invite_code_list_failure_restores_the_saved_players_page() {
     for escape in [false, true] {
+        for failure in [
+            failed_request_start(),
+            Arc::new(Mutex::new(Some(Err(RealmsError::Timeout)))),
+        ] {
+            check_list_failure(failure, escape);
+        }
+    }
+
+    fn check_list_failure(failure: Job<Result<Vec<InviteCode>, RealmsError>>, escape: bool) {
         let mut screen = loaded_players_screen();
         let parent = std::mem::replace(&mut screen.subscreen, SubScreen::Main);
         screen.players_parent = Some(Box::new(parent));
         screen.subscreen = SubScreen::InviteCodes {
             server: server(7, None),
             codes: None,
-            list_job: Some(Arc::new(Mutex::new(Some(Err(RealmsError::Timeout))))),
+            list_job: Some(failure),
             job: None,
             error: None,
             selected: None,
@@ -78,6 +91,63 @@ fn invite_code_list_failure_restores_the_saved_players_page() {
             detail_job: None, subscription_job: None, tier_job: None, regions_job: None, ..
         } if detail.players.len() == 2 && players_scroll.amount == 18.0));
     }
+}
+
+#[test]
+fn invite_code_action_start_failure_releases_navigation_and_preserves_selection() {
+    for escape in [false, true] {
+        let mut screen = loaded_players_screen();
+        let parent = std::mem::replace(&mut screen.subscreen, SubScreen::Main);
+        screen.players_parent = Some(Box::new(parent));
+        screen.subscreen = SubScreen::InviteCodes {
+            server: server(7, None),
+            codes: Some(Ok(vec![InviteCode {
+                code: "keep".into(),
+                ..Default::default()
+            }])),
+            list_job: None,
+            job: Some(failed_request_start()),
+            error: None,
+            selected: Some(0),
+        };
+        let _ = screen.poll();
+        assert!(matches!(screen.subscreen, SubScreen::Error { .. }));
+        assert!(!screen.escape());
+        assert!(matches!(&screen.subscreen, SubScreen::InviteCodes {
+            codes: Some(Ok(codes)), selected: Some(0), job: None, ..
+        } if codes[0].code == "keep"));
+        if escape {
+            assert!(!screen.escape());
+        } else {
+            let _ = screen.click(Some(161), 0.0, 0.0, (800.0, 300.0));
+        }
+        assert!(screen.players_ready());
+    }
+}
+
+#[test]
+fn invite_code_edit_start_failure_restores_unsaved_changes() {
+    let mut screen = loaded_players_screen();
+    screen.subscreen = SubScreen::EditCode {
+        server: server(7, None),
+        code: InviteCode::default(),
+        active: true,
+        expiration: 2,
+        job: Some(failed_request_start()),
+        error: None,
+    };
+    let _ = screen.poll();
+    assert!(matches!(screen.subscreen, SubScreen::Error { .. }));
+    assert!(!screen.escape());
+    assert!(matches!(
+        screen.subscreen,
+        SubScreen::EditCode {
+            active: true,
+            expiration: 2,
+            job: None,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -185,6 +255,8 @@ pub(super) fn listed(servers: Vec<RealmServer>) -> Screen {
         settings_slider: None,
         other_slider: None,
         after_save: None,
+        configure_changed: false,
+        pending_saves: Vec::new(),
         redirect_to_pdp: false,
         template_link_rect: std::cell::Cell::new([0.0; 4]),
         trial: false,
@@ -703,6 +775,8 @@ fn inviting_an_empty_or_duplicate_name_asks_nothing() {
         settings_slider: None,
         other_slider: None,
         after_save: None,
+        configure_changed: false,
+        pending_saves: Vec::new(),
         redirect_to_pdp: false,
         template_link_rect: std::cell::Cell::new([0.0; 4]),
         trial: false,
@@ -746,6 +820,170 @@ fn inviting_an_empty_or_duplicate_name_asks_nothing() {
         error.as_deref(),
         Some(crate::lang::get("mco.configure.world.players.invite.duplicate").as_str())
     );
+
+    // `RealmsInviteScreen.onInvite` compares the field whole: " Alex "
+    // is no duplicate of Alex (the invite itself would trim it).
+    if let SubScreen::Invite { name, error, .. } = &mut screen.subscreen {
+        *name = " Alex ".into();
+        *error = None;
+    }
+    screen.invite_clicked();
+    let SubScreen::Invite { error, .. } = &screen.subscreen else {
+        panic!("still the invite screen");
+    };
+    assert_eq!(error.as_deref(), None, "a padded name is no duplicate");
+
+    // Java `equalsIgnoreCase` is Unicode simple case mapping, not ASCII:
+    // `ſ` folds to `s` and the Kelvin sign to `k`, but `ß` is no `ss`.
+    assert!(Screen::equals_ignore_case("\u{017F}am", "SAM"));
+    assert!(Screen::equals_ignore_case("\u{212A}", "k"));
+    assert!(!Screen::equals_ignore_case("ß", "ss"));
+    assert!(Screen::equals_ignore_case("ß", "ß"));
+}
+
+/// `RealmsConfigureWorldScreen.saveSettings`: `StringUtil.isBlank(desc)
+/// ? "" : desc`.
+#[test]
+fn a_blank_description_saves_empty_and_any_other_verbatim() {
+    assert_eq!(Screen::saved_description("   "), "");
+    assert_eq!(Screen::saved_description(""), "");
+    assert_eq!(Screen::saved_description("\t\n"), "");
+    assert_eq!(Screen::saved_description(" hi "), " hi ");
+}
+
+/// `RealmsConfigureWorldScreen.onClose`: a changed state resets the main
+/// list at once (`RealmsMainScreen.resetScreen`); an unchanged one leaves
+/// it (and its selection) standing until the poll.
+#[test]
+fn closing_a_changed_configure_screen_resets_the_list() {
+    let mut screen = listed(vec![server(7, None)]);
+    screen.configure_changed = true;
+    screen.back_to_list();
+    assert!(matches!(screen.subscreen, SubScreen::Main));
+    assert_eq!(screen.selected, None, "resetScreen clears the selection");
+    assert!(
+        matches!(screen.state, FetchState::Unauthenticated),
+        "the reset reads the list again (no client in tests)"
+    );
+    assert!(!screen.configure_changed);
+
+    let mut screen = listed(vec![server(7, None)]);
+    screen.back_to_list();
+    assert_eq!(
+        screen.selected,
+        Some(0),
+        "an unchanged screen keeps the list as it was"
+    );
+    assert!(matches!(screen.state, FetchState::Loaded(_)));
+}
+
+/// A settings save still in flight at close (`saveSettings` is synchronous
+/// in vanilla) is retained: closing does not refresh ahead of it, and the
+/// list reads again when it lands.
+#[test]
+fn a_save_in_flight_at_close_refreshes_the_list_when_it_lands() {
+    let mut screen = listed(vec![server(7, None)]);
+    let job = Arc::new(Mutex::new(None));
+    screen.subscreen = configure_screen(server(7, None), ConfigureTab::Settings);
+    if let SubScreen::Configure { saving, .. } = &mut screen.subscreen {
+        *saving = Some(job.clone());
+    }
+    // The save was started for Play (`save_then`); closing abandons that
+    // action, so it cannot fire on a later, unrelated settings save.
+    screen.after_save = Some(AfterSave::Play(server(7, None)));
+    screen.back_to_list();
+    assert!(
+        screen.after_save.is_none(),
+        "closing drops the abandoned save's queued action"
+    );
+    assert!(matches!(screen.subscreen, SubScreen::Main));
+    assert_eq!(
+        screen.selected,
+        Some(0),
+        "no immediate read races the save still in flight"
+    );
+    assert!(
+        !screen.pending_saves.is_empty(),
+        "the in-flight save is retained across the close"
+    );
+
+    *job.lock().expect("the save job") = Some(Ok(()));
+    let _ = screen.poll();
+    assert!(screen.pending_saves.is_empty(), "the landed save is spent");
+    assert!(
+        matches!(screen.state, FetchState::Unauthenticated),
+        "the landed save reads the list again (no client in tests)"
+    );
+}
+
+/// A finished member job on the players tab (op/deop/uninvite) is no
+/// `stateChanged`: closing keeps the list standing. The worlds tab's
+/// slot switch marks the screen at click time instead.
+#[test]
+fn member_actions_alone_do_not_reset_the_list() {
+    let configure = |member_job| SubScreen::Configure {
+        server: server(7, None),
+        tab: ConfigureTab::Players,
+        subscription: None,
+        subscription_job: None,
+        detail: None,
+        detail_job: None,
+        deleting: None,
+        switching_slot: None,
+        member_job,
+        settings: None,
+        players_scroll: crate::ui::Scroll::default(),
+        tier: None,
+        tier_job: None,
+        regions: None,
+        regions_job: None,
+        saving: None,
+        error: None,
+        job: None,
+    };
+    let done = Arc::new(Mutex::new(Some(Ok(client::Ops { ops: Vec::new() }))));
+
+    let mut screen = listed(vec![server(7, None)]);
+    screen.subscreen = configure(Some(done));
+    screen.poll();
+    assert!(
+        !screen.configure_changed,
+        "op/uninvite never call stateChanged"
+    );
+    screen.back_to_list();
+    assert_eq!(screen.selected, Some(0));
+    assert!(matches!(screen.state, FetchState::Loaded(_)));
+}
+
+/// `templateSelectionCallback` calls `stateChanged()`: a finished
+/// minigame switch marks the screen changed, so closing resets the list
+/// (its name/type are the template's now, not the list copy's).
+#[test]
+fn a_minigame_switch_marks_the_configure_screen_changed() {
+    let mut screen = listed(vec![server(7, None)]);
+    screen.subscreen = SubScreen::TemplateList {
+        server: server(7, None),
+        slot: 1,
+        kind: ResetKind::Reset,
+        creation: None,
+        group: None,
+        templates: Vec::new(),
+        selected: None,
+        scroll: crate::ui::Scroll::default(),
+        job: None,
+        select: Some(RunningTask {
+            job: Arc::new(Mutex::new(Some(Ok(())))),
+            title: Arc::new(Mutex::new(String::new())),
+            abort: Arc::new(AtomicBool::new(false)),
+        }),
+        icons: std::cell::RefCell::new(Vec::new()),
+        error: None,
+    };
+    screen.poll();
+    assert!(screen.configure_changed);
+    assert!(matches!(&screen.subscreen, SubScreen::Configure { .. }));
+    screen.back_to_list();
+    assert_eq!(screen.selected, None, "close resets the list at once");
 }
 
 #[test]
@@ -813,38 +1051,6 @@ fn slot_boxes(w: f32, active_slot: i32) -> [(f32, f32, i32); 4] {
         x += sizes[i] + 16.0;
         at
     })
-}
-
-/// `RealmsWorldOptions.getSlotName`: the player's own name, else the empty marker, else
-/// "World N" by the slot's number.
-fn slot_name(options: &RealmWorldOptions, slot: i32) -> String {
-    if !options.slot_name.trim().is_empty() {
-        return options.slot_name.clone();
-    }
-    if options.empty {
-        return crate::lang::get("mco.configure.world.slot.empty");
-    }
-    crate::lang::tr("mco.configure.world.slot", &[&slot])
-}
-
-/// `InviteCodeExpiration.closestTo`: the choice nearest the time left on the code.
-fn closest_expiration(expiration_millis: i64) -> usize {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let left = (expiration_millis - now).max(0) / 1000;
-    let mut best = EXPIRATIONS.len() - 1;
-    let mut best_delta = i64::MAX;
-    for (i, (_, seconds)) in EXPIRATIONS.iter().enumerate() {
-        let Some(seconds) = seconds else { continue };
-        let delta = (left - seconds).abs();
-        if delta < best_delta {
-            best_delta = delta;
-            best = i;
-        }
-    }
-    best
 }
 
 /// `RealmsSubscriptionTab.daysLeftPresentation`, compared with the same translations
@@ -1127,7 +1333,6 @@ fn reset_frames_register_focus_and_dispatch_through_the_title() {
             let logical = (size[0] as f32, size[1] as f32);
             (batch.width, batch.height) = logical;
             assert_eq!(batch.scale, 1.0);
-            assert_eq!((batch.width, batch.height), logical);
             // Title.draw begins the narration screen and records the real controls.
             title.draw(&atlas, &mut batch, (-1.0, -1.0), true, &mut |_, _| {});
             frame += 1;
@@ -1512,11 +1717,41 @@ fn a_finished_download_offers_done() {
     ));
 }
 
+#[test]
+fn backup_details_restore_the_scrolled_selection_on_back_and_escape() {
+    // The last pair of row buttons fits in the title's u8 namespace (254, 255).
+    let size = (800.0, 300.0);
+    let mut list = vec![Backup::default(); 29];
+    list[22].metadata.insert("gameMode".into(), "1".into());
+    let mut screen = backups_screen(server(7, None), list);
+    let offset = 21.0 * ROW_HEIGHT;
+    if let SubScreen::Backups { scroll, .. } = &mut screen.subscreen {
+        scroll.amount = offset;
+    }
+    screen.click(None, 400.0, 42.0, size);
+    for escape in [false, true] {
+        screen.click(Some(254), 400.0, 78.0, size);
+        let SubScreen::BackupInfo { backup, .. } = &screen.subscreen else {
+            panic!("Changes must open the visible backup, not select its row");
+        };
+        assert_eq!(backup.change_list["gameMode"], "1");
+        if escape {
+            assert!(!screen.escape());
+        } else {
+            screen.click(Some(191), 0.0, 0.0, size);
+        }
+        assert!(matches!(
+            &screen.subscreen,
+            SubScreen::Backups { selected: Some(21), scroll, .. } if scroll.amount == offset
+        ));
+    }
+}
+
 /// `RestoreTask.abortTask`: the task screen's Cancel stops the worker and returns to
 /// the Worlds tab.
 #[test]
 fn cancelling_a_restore_aborts_its_worker() {
-    let mut screen = backups_screen(server(7, None), Vec::new());
+    let mut screen = backups_screen(server(7, None), vec![Backup::default()]);
     let abort = Arc::new(AtomicBool::new(false));
     let job: Job<Result<(), RealmsError>> = Arc::new(Mutex::new(None));
     if let SubScreen::Backups { restore_job, .. } = &mut screen.subscreen {
@@ -1525,7 +1760,22 @@ fn cancelling_a_restore_aborts_its_worker() {
             abort: Arc::clone(&abort),
         });
     }
-    let _ = screen.click(Some(193), 0.0, 0.0, (800.0, 600.0));
+    let size = (800.0, 600.0);
+    // The task replaces its parent. Neither a row nor a stale controller target
+    // can open another screen or change selection behind Cancel.
+    screen.click(None, 400.0, 42.0, size);
+    screen.click(Some(192), 0.0, 0.0, size);
+    assert!(matches!(
+        screen.subscreen,
+        SubScreen::Backups { selected: None, .. }
+    ));
+    assert!(!screen.list_stop());
+    let buttons = screen.buttons(size.0, size.1);
+    let [cancel] = buttons.as_slice() else {
+        panic!("only Cancel should take focus");
+    };
+    assert!(cancel.4);
+    screen.click(Some(cancel.5), 0.0, 0.0, size);
     assert!(abort.load(Ordering::Relaxed));
     assert!(matches!(
         &screen.subscreen,

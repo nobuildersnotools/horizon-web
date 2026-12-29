@@ -145,10 +145,7 @@ impl Cosmetics {
     pub fn frame(&self) -> Frame<'_> {
         Frame {
             now: (self.shared.clock)(),
-            state: self
-                .shared
-                .state
-                .lock()
+            state: horizon_os::sync::lock(&self.shared.state)
                 .unwrap_or_else(PoisonError::into_inner),
             wake: &self.shared.wake,
             asked: false,
@@ -158,9 +155,7 @@ impl Cosmetics {
 
 impl Drop for Cosmetics {
     fn drop(&mut self) {
-        self.shared
-            .state
-            .lock()
+        horizon_os::sync::lock(&self.shared.state)
             .unwrap_or_else(PoisonError::into_inner)
             .stop = true;
         self.shared.wake.notify_all();
@@ -452,9 +447,7 @@ fn item(
         return Ok(None);
     }
     let key = format!("{}@{}", r.id, r.hash);
-    if let Some(known) = shared
-        .state
-        .lock()
+    if let Some(known) = horizon_os::sync::lock(&shared.state)
         .unwrap_or_else(PoisonError::into_inner)
         .items
         .get(&key)
@@ -488,9 +481,7 @@ fn item(
         .and_then(|b| Item::parse(&b).ok())
         .filter(|i| i.id == r.id)
         .map(Arc::new);
-    shared
-        .state
-        .lock()
+    horizon_os::sync::lock(&shared.state)
         .unwrap_or_else(PoisonError::into_inner)
         .items
         .insert(key, parsed.clone());

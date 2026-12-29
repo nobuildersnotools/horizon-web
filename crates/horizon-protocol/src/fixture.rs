@@ -1,9 +1,9 @@
 //! Developer-only, synthetic offline play fixtures. See `tools/wire_fixture.py`
 //! for the independent reader. Not the binary replay format (`net_replay`).
 use crate::ids::play::clientbound as cb;
+use horizon_os::fs::File;
 use sha2::{Digest, Sha256, digest::Output};
 use std::{
-    fs::File,
     io::{self, BufWriter, Write},
     path::Path,
 };

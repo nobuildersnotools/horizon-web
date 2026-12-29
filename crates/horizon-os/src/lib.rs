@@ -82,7 +82,9 @@ pub mod thread {
     pub use std::thread::*;
 
     #[cfg(horizon_browser)]
-    pub use crate::workers::{Builder, JoinHandle, Thread, available_parallelism, sleep, spawn};
+    pub use crate::workers::{
+        Builder, JoinHandle, Thread, available_parallelism, park_timeout, sleep, spawn,
+    };
     #[cfg(horizon_browser)]
     pub use sequential::{Scope, ScopedJoinHandle, scope};
 

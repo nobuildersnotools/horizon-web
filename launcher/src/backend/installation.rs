@@ -75,13 +75,13 @@ impl Staging {
     }
 
     /// The folder, no longer removed when dropped.
-    fn keep(self) -> PathBuf {
+    pub(crate) fn keep(self) -> PathBuf {
         self.dir.keep()
     }
 }
 
 /// Where an install moves the version it replaces, in its staging folder.
-const REPLACED: &str = "replaced";
+pub(crate) const REPLACED: &str = "replaced";
 
 pub(crate) fn staging(root: &Path, tag: &str) -> Result<Staging, String> {
     let at = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
@@ -137,6 +137,12 @@ pub(crate) fn install_as(
     requested_architecture: Option<GameArchitecture>,
     progress: impl Fn(f32),
 ) -> Result<(), String> {
+    if crate::browser::safe_name(tag).is_none() {
+        return Err(crate::i18n::trf(
+            "{file} is not a Horizon game for this computer.",
+            &[("file", tag)],
+        ));
+    }
     let _publication =
         crate::run_leases::installation().map_err(crate::native_mods::cache_error)?;
     let root = versions_dir();
@@ -183,6 +189,8 @@ pub(crate) fn install_as(
     // never the version.
     crate::launcher_log::info("Install: publishing the game build");
     let replacing = version_lock(tag, true)?;
+    // Again: an instance can have got its first mod during the download.
+    crate::held_update::before_install(tag)?;
     let aside = partial.join(REPLACED);
     let had = match fs::rename(&target, &aside) {
         Ok(()) => true,

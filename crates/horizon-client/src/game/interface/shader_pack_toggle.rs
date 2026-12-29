@@ -147,6 +147,19 @@ impl Game<'_> {
         if changed {
             self.settings.save(&Self::options_path());
         }
+        if changed && self.renderer.is_some() && self.pack_reload.is_none() {
+            self.shader_toggle_pending = true;
+            if self
+                .shader_reload_overlay
+                .as_ref()
+                .is_none_or(|o| o.is_finished())
+            {
+                let spec = self.reload_transition_spec().for_shader_compile();
+                self.shader_reload_overlay = Some(
+                    horizon_client::level_loading::ReloadOverlay::with_spec(spec),
+                );
+            }
+        }
         if let Some(message) = message {
             self.system_message(message);
         }
@@ -333,15 +346,9 @@ mod toggle_tests {
     #[test]
     #[ignore = "daily"]
     fn a_mouse_bound_press_toggles_and_keeps_the_buttons_mappings() {
+        use crate::game::event_loop::NoEventLoop;
         use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
-        use winit::event_loop::ControlFlow;
         use winit::keyboard::KeyCode;
-
-        struct Loop;
-        impl crate::game::event_loop::EventLoopCtl for Loop {
-            fn exit(&self) {}
-            fn set_control_flow(&self, _: ControlFlow) {}
-        }
 
         with_toggle_game(|game| {
             game.settings.extras.shader_pack_key = "key.mouse.7".into();
@@ -354,7 +361,7 @@ mod toggle_tests {
             };
 
             // Uncaptured, the press only takes the pointer.
-            game.handle_window_event_inner(&Loop, mouse(ElementState::Pressed));
+            game.handle_window_event_inner(&NoEventLoop, mouse(ElementState::Pressed));
             assert_eq!(
                 game.settings.horizon.shader_pack, "PackA",
                 "an uncaptured press toggled the pack"
@@ -362,7 +369,7 @@ mod toggle_tests {
 
             // Captured, the press toggles and its mapping still runs.
             game.captured = true;
-            game.handle_window_event_inner(&Loop, mouse(ElementState::Pressed));
+            game.handle_window_event_inner(&NoEventLoop, mouse(ElementState::Pressed));
             assert!(
                 game.settings.horizon.shader_pack.is_empty(),
                 "the press turns the pack off"
@@ -373,7 +380,7 @@ mod toggle_tests {
                 "the button's other mapping still ran"
             );
 
-            game.handle_window_event_inner(&Loop, mouse(ElementState::Released));
+            game.handle_window_event_inner(&NoEventLoop, mouse(ElementState::Released));
             assert!(
                 game.settings.horizon.shader_pack.is_empty(),
                 "a release toggled the pack"

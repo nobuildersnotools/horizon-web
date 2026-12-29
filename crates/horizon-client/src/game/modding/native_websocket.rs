@@ -93,10 +93,8 @@ impl EventBudget {
     }
 
     fn take(self: &Arc<Self>, bytes: usize) -> Option<EventPermit> {
-        let mut used = self
-            .used
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut used =
+            horizon_os::sync::lock(&self.used).unwrap_or_else(std::sync::PoisonError::into_inner);
         if used.0 >= self.max_events || used.1.saturating_add(bytes) > self.max_bytes {
             return None;
         }
@@ -111,10 +109,7 @@ impl EventBudget {
 
 impl Drop for EventPermit {
     fn drop(&mut self) {
-        let mut used = self
-            .budget
-            .used
-            .lock()
+        let mut used = horizon_os::sync::lock(&self.budget.used)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         used.0 = used.0.saturating_sub(1);
         used.1 = used.1.saturating_sub(self.bytes);
@@ -312,9 +307,7 @@ pub(super) struct SharedWebSocketQueue(Arc<Mutex<WebSocketQueue>>);
 
 impl SharedWebSocketQueue {
     fn lock(&self) -> std::sync::MutexGuard<'_, WebSocketQueue> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        horizon_os::sync::lock(&self.0).unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(super) fn clear(&self) {

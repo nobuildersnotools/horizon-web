@@ -99,6 +99,18 @@ pub trait DrawContext {
     fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) {
         unimplemented!("DrawContext::triangles")
     }
+    /// Textured triangles using sprite `name` (a GUI sprite id such as `container/slot`,
+    /// `minecraft:container/slot`, or `mymod:panel`, as well as dynamic textures and registered
+    /// atlas sprites). Each corner carries a GUI-pixel position, a UV in the sprite's own pixels,
+    /// and a straight-alpha ARGB tint (`0xAARRGGBB`). Either winding draws, under the current
+    /// translation and clip ([`push_clip`](Self::push_clip)). Returns `false` and draws nothing
+    /// if `triangles` is empty, the sprite is unknown, any corner or UV is non-finite before or
+    /// after translation, or (for GUI atlas sprites) any UV falls outside the sprite's pixel
+    /// bounds (`0..=width`, `0..=height`). Standalone dynamic textures keep their configured
+    /// sampler addressing mode.
+    fn sprite_triangles(&mut self, name: &str, triangles: &[[GuiTexturedVertex; 3]]) -> bool {
+        unimplemented!("DrawContext::sprite_triangles")
+    }
     /// Part `src` (`[x, y, w, h]` in the sprite's own pixels) of sprite
     /// `name` (a GUI sprite id such as `container/slot`, `minecraft:container/slot`,
     /// or `mymod:panel`, as well as dynamic textures and registered atlas sprites),
@@ -107,6 +119,24 @@ pub trait DrawContext {
     /// False when there is no such sprite.
     fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
         unimplemented!("DrawContext::sprite")
+    }
+    /// A quad of corners `corners` in order round it in GUI pixels, showing sprite `name`
+    /// (same names as [`sprite`](Self::sprite): GUI sprites such as `container/slot` or
+    /// `mymod:panel`, dynamic textures and registered atlas sprites), with `uv` the texture
+    /// coordinates of each corner in sprite units (0 to 1 is the sprite once), every texel
+    /// multiplied by `tint` (`0xAARRGGBB`) when there is one. For an atlas sprite every UV must
+    /// stay in `0..=1`; a live dynamic texture samples UVs with its own sampler (repeat by
+    /// default). Follows the current translation and clip ([`push_clip`](Self::push_clip)) as
+    /// `triangles` does. False, with nothing drawn, when there is no such sprite, a corner, UV or
+    /// translation is not finite, or an atlas sprite's UV is outside `0..=1`.
+    fn sprite_quad(
+        &mut self,
+        name: &str,
+        corners: [[f32; 2]; 4],
+        uv: [[f32; 2]; 4],
+        tint: Option<u32>,
+    ) -> bool {
+        unimplemented!("DrawContext::sprite_quad")
     }
     /// Item `item`'s icon (`mymod:machine`) with its top left at `at`,
     /// `size` GUI pixels square (16 in a slot); false for an unknown item.
@@ -302,6 +332,21 @@ pub trait DrawContext {
     /// API @API:screen_transparent_background@.
     fn blur_behind(&mut self) {
         unimplemented!("DrawContext::blur_behind")
+    }
+    /// Frosted glass: blurs, inside `rect` (`[x, y, w, h]` in GUI pixels) with its corners rounded
+    /// by `corner_radius`, what this frame drew before the call, the world included. What is drawn
+    /// after stays sharp, so draw the panel's tint and text next. In HUD overlays and screens alike,
+    /// and each call costs a few passes over its own pixels, so a frame blurs four regions at most,
+    /// over all mods and including ones off the screen: further calls draw nothing and return false.
+    /// `strength` is the blur's reach in framebuffer pixels, as `menuBackgroundBlurriness` counts
+    /// it, up to 64; `None` takes the player's own setting. It follows the current translation and
+    /// clip ([`push_clip`](Self::push_clip)). Returns whether the request was accepted; rendering can still be
+    /// skipped if resources are unavailable. False for a number that is not
+    /// finite, coordinates above 1e15 GUI pixels in magnitude, a rectangle without area, a strength under 1 (`None` with the player's blur off),
+    /// or once the frame's four regions are taken.
+    /// API @API:screen_transparent_background@.
+    fn blur_region(&mut self, rect: [f32; 4], corner_radius: f32, strength: Option<f32>) -> bool {
+        unimplemented!("DrawContext::blur_region")
     }
     /// Repeats sprite `sprite` across `rect` (`[x, y, w, h]` in GUI pixels) with each tile
     /// sized `size` GUI pixels square, tinted by `argb`. False when the sprite is not in the HUD atlas.
@@ -588,6 +633,21 @@ pub trait BlockEntityDrawContext {
     fn model_frame(&mut self) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_model_frame")
     }
+    /// Shades the default geometry of the hand `render_hand` is asked about (the arm, the item
+    /// or the map, not what mods draw with this context) with the registered render pipeline
+    /// `pipeline`: its `pipeline_fragment` is given, for each fragment vanilla would draw,
+    /// `color` (vanilla's colour, tint, light and glint included), `texel` and `light`, and its
+    /// result takes vanilla's colour's place. Returning `input.color` changes nothing. The
+    /// hand keeps its own depth and blending, whatever the pipeline registered, and has no
+    /// `position` (zero) or `frame.eye`. The pipeline must be a WGSL one with no texture, scene
+    /// depth, buffers or depth writes: `Invalid` otherwise, and outside `render_hand`. The last
+    /// call in a hook wins. Under a shader pack it is accepted and not applied. Client-side.
+    fn shade_hand(
+        &mut self,
+        pipeline: crate::RenderPipelineRef,
+    ) -> Result<(), crate::RenderPipelineError> {
+        unimplemented!("BlockEntityDrawContext::draw_shade_hand")
+    }
     /// Draws a quad with `corners` in blocks under `draw`'s pose, in a model
     /// face's order (top left, bottom left, bottom right, top right as seen
     /// from its front), textured with the `uv` rectangle (u0, v0, u1, v1 in
@@ -816,6 +876,32 @@ pub trait BlockEntityDrawContext {
     ) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_kept_model")
     }
+    /// Like [`model_part`](Self::model_part), with vanilla's red hurt overlay on this draw
+    /// only. Pass [`LivingRenderState::has_red_overlay`](crate::LivingRenderState::has_red_overlay)
+    /// each frame to flash while hurt or dying. The overlay mixes over the tinted, shaded
+    /// texture before the lightmap and glint, leaving cutouts clear. `false` draws normally.
+    fn model_part_with_hurt_overlay(
+        &mut self,
+        part: &ModelPart,
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_model_part_with_hurt_overlay")
+    }
+    /// Like [`kept_model`](Self::kept_model), with the same per-draw red overlay as
+    /// [`model_part_with_hurt_overlay`](Self::model_part_with_hurt_overlay). The kept tree
+    /// and subsequent draws are unchanged.
+    fn kept_model_with_hurt_overlay(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+        hurt: bool,
+    ) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_kept_model_with_hurt_overlay")
+    }
     /// Draws `stack` as a still fluid filling `bounds` (`[x0, y0, z0, x1, y1, z1]` in blocks
     /// under `draw`'s pose), as a tank's contents: `minecraft:water`, `minecraft:lava`, or any
     /// fluid with a declared look (`data/<mod>/horizon/fluid/<name>.json`). Components on `stack`
@@ -988,10 +1074,11 @@ pub trait WorldDrawContext {
         unimplemented!("WorldDrawContext::draw_model_instances")
     }
     /// Supply a per-frame shader-pack uniform declared by a registered [`RenderPipeline`]'s
-    /// [`PackBinding`]. Unknown uniform names or mismatched value types are ignored without
-    /// panicking.
-    fn set_pack_uniform(&mut self, name: &str, value: PackUniformValue) {
+    /// [`PackBinding`]. True when a kept pipeline declares `name` with the type of `value`, whether
+    /// or not a shader pack is active; false, changing nothing, for another name or type.
+    fn set_pack_uniform(&mut self, name: &str, value: PackUniformValue) -> bool {
         let _ = (name, value);
+        false
     }
     /// Report how the active shader pack (if any) is handling `pipeline` in this view.
     fn pack_override_state(&self, pipeline: RenderPipelineRef) -> PackOverrideState {

@@ -18,10 +18,12 @@ pub struct RenderPipeline {
     pub fragment: Identifier,
     /// Optional GLSL core vertex shader (`mymod:glow` is `assets/mymod/shaders/core/glow.vsh`),
     /// set with [`Self::vertex_shader`]. `None` selects the single-stage WGSL fragment form.
+    #[wire(since = 3, absent = None)]
     pub vertex: Option<Identifier>,
     /// Preprocessor defines for a GLSL core-shader pipeline
     /// (`RenderPipeline.Builder::withShaderDefine`), each `(name, value)` where an empty value
     /// defines the macro with no replacement body.
+    #[wire(since = 3, absent = Vec::new())]
     pub defines: Vec<(String, String)>,
     /// What the pipeline's draws are made of.
     pub vertex_format: PipelineVertexFormat,
@@ -40,19 +42,27 @@ pub struct RenderPipeline {
     /// no texture.
     pub texture: Option<PipelineTexture>,
     /// Whether the shader reads the opaque scene's depth ([`Self::reads_scene_depth`]).
+    #[wire(since = 3, absent = false)]
     pub scene_depth: bool,
     /// The buffers of the mod's own data the shader reads, in the order registered
     /// ([`Self::reads_buffer`]).
+    #[wire(since = 3, absent = Vec::new())]
     pub buffers: Vec<PipelineBuffer>,
     /// Whether the draw writes the depth of the surface its shader returns
     /// ([`Self::writes_depth`]).
+    #[wire(since = 3, absent = false)]
     pub depth_write: bool,
     /// What kind of world geometry this pipeline draws, used to select default shader-pack
     /// program fallback chains and pass slots when a shader pack is active.
+    #[wire(since = 4, absent = Default::default())]
     pub geometry_class: PipelineGeometryClass,
     /// Optional declarative shader-pack integration metadata (program fallback chain,
     /// preprocessor defines, auxiliary depth target, per-frame uniforms, GLSL vertex inputs).
+    #[wire(since = 4, absent = None)]
     pub pack_binding: Option<PackBinding>,
+    /// Rasterized depth offset. `None` keeps the selected program's own bias, if any.
+    #[wire(since = 8, absent = None)]
+    pub depth_bias: Option<PipelineDepthBias>,
 }
 impl RenderPipeline {
     /// Describe a required pipeline that draws [`PipelineVertexFormat::PositionTexColor`]
@@ -80,6 +90,7 @@ impl RenderPipeline {
             depth_write: false,
             geometry_class: PipelineGeometryClass::Basic,
             pack_binding: None,
+            depth_bias: None,
         }
     }
     /// The owning mod, assigned by the host after registration.
@@ -194,6 +205,14 @@ impl RenderPipeline {
         self
     }
 
+    /// Offset rasterized depth before testing it, without changing the comparison or enabling
+    /// depth writes. This replaces any shader-pack program bias, even for an explicit zero.
+    /// A fragment shader that supplies its own depth replaces the rasterized depth.
+    pub fn depth_bias(mut self, bias: PipelineDepthBias) -> Self {
+        self.depth_bias = Some(bias);
+        self
+    }
+
     /// Declare what kind of geometry this pipeline draws for shader-pack integration.
     pub fn geometry_class(mut self, class: PipelineGeometryClass) -> Self {
         self.geometry_class = class;
@@ -225,6 +244,53 @@ impl RenderPipeline {
             .as_ref()
             .and_then(|binding| binding.slot)
             .unwrap_or_else(|| self.geometry_class.default_slot())
+    }
+}
+
+/// Polygon offset for [`RenderPipeline::depth_bias()`], in OpenGL `glPolygonOffset(factor, units)`
+/// order and conventional depth (near = 0). Negative pulls a decal toward the camera. Horizon
+/// reverses both signs where near = 1. The default value explicitly disables polygon offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, horizon_mod_api_macros::Wire)]
+#[wire(via = (f32, i32))]
+#[non_exhaustive]
+pub struct PipelineDepthBias {
+    factor: f32,
+    units: i32,
+}
+
+// Both native construction and wire decoding exclude NaN.
+impl Eq for PipelineDepthBias {}
+
+impl PipelineDepthBias {
+    /// `factor` multiplies the maximum absolute depth slope per pixel; `units` counts the
+    /// device's resolvable depth steps. Returns `None` for a non-finite factor or `i32::MIN`
+    /// (the only constant that cannot be negated for reversed depth).
+    pub fn new(factor: f32, units: i32) -> Option<Self> {
+        (factor.is_finite() && units != i32::MIN).then_some(Self { factor, units })
+    }
+
+    /// The slope multiplier.
+    pub fn factor(self) -> f32 {
+        self.factor
+    }
+
+    /// The constant offset in depth steps.
+    pub fn units(self) -> i32 {
+        self.units
+    }
+}
+
+impl From<&PipelineDepthBias> for (f32, i32) {
+    fn from(bias: &PipelineDepthBias) -> Self {
+        (bias.factor, bias.units)
+    }
+}
+
+impl TryFrom<(f32, i32)> for PipelineDepthBias {
+    type Error = ();
+
+    fn try_from((factor, units): (f32, i32)) -> Result<Self, Self::Error> {
+        Self::new(factor, units).ok_or(())
     }
 }
 
@@ -538,57 +604,50 @@ impl PackBinding {
 
     /// Validate all identifiers, defines, program names, and uniform declarations for GLSL
     /// syntax safety.
-    pub fn validate_syntax(&self) -> Result<(), String> {
+    pub fn validate_syntax(&self) -> Result<(), PackBindingError> {
+        use PackBindingError as E;
         for program in &self.programs {
             if !is_valid_program_name(program) {
-                return Err(format!("invalid pack program name `{program}`"));
+                return Err(E::ProgramName(program.clone()));
             }
         }
         let mut define_names = std::collections::HashSet::new();
         for (name, value) in &self.defines {
             if !is_valid_glsl_ident(name) {
-                return Err(format!("invalid pack define name `{name}`"));
+                return Err(E::DefineName(name.clone()));
             }
             if !define_names.insert(name.as_str()) {
-                return Err(format!("duplicate pack define `{name}`"));
+                return Err(E::DuplicateDefine(name.clone()));
             }
             if !is_valid_define_value(value) {
-                return Err(format!(
-                    "invalid pack define value for `{name}`: must be single-line without comments or directives"
-                ));
+                return Err(E::DefineValue(name.clone()));
             }
         }
         if let Some(target) = &self.depth_target {
             if target.id.is_empty() || target.id.chars().any(char::is_whitespace) {
-                return Err(format!("invalid pack depth target id `{}`", target.id));
+                return Err(E::DepthTargetId(target.id.clone()));
             }
             if !is_valid_glsl_ident(&target.sampler) {
-                return Err(format!(
-                    "invalid pack depth target sampler `{}`",
-                    target.sampler
-                ));
+                return Err(E::DepthTargetSampler(target.sampler.clone()));
             }
         }
         let mut uniform_names = std::collections::HashSet::new();
         for uniform in &self.frame_uniforms {
             if !is_valid_glsl_ident(&uniform.name) {
-                return Err(format!("invalid pack uniform name `{}`", uniform.name));
+                return Err(E::UniformName(uniform.name.clone()));
             }
             if !uniform_names.insert(uniform.name.as_str()) {
-                return Err(format!("duplicate pack uniform name `{}`", uniform.name));
+                return Err(E::DuplicateUniform(uniform.name.clone()));
             }
             if let Some(prev) = &uniform.previous_name {
                 if !is_valid_glsl_ident(prev) {
-                    return Err(format!("invalid pack previous uniform name `{prev}`"));
+                    return Err(E::PreviousName(prev.clone()));
                 }
                 if prev == &uniform.name {
-                    return Err(format!(
-                        "pack uniform `{}` cannot use the same name for previous_name",
-                        uniform.name
-                    ));
+                    return Err(E::PreviousSameName(prev.clone()));
                 }
                 if !uniform_names.insert(prev.as_str()) {
-                    return Err(format!("duplicate pack uniform name `{prev}`"));
+                    return Err(E::DuplicateUniform(prev.clone()));
                 }
             }
         }
@@ -598,16 +657,80 @@ impl PackBinding {
                 ("vertex_body", &glsl.vertex_body),
             ] {
                 if text.contains('\0') {
-                    return Err(format!("pack glsl_input.{label} contains NUL byte"));
+                    return Err(E::GlslNul(label));
                 }
                 if text.lines().any(|l| l.trim_start().starts_with("#version")) {
-                    return Err(format!("pack glsl_input.{label} must not contain #version"));
+                    return Err(E::GlslVersion(label));
                 }
             }
         }
         Ok(())
     }
 }
+
+/// Why a [`PackBinding`] is not safe to write into a pack's GLSL. Each carries the text at fault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+// no wire: answered where the binding was checked; never crosses the boundary
+pub enum PackBindingError {
+    /// A program name that is no plain file name.
+    ProgramName(String),
+    /// A define's name that is no free GLSL identifier.
+    DefineName(String),
+    /// A define given twice, by its name.
+    DuplicateDefine(String),
+    /// The define of this name has a value with a line break, a comment or a directive.
+    DefineValue(String),
+    /// A depth target's id that is empty or has a space.
+    DepthTargetId(String),
+    /// A depth target's sampler that is no free GLSL identifier.
+    DepthTargetSampler(String),
+    /// A uniform's name that is no free GLSL identifier.
+    UniformName(String),
+    /// The name of a uniform's previous value that is no free GLSL identifier.
+    PreviousName(String),
+    /// A uniform name given twice, previous values' included.
+    DuplicateUniform(String),
+    /// A uniform whose previous value has the uniform's own name.
+    PreviousSameName(String),
+    /// This part of the GLSL input (`declarations` or `vertex_body`) has a NUL byte.
+    GlslNul(&'static str),
+    /// This part of the GLSL input (`declarations` or `vertex_body`) has a `#version` line.
+    GlslVersion(&'static str),
+}
+
+impl std::fmt::Display for PackBindingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProgramName(name) => write!(f, "invalid pack program name `{name}`"),
+            Self::DefineName(name) => write!(f, "invalid pack define name `{name}`"),
+            Self::DuplicateDefine(name) => write!(f, "duplicate pack define `{name}`"),
+            Self::DefineValue(name) => write!(
+                f,
+                "invalid pack define value for `{name}`: must be single-line without comments or directives"
+            ),
+            Self::DepthTargetId(id) => write!(f, "invalid pack depth target id `{id}`"),
+            Self::DepthTargetSampler(name) => {
+                write!(f, "invalid pack depth target sampler `{name}`")
+            }
+            Self::UniformName(name) => write!(f, "invalid pack uniform name `{name}`"),
+            Self::PreviousName(name) => {
+                write!(f, "invalid pack previous uniform name `{name}`")
+            }
+            Self::DuplicateUniform(name) => write!(f, "duplicate pack uniform name `{name}`"),
+            Self::PreviousSameName(name) => write!(
+                f,
+                "pack uniform `{name}` cannot use the same name for previous_name"
+            ),
+            Self::GlslNul(part) => write!(f, "pack glsl_input.{part} contains NUL byte"),
+            Self::GlslVersion(part) => {
+                write!(f, "pack glsl_input.{part} must not contain #version")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PackBindingError {}
 
 /// How an active shader pack is currently handling a [`RenderPipelineRef`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -823,6 +946,7 @@ pub enum PipelineDrawError {
     CapacityExceeded,
     /// The pipeline has no buffer at that place, or the write reaches past its end, or its
     /// offset or length is not a multiple of 4.
+    #[wire(since = 3)]
     BufferRange,
 }
 
@@ -891,7 +1015,14 @@ fn validate_in(
     pipelines: &mut Vec<RenderPipeline>,
     owns: &dyn Fn(&str) -> bool,
 ) {
-    let added = pipelines.split_off(previous.len().min(pipelines.len()));
+    // A mod registers its own pipelines; it cannot change the state of an earlier mod's
+    // draws. As on the Wasm boundary, only an intact prefix can be followed by additions.
+    if !pipelines.starts_with(previous) {
+        log::warn!("register_render_pipelines: mod {owner} changed earlier registrations");
+        previous.clone_into(pipelines);
+        return;
+    }
+    let added = pipelines.split_off(previous.len());
     for mut pipeline in added {
         let refusal = if !owns(pipeline.id.namespace()) {
             Some("its id is outside the mod's namespaces".to_owned())
@@ -962,6 +1093,17 @@ mod tests {
         let previous = vec![pipeline("shared:glow")];
         let mut pipelines = previous.clone();
         pipelines.push(pipeline("shared:glow"));
+        validate_in("late", &previous, &mut pipelines, &|_| true);
+        assert_eq!(pipelines, previous);
+    }
+
+    #[test]
+    fn a_later_registration_cannot_replace_another_mods_depth_bias() {
+        let previous =
+            vec![pipeline("first:decal").depth_bias(PipelineDepthBias::new(-1., -10).unwrap())];
+        let mut pipelines = previous.clone();
+        pipelines[0].depth_bias = None;
+        pipelines.push(pipeline("late:decal"));
         validate_in("late", &previous, &mut pipelines, &|_| true);
         assert_eq!(pipelines, previous);
     }
@@ -1042,6 +1184,26 @@ mod tests {
     }
 
     #[test]
+    fn depth_bias_refuses_nonfinite_slopes_and_unnegatable_units_on_both_boundaries() {
+        use crate::wire::revision_tests::{bytes, read};
+        use crate::wire::{REVISION, WireError};
+
+        for (factor, units) in [
+            (f32::NAN, 1),
+            (f32::INFINITY, 0),
+            (f32::NEG_INFINITY, -1),
+            (1., i32::MIN),
+        ] {
+            assert!(PipelineDepthBias::new(factor, units).is_none());
+            let raw = bytes(&(factor, units), REVISION).unwrap();
+            assert!(matches!(
+                read::<PipelineDepthBias>(&raw, REVISION),
+                Err(WireError::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
     fn geometry_class_defaults_and_pack_binding_overrides() {
         let base = pipeline("mine:terrain").geometry_class(PipelineGeometryClass::Terrain);
         assert_eq!(
@@ -1088,47 +1250,59 @@ mod tests {
             ));
         assert!(valid.validate_syntax().is_ok());
 
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .programs(vec!["../escape".into()])
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::ProgramName("../escape".into()))
         );
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .define("gl_Reserved", "1")
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::DefineName("gl_Reserved".into()))
         );
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .define("OK", "1\n#define BAD")
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::DefineValue("OK".into()))
         );
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .define("OK", "1 // comment")
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::DefineValue("OK".into()))
         );
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .depth_target(PackDepthTarget::new("bad id", "okSampler", true))
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::DepthTargetId("bad id".into()))
         );
-        assert!(
+        assert_eq!(
             PackBinding::new()
                 .uniform(PackUniformDecl::new("u", PackUniformType::Float).with_previous("u"))
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::PreviousSameName("u".into()))
         );
-        assert!(
+        let bad_previous = PackBinding::new()
+            .uniform(PackUniformDecl::new("u", PackUniformType::Float).with_previous("bad-name"))
+            .validate_syntax()
+            .unwrap_err();
+        assert_eq!(
+            bad_previous,
+            PackBindingError::PreviousName("bad-name".into())
+        );
+        assert_eq!(
+            bad_previous.to_string(),
+            "invalid pack previous uniform name `bad-name`"
+        );
+        assert_eq!(
             PackBinding::new()
                 .glsl_input(PackGlslInput::new("#version 450\n", ""))
-                .validate_syntax()
-                .is_err()
+                .validate_syntax(),
+            Err(PackBindingError::GlslVersion("declarations"))
         );
         assert_eq!(
             PackUniformValue::Vec3([1.0, 2.0, 3.0]).ty(),

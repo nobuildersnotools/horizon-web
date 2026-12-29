@@ -16,7 +16,7 @@ const RAW: u8 = 16;
 /// Rows in a section.
 const ROWS: usize = 256;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct NibbleRows {
     /// Bits per row index (0, 1, 2, 4 or 8), or `RAW`.
     bits: u8,
@@ -40,6 +40,14 @@ fn spread(v: u8) -> u64 {
 }
 
 impl NibbleRows {
+    /// `rows` rows from row `start_row`, the index width matched once; zero past them.
+    #[inline]
+    pub(crate) fn sixteen_rows(&self, start_row: usize, rows: usize) -> [u64; 16] {
+        let mut out = [0; 16];
+        self.resolve_rows(start_row, &mut out[..rows]);
+        out
+    }
+
     /// The rows of a `DataLayer` (block `i` in byte `i / 2`, the even one in the low nibble).
     pub fn from_layer(layer: &[u8; 2048]) -> Self {
         let mut rows = [0u64; ROWS];

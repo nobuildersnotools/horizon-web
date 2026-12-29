@@ -214,6 +214,12 @@ fn refuses_broken_indexes() {
     let text = horizon_os::fs::read_to_string(fixtures().join("index-v1.json")).unwrap();
     let newer = text.replacen("\"schema\": 1", "\"schema\": 2", 1);
     assert!(Index::parse(&newer).unwrap_err().contains("schema 2"));
+    let changed = r#"{"projects":{},"schema":2}"#;
+    assert!(
+        Index::parse(changed)
+            .unwrap_err()
+            .contains("update Horizon")
+    );
     let broken = |edit: &dyn Fn(&mut Index)| {
         let mut index = sample();
         edit(&mut index);
@@ -259,6 +265,79 @@ fn refuses_broken_indexes() {
 /// `index` as the registry would publish it, read back.
 fn reread(index: &Index) -> Index {
     Index::parse(&serde_json::to_string(index).unwrap()).unwrap()
+}
+
+#[test]
+fn reader_never_accepts_a_truncated_index() {
+    let mut bytes = br#"{"schema":1}"#.to_vec();
+    bytes.resize(record::MAX_INDEX as usize, b' ');
+    let text = read_index_text(bytes.as_slice()).unwrap();
+    assert!(Index::parse(&text).unwrap().projects.is_empty());
+    drop(text);
+    bytes.push(b' ');
+    assert!(read_index_text(bytes.as_slice()).is_err());
+    assert!(Index::parse_local(std::str::from_utf8(&bytes).unwrap()).is_err());
+}
+
+#[test]
+fn an_oversized_requirement_list_leaves_unrelated_projects_usable() {
+    let mut index = sample();
+    let req = index.projects[1].versions[0].requires[0].clone();
+    index.projects[0].versions[0].dependencies = vec![req; 1025];
+    assert!(index.check().unwrap_err().contains("too many requirements"));
+    let kept = reread(&index);
+    assert!(kept.project("coords_hud").is_none());
+    assert!(kept.project("cozy").is_none());
+    assert!(kept.project("glow").is_some());
+    kept.check().unwrap();
+}
+
+#[test]
+fn dependency_cycles_are_kept_unless_a_required_version_disappears() {
+    let mut index = sample();
+    // cozy already pins coords_hud. The reverse edge is an unpinned dependency.
+    index.projects[0].versions[0]
+        .dependencies
+        .push(Requirement {
+            id: "cozy".into(),
+            version: "*".into(),
+            sha256: String::new(),
+        });
+    index.check().unwrap();
+    assert_eq!(reread(&index), index);
+
+    index.projects[1].versions[0].requires[0].sha256 = "a".repeat(64);
+    let kept = reread(&index);
+    assert!(kept.project("cozy").is_none());
+    assert!(kept.project("coords_hud").is_none());
+    assert!(kept.project("glow").is_some());
+}
+
+#[test]
+fn a_range_survives_until_its_last_provider_is_left_out() {
+    let mut index = sample();
+    let dependency = |id: &str| Requirement {
+        id: id.to_owned(),
+        version: "^1".into(),
+        sha256: String::new(),
+    };
+    // cozy pins coords_hud, which accepts either glow build. Both glow builds
+    // share a version range, but only the first initially needs a missing mod.
+    index.projects[0].versions[0].dependencies = vec![dependency("glow")];
+    let mut other = index.projects[2].versions[0].clone();
+    other.version = "1.1".into();
+    index.projects[2].versions[0].dependencies = vec![dependency("missing")];
+    index.projects[2].versions.push(other);
+    let kept = reread(&index);
+    assert_eq!(kept.project("glow").unwrap().versions[0].version, "1.1");
+    assert!(kept.project("cozy").is_some());
+    kept.check().unwrap();
+
+    index.projects[2].versions[1].dependencies = vec![dependency("missing")];
+    let kept = reread(&index);
+    assert_eq!(kept.projects.len(), 1);
+    assert_eq!(kept.projects[0].id, "skyblock_start");
+    kept.check().unwrap();
 }
 
 /// The sample with a native mod published under the retired `.hnmod` extension, as the live
@@ -491,6 +570,9 @@ fn resource_packs_need_a_pack_mcmeta() {
         check_resource_pack(&pack(&[("pack.mcmeta", meta)])),
         Ok("75".into())
     );
+    let oversized = format!("{meta}{}", " ".repeat((1 << 20) + 1 - meta.len()));
+    let e = check_resource_pack(&pack(&[("pack.mcmeta", &oversized)])).unwrap_err();
+    assert!(e.contains("pack.mcmeta") && e.contains("over"), "{e}");
     let e = check_resource_pack(&pack(&[("assets/x.png", "")])).unwrap_err();
     assert!(e.contains("missing"), "{e}");
     let e = check_resource_pack(&pack(&[("pack.mcmeta", "{}")])).unwrap_err();
@@ -977,11 +1059,15 @@ fn wasm_metadata_is_inspected_and_filtered_from_index() {
         .unwrap();
         let manifest = format!(
             "id = \"zoom\"\nname = \"Zoom\"\nversion = \"{version}\"\napi = \"0.2\"\n\
-             capabilities = [\"registries\"]\n[wasm]\nsha512 = \"{}\"\ntoolchain = \"1.99.1\"\n\
-             built_with = \"test\"\n",
+             capabilities = [\"registries\"]\n[wasm]\nsha512 = \"{}\"\ntoolchain = \"1.99.1\"\n",
             crate::manifest::sha512_of(&module)
         );
-        let mut files: Vec<(&str, &[u8])> = vec![("mod.wasm", &module)];
+        // Source that names no call at all: it never stands in for the list.
+        let mut files: Vec<(&str, &[u8])> = vec![
+            ("mod.wasm", &module),
+            ("Cargo.toml", b"[package]\nname = 'zoom'\n"),
+            ("src/lib.rs", b"fn other() {}"),
+        ];
         if let Some(uses) = uses {
             files.push((mod_surface::uses::USES_FILE, uses));
         }
@@ -997,12 +1083,25 @@ fn wasm_metadata_is_inspected_and_filtered_from_index() {
         "entries": [],
     })
     .to_string();
+    let uses_clipboard = serde_json::json!({
+        "schema": mod_surface::uses::USES_SCHEMA,
+        "made_for": "abc1234",
+        "entries": [{"id": "method:ClientHost::clipboard_text", "hash": "00"}],
+    })
+    .to_string();
+    const CLIPBOARD: &str = r#"(import "horizon" "host" (func))
+           (import "horizon" "Host::level#00000000000000ff" (func))
+           (import "horizon" "ClientHost::clipboard_text#00000000000000ff" (func))"#;
     let denied = write_wasm_hmod(
         "zoom-3.0.3.hmod",
         "3.0.3",
-        r#"(import "horizon" "host" (func))
-           (import "horizon" "Host::level#00000000000000ff" (func))
-           (import "horizon" "ClientHost::clipboard_text#00000000000000ff" (func))"#,
+        CLIPBOARD,
+        Some(uses_clipboard.as_bytes()),
+    );
+    let linked_only = write_wasm_hmod(
+        "zoom-3.0.6.hmod",
+        "3.0.6",
+        CLIPBOARD,
         Some(uses_json.as_bytes()),
     );
     let legacy = write_wasm_hmod(
@@ -1031,15 +1130,26 @@ fn wasm_metadata_is_inspected_and_filtered_from_index() {
         denied_facts.wasm,
         Some(Wasm {
             denied_calls: vec!["ClientHost::clipboard_text".into()],
+            unused_denied_calls: Vec::new(),
             legacy_transport: false,
             sdk: Some("abc1234".into()),
         })
     );
+    // Every mod of an older SDK links the call. One whose source never uses it is refused only by a
+    // game that judges a mod by its imports.
+    let linked_only_facts = inspect(&Kind::Mod, &linked_only).unwrap().wasm.unwrap();
+    assert_eq!(
+        linked_only_facts.denied_calls,
+        ["ClientHost::clipboard_text"]
+    );
+    assert_eq!(linked_only_facts.incompatible_with(true), None);
+    assert!(linked_only_facts.incompatible_with(false).is_some());
     let legacy_facts = inspect(&Kind::Mod, &legacy).unwrap();
     assert_eq!(
         legacy_facts.wasm,
         Some(Wasm {
             denied_calls: Vec::new(),
+            unused_denied_calls: Vec::new(),
             legacy_transport: true,
             sdk: None,
         })
@@ -1049,6 +1159,7 @@ fn wasm_metadata_is_inspected_and_filtered_from_index() {
         logging_only_facts.wasm,
         Some(Wasm {
             denied_calls: Vec::new(),
+            unused_denied_calls: Vec::new(),
             legacy_transport: false,
             sdk: Some("abc1234".into()),
         })
@@ -1057,6 +1168,14 @@ fn wasm_metadata_is_inspected_and_filtered_from_index() {
         logging_only_facts.wasm.as_ref().unwrap().incompatible(),
         None
     );
+    // A package that doesn't say what it uses, or not readably, counts as using all it imports.
+    for uses in [None, Some(&b"{"[..])] {
+        let unlisted = write_wasm_hmod("zoom-3.0.7.hmod", "3.0.7", CLIPBOARD, uses);
+        assert!(Package::used_calls(&unlisted).is_none());
+        let facts = inspect(&Kind::Mod, &unlisted).unwrap().wasm.unwrap();
+        assert!(facts.incompatible_with(true).is_some());
+        assert!(facts.incompatible_with(false).is_some());
+    }
     let clean_facts = inspect(&Kind::Mod, &clean).unwrap();
     assert_eq!(clean_facts.wasm, Some(Wasm::default()));
 

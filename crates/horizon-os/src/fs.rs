@@ -829,10 +829,15 @@ export function horizon_fetch_sync(url) {
         }
     }
 
+    /// There are no links in memory: an error, as the system's for a path that is no link.
     pub fn read_link(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+        let path = path.as_ref();
+        if !vfs().nodes.contains_key(&key(path)) {
+            return Err(not_found(path));
+        }
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{}: not a symbolic link", path.as_ref().display()),
+            format!("{}: not a symbolic link", path.display()),
         ))
     }
 

@@ -408,6 +408,12 @@ impl Game<'_> {
         let suggestion = finder.suggestion;
         loop {
             let Some(candidate) = finder.next_candidate() else {
+                // Another game may have looked through the last columns (`serve_waiting_joins`).
+                let chunk = (suggestion[0] >> 4, suggestion[2] >> 4);
+                if !self.streaming.is_lit(chunk.0, chunk.1) {
+                    *state = Some(finder);
+                    return Err(chunk);
+                }
                 return Ok(self.fixup_spawn_height(suggestion));
             };
             let (x, z) = match candidate {
@@ -491,23 +497,26 @@ impl Game<'_> {
         self.search_spawn(suggestion, state)
             .map(|feet| [feet.x, feet.y, feet.z])
     }
-    /// The chunks of the 7x7 around `feet`'s chunk that are not there yet
-    /// (neither resident nor lit): `PrepareSpawnTask.Preparing` loads that
-    /// area (`addTicketAndLoadWithRadius(PLAYER_SPAWN, spawnChunk, 3)`) and
-    /// `Ready.spawn` waits for its entities before placing the player, so
-    /// quarters of it still loading hold the placement back.
-    pub(super) fn spawn_area_missing(&self, feet: [f64; 3]) -> Vec<(i32, i32)> {
+    /// The 7x7 chunks around `feet`'s chunk while any of them is not there yet
+    /// (neither resident nor lit), else none: `PrepareSpawnTask.Preparing`
+    /// loads that area (`addTicketAndLoadWithRadius(PLAYER_SPAWN, spawnChunk,
+    /// 3)`) and `Ready.spawn` waits for its entities before placing the
+    /// player, so quarters of it still loading hold the placement back. The
+    /// whole area is asked for until its last chunk is in: one that is done
+    /// would unload again while the others generate.
+    pub(super) fn spawn_area_to_load(&self, feet: [f64; 3]) -> Vec<(i32, i32)> {
         let (cx, cz) = ((feet[0].floor() as i32) >> 4, (feet[2].floor() as i32) >> 4);
-        let mut missing = Vec::new();
-        for dz in -3..=3 {
-            for dx in -3..=3 {
-                let key = (cx + dx, cz + dz);
-                if !self.streaming.is_lit(key.0, key.1) && !self.world.chunks.contains_key(&key) {
-                    missing.push(key);
-                }
-            }
+        let area = (-3..=3).flat_map(|dz| (-3..=3).map(move |dx| (cx + dx, cz + dz)));
+        let missing = |key: (i32, i32)| {
+            !self.streaming.is_lit(key.0, key.1)
+                && !self.world.chunks.contains_key(&key)
+                && !self.regions.join_ready.contains(&key)
+        };
+        if area.clone().any(missing) {
+            area.collect()
+        } else {
+            Vec::new()
         }
-        missing
     }
     /// PlayerSpawnFinder.noCollisionNoLiquid: a player's box standing at the
     /// block's bottom centre touches no block or liquid.
@@ -647,13 +656,7 @@ mod preset_spawn_tests {
                 let scratch = tempfile::tempdir().unwrap();
                 game.world_root = scratch.path().into();
                 game.level.seed = -1;
-                let data = scratch.path().join("data/minecraft");
-                horizon_os::fs::create_dir_all(&data).unwrap();
-                horizon_client::save::write_dat(
-                    &data.join("world_gen_settings.dat"),
-                    Tag::compound([("data", settings("test:islands", -17))]),
-                )
-                .unwrap();
+                game.level.world_gen_settings = Some(settings("test:islands", -17));
                 assert_eq!(game.spawn_origin().unwrap(), ((-2, -1), 64));
                 assert_eq!(game.find_world_spawn().unwrap(), Some([217, 90, -47]));
                 assert_eq!(game.level.world_spawn_angle, [19.0, -12.0]);
@@ -774,14 +777,21 @@ mod server_spawn_tests {
                     }
                 }
             }
+            game.spawn_wait.clear();
             game.resume_pending_spawns();
             assert_eq!(game.pending_spawns.len(), 1, "the spawn area still loads");
+            // The 48 that are in stay asked for, or they would unload meanwhile.
+            let wait: std::collections::HashSet<_> = game.spawn_wait.iter().copied().collect();
+            for x in 59..=65 {
+                for z in 59..=65 {
+                    let chunk = (crate::game::Dim::Overworld, (x, z));
+                    assert!(wait.contains(&chunk), "({x}, {z}) may unload");
+                }
+            }
             let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
             assert!(!guest.placed, "the placement waits for the last corner");
-            game.streaming.insert_remote(
-                &mut game.world,
-                horizon_client::chunk::Chunk::empty(65, 65),
-            );
+            game.streaming
+                .insert_remote(&mut game.world, horizon_client::chunk::Chunk::empty(65, 65));
             game.resume_pending_spawns();
             assert!(game.pending_spawns.is_empty());
             let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
@@ -807,8 +817,7 @@ mod server_spawn_tests {
             game.lan_guest_joined(13, &[], [1000.5, 64.0, 1000.5]);
             assert_eq!(game.pending_spawns.len(), 1);
             assert!(
-                game
-                    .spawn_wait
+                game.spawn_wait
                     .iter()
                     .all(|(d, _)| *d == crate::game::Dim::Overworld)
                     && !game.spawn_wait.is_empty(),
@@ -816,8 +825,7 @@ mod server_spawn_tests {
             );
             game.enter_level(crate::game::Dim::Nether).unwrap();
             assert!(
-                game
-                    .spawn_wait
+                game.spawn_wait
                     .iter()
                     .all(|(d, _)| *d == crate::game::Dim::Overworld),
                 "the Overworld wait is kept for its own level, not drained here"
@@ -830,10 +838,8 @@ mod server_spawn_tests {
             );
             for x in 59..=65 {
                 for z in 59..=65 {
-                    game.streaming.insert_remote(
-                        &mut game.world,
-                        horizon_client::chunk::Chunk::empty(x, z),
-                    );
+                    game.streaming
+                        .insert_remote(&mut game.world, horizon_client::chunk::Chunk::empty(x, z));
                 }
             }
             game.resume_pending_spawns();
@@ -882,10 +888,8 @@ mod server_spawn_tests {
             assert_eq!(game.pending_spawns.len(), 1, "the last corner still loads");
             let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
             assert!(!guest.placed, "the placement waits for the last corner");
-            game.streaming.insert_remote(
-                &mut game.world,
-                horizon_client::chunk::Chunk::empty(65, 65),
-            );
+            game.streaming
+                .insert_remote(&mut game.world, horizon_client::chunk::Chunk::empty(65, 65));
             game.resume_pending_spawns();
             assert!(game.pending_spawns.is_empty());
             let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();

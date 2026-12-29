@@ -398,10 +398,7 @@ impl Game<'_> {
             Some(Click::SuggestCommand(command)) => {
                 if !self.dialog_open() && self.ui.chat_screen.is_some() {
                     let m = horizon_client::screen_draw::Measure(&self.gui.atlas.font);
-                    let c = horizon_client::chat::Commands {
-                        dispatcher: super::chat::chat_tree(&self.remote),
-                        registries: &self.ui.registries,
-                    };
+                    let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
                     if let Some(screen) = self.ui.chat_screen.as_mut() {
                         screen.suggest_command(&m, &c, &command);
                     }
@@ -1282,14 +1279,14 @@ fn draw_background(batch: &mut HudBatch, atlas: &horizon_client::hud::HudAtlas, 
 #[path = "dialogs/background_tests.rs"]
 mod background_tests;
 #[cfg(test)]
-#[path = "dialogs/pause_tests.rs"]
-mod pause_tests;
-#[cfg(test)]
 #[path = "dialogs/covered_screen_tests.rs"]
 mod covered_screen_tests;
 #[cfg(test)]
 #[path = "dialogs/hover_tests.rs"]
 mod hover_tests;
+#[cfg(test)]
+#[path = "dialogs/pause_tests.rs"]
+mod pause_tests;
 
 #[cfg(test)]
 #[path = "dialogs/quirk_tests.rs"]

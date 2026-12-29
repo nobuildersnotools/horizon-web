@@ -165,6 +165,9 @@ const GREEN: &[&str] = &[
     "block-facts-snapshot",
     // Each server's status in the multiplayer list.
     "horizon-ping",
+    // What release a server speaks, asked while its login connects, and kept for the next join.
+    "horizon-version-ping",
+    "horizon-version-save",
     UNNAMED,
     // Carries what the world's server says, in a helper of its own.
     "horizon-server-bridge",

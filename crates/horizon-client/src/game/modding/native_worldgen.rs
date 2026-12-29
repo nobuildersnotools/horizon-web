@@ -67,10 +67,8 @@ pub(in crate::game) fn publish_biome_keys(
     keys: Option<Arc<mod_api::__private::BiomeKeys>>,
 ) {
     if let Ok(resource) = WorkerResources::get(registry) {
-        *resource
-            .biome_keys
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = keys;
+        *horizon_os::sync::write(&resource.biome_keys).unwrap_or_else(PoisonError::into_inner) =
+            keys;
     }
 }
 

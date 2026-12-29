@@ -14,7 +14,6 @@
 //! - `GET /v1/live/history?range=24h|7d|30d|all&series=players|official`: that count, or the
 //!   official server's (its status ping), over time, written down once a minute (`history`:
 //!   totals only), cached a minute.
-//! - `/hub/…`: the hub's votes (`hub`) and bug reports (`intake`).
 //! - `POST /v1/report`: a bug or performance report from the game, opened as an issue (`intake`, `game_report`).
 //! - `GET /healthz`.
 //!
@@ -41,7 +40,6 @@ pub mod export;
 pub mod game_report;
 pub mod github;
 pub mod history;
-pub mod hub;
 pub mod intake;
 pub mod live;
 pub mod store;
@@ -85,23 +83,17 @@ pub struct Config {
     /// The official server, asked for its player count every minute (`history`'s `official`
     /// series); None asks nothing.
     pub official_server: Option<String>,
-    /// The hub's votes and reads of their counts an IP address may make an hour.
-    pub hub_per_hour: f64,
-    /// Bug reports an IP address may send an hour.
+    /// Reports an address may send per hour.
     pub hub_posts_per_hour: f64,
-    /// Bug reports taken a day, from everyone: each one opens a GitHub issue.
-    pub hub_reports_per_day: u32,
-    /// Reports from the game taken a day, from everyone (`POST /v1/report`): each one opens a GitHub
-    /// issue. Apart from the website's, so neither uses up the other's.
+    /// Reports from the game taken a day, from everyone (`POST /v1/report`).
     pub game_reports_per_day: u32,
-    /// Reports of each kind (the website's, the game's) one address may send a day, so one sender
-    /// can't use up `hub_reports_per_day` or `game_reports_per_day` for everyone.
+    /// Reports one address may send a day, so one sender can't use up the daily cap.
     pub reports_per_address_per_day: u32,
     /// Days reports are kept (opened as issues long before).
     pub hub_keep_days: u32,
     /// The bearer token the protected export (`export`) wants; unset, it answers 404.
     pub export_token: Option<String>,
-    /// Opens the website's bug reports as issues; unset, `POST /hub/report` answers 503.
+    /// Opens game reports as issues. Without a token, `POST /v1/report` answers 503.
     pub github_token: Option<String>,
     /// Where those issues go, `owner/name`.
     pub github_repo: String,
@@ -135,9 +127,7 @@ impl Default for Config {
             live_minute_days: 7,
             live_hour_days: 90,
             official_server: Some(horizon_telemetry::server_status::OFFICIAL_STATUS_ADDRESS.into()),
-            hub_per_hour: 600.0,
             hub_posts_per_hour: 20.0,
-            hub_reports_per_day: 30,
             game_reports_per_day: 20,
             reports_per_address_per_day: 3,
             hub_keep_days: 90,
@@ -155,8 +145,8 @@ impl Config {
     /// The defaults, with `HORIZON_TELEMETRY_RETENTION_DAYS`, `…_MIN_INSTALL_DAYS`,
     /// `…_REQUESTS_PER_HOUR`, `…_ITEMS_PER_DAY`, `…_TRUST_PROXY` (1), `…_ALLOW_ORIGIN`,
     /// `…_LIVE_PER_HOUR`, `…_LIVE_WINDOW_SECONDS`, `…_LIVE_MAX_SESSIONS`, `…_LIVE_MINUTE_DAYS`,
-    /// `…_LIVE_HOUR_DAYS`, `…_OFFICIAL_SERVER` (`off` for none), `…_HUB_PER_HOUR`,
-    /// `…_HUB_POSTS_PER_HOUR`, `…_HUB_REPORTS_PER_DAY`, `…_GAME_REPORTS_PER_DAY`,
+    /// `…_LIVE_HOUR_DAYS`, `…_OFFICIAL_SERVER` (`off` for none),
+    /// `…_HUB_POSTS_PER_HOUR`, `…_GAME_REPORTS_PER_DAY`,
     /// `…_REPORTS_PER_ADDRESS_PER_DAY`, `…_HUB_KEEP_DAYS`, `…_GITHUB_TOKEN`,
     /// `…_GITHUB_REPO`, `…_READS_PER_HOUR`, `…_AGGREGATE_BUILDS_PER_HOUR` and `…_AGGREGATE_DAYS`, plus `TELEMETRY_EXPORT_TOKEN` (or `HORIZON_TELEMETRY_EXPORT_TOKEN`) for the
     /// protected export. An empty token counts as unset.
@@ -204,15 +194,9 @@ impl Config {
                 Some(address) => Some(address.to_owned()),
                 None => d.official_server,
             },
-            hub_per_hour: var("HUB_PER_HOUR")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(d.hub_per_hour),
             hub_posts_per_hour: var("HUB_POSTS_PER_HOUR")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(d.hub_posts_per_hour),
-            hub_reports_per_day: var("HUB_REPORTS_PER_DAY")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(d.hub_reports_per_day),
             game_reports_per_day: var("GAME_REPORTS_PER_DAY")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(d.game_reports_per_day),
@@ -238,6 +222,34 @@ impl Config {
             aggregate_days: var("AGGREGATE_DAYS").and_then(|v| parse_days(&v)),
         }
     }
+}
+
+/// The address to listen on, from `HOST` and `PORT` as `get` gives them (`main.rs` gives the environment,
+/// the tests a table). Unset or empty, `HOST` is `0.0.0.0` and `PORT` is 8080; a value that does not parse
+/// is an error naming it, not the default kept without a word: `HOST=localhost` would listen on every
+/// interface, where a client that reaches the port directly writes the header that
+/// `HORIZON_TELEMETRY_TRUST_PROXY` counts.
+pub fn listen_address(get: impl Fn(&str) -> Option<String>) -> Result<SocketAddr, String> {
+    fn var<T: std::str::FromStr>(
+        text: Option<String>,
+        name: &str,
+        expected: &str,
+    ) -> Result<Option<T>, String> {
+        let text = text.unwrap_or_default();
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        text.parse()
+            .map(Some)
+            .map_err(|_| format!("{name} is {text:?}: use {expected}"))
+    }
+    let host = var(get("HOST"), "HOST", "an IP address, such as 127.0.0.1")?;
+    let port = var(get("PORT"), "PORT", "a port from 0 to 65535")?;
+    Ok(SocketAddr::new(
+        host.unwrap_or(IpAddr::from([0, 0, 0, 0])),
+        port.unwrap_or(8080),
+    ))
 }
 
 /// A header name as `HORIZON_TELEMETRY_CLIENT_IP_HEADER` gives it, lowercase; None when empty or not
@@ -313,17 +325,13 @@ pub struct App {
     summary_cache: Mutex<Option<(Instant, String)>>,
     /// Today, in days since 1970 (a test moves it).
     today: Box<dyn Fn() -> u32 + Send + Sync>,
-    /// The key the hub's buckets hash addresses with, drawn at start and never stored.
-    hub_key: RandomState,
-    /// The hub's votes and vote counts, per hashed address.
-    hub_buckets: Mutex<hub::HashedBuckets>,
-    /// The hub's bug reports, per hashed address.
-    hub_post_buckets: Mutex<hub::HashedBuckets>,
-    /// Reports queued today, per kind and hashed address (its own day, rolled).
+    /// Key for hashing report senders' addresses, drawn at start and never stored.
+    report_key: RandomState,
+    /// Hourly report limits per hashed address.
+    report_buckets: Mutex<Bucketed<u64>>,
+    /// Reports queued today per hashed address.
     reports_sent: Mutex<intake::ReportsSent>,
-    /// `GET /hub/votes`'s answer and when it was made.
-    votes_cache: Mutex<Option<(Instant, String)>>,
-    /// Opens bug reports as GitHub issues; None without a token.
+    /// Opens game reports as GitHub issues. None without a token.
     filer: Option<Arc<Filer>>,
 }
 
@@ -352,7 +360,7 @@ impl App {
         Self::with_filer(store, config, today, filer)
     }
 
-    /// [`Self::with_clock`] with the hub's bug reports opened by `filer` (tests give their own).
+    /// [`Self::with_clock`] with game reports opened by `filer` (tests give their own).
     pub fn with_filer(
         store: Store,
         config: Config,
@@ -374,11 +382,9 @@ impl App {
             cache: Mutex::default(),
             summary_cache: Mutex::default(),
             today,
-            hub_key: RandomState::new(),
-            hub_buckets: Mutex::default(),
-            hub_post_buckets: Mutex::default(),
+            report_key: RandomState::new(),
+            report_buckets: Mutex::default(),
             reports_sent: Mutex::default(),
-            votes_cache: Mutex::default(),
             filer,
         })
     }
@@ -518,19 +524,16 @@ impl App {
     }
 
     /// Daily upkeep: totals rebuilt, expired rows removed, idle rate-limit entries and live
-    /// sessions forgotten, the hub's old reports removed. Reports still waiting for
+    /// sessions forgotten, old reports removed. Reports still waiting for
     /// their issue are [`Self::file_pending`]'s.
     pub fn maintain(&self) -> rusqlite::Result<usize> {
         let oldest = (self.today)().saturating_sub(self.config.retention_days);
         let removed = self.store().expire(oldest)?;
         self.expire_intake()?;
-        self.forget_hub_buckets();
         self.forget_reports_sent();
+        forget_idle(&self.report_buckets);
         for buckets in [&self.buckets, &self.live_buckets, &self.read_buckets] {
-            buckets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3600));
+            forget_idle(buckets);
         }
         self.live().forget_expired(Instant::now());
         self.store().prune_live(
@@ -543,6 +546,13 @@ impl App {
         }
         Ok(removed)
     }
+}
+
+fn forget_idle<K>(buckets: &Mutex<Bucketed<K>>) {
+    buckets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3600));
 }
 
 /// Most addresses one rate-limit map holds (a few tens of bytes each: about 15 MB at the cap).
@@ -997,9 +1007,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/benchmarks/summary", get(benchmarks))
         .route("/v1/export/benchmarks", get(export::benchmarks))
         .route("/v1/export/hardware", get(export::hardware))
-        .route("/hub/vote", post(hub::vote).options(hub::preflight))
-        .route("/hub/votes", get(hub::votes))
-        .route("/hub/report", post(intake::report).options(hub::preflight))
         .route("/v1/report", post(intake::game))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(app)
@@ -1007,6 +1014,55 @@ pub fn router(app: Arc<App>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    /// A `HOST` or `PORT` that is set and does not parse is an error naming it and the value, not the
+    /// default: `HOST=localhost` listened on every interface.
+    #[test]
+    fn a_listen_address_that_does_not_parse_is_refused() {
+        for (name, value) in [
+            ("HOST", "localhost"),
+            ("HOST", "127.0.0.1:8182"),
+            ("HOST", "127.0.0.l"),
+            ("PORT", "http"),
+            ("PORT", "65536"),
+            ("PORT", "-1"),
+        ] {
+            let error =
+                super::listen_address(|n| (n == name).then(|| value.to_string())).unwrap_err();
+            assert!(
+                error.starts_with(&format!("{name} is ")) && error.contains(value),
+                "{error}"
+            );
+        }
+        // Values that parse apply, spaces around them are ignored, and an unset or empty one keeps
+        // its default.
+        let from = |vars: &'static [(&str, &str)]| {
+            super::listen_address(move |n| {
+                vars.iter()
+                    .find(|(k, _)| *k == n)
+                    .map(|(_, v)| v.to_string())
+            })
+            .unwrap()
+        };
+        let address = |ip: [u8; 4], port| std::net::SocketAddr::from((ip, port));
+        assert_eq!(from(&[]), address([0, 0, 0, 0], 8080));
+        assert_eq!(
+            from(&[("HOST", "127.0.0.1"), ("PORT", "8182")]),
+            address([127, 0, 0, 1], 8182)
+        );
+        assert_eq!(
+            from(&[("HOST", " 10.0.0.7 "), ("PORT", "")]),
+            address([10, 0, 0, 7], 8080)
+        );
+        assert_eq!(
+            from(&[("HOST", "  "), ("PORT", " 9000 ")]),
+            address([0, 0, 0, 0], 9000)
+        );
+        assert_eq!(
+            from(&[("HOST", "::1")]),
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8080))
+        );
+    }
+
     #[test]
     fn a_full_bucket_map_stops_growing() {
         let buckets = Mutex::new(Bucketed::default());

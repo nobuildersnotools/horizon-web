@@ -271,9 +271,8 @@ fn vanilla_layers(types: &HashMap<String, Arc<MobType>>) -> HashMap<&str, (&Arc<
 
 /// Replaces the species whose models carry `blocks.<n>` rules, as the packs change.
 fn set_rule_species(species: Vec<String>) {
-    *RULE_SPECIES
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(species.into_iter().collect());
+    *horizon_os::sync::write(&RULE_SPECIES).unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(species.into_iter().collect());
 }
 
 /// One `optifine/cem/<name>.properties` random-model rule: `models.<n>` selects the model
@@ -458,6 +457,9 @@ pub fn rule_index(rules: &[Rule], m: &Mob) -> f32 {
 /// The CEM model names with a layer key of their own; any other name `n` is `n#main`.
 const LAYERS: &[(&str, &str)] = &[
     ("sheep_wool", "sheep#wool"),
+    ("player_cape", "player#cape"),
+    ("elytra", "elytra#main"),
+    ("elytra_baby", "elytra_baby#main"),
     ("creeper_charge", "creeper#armor"),
     ("slime_outer", "slime#outer"),
     ("drowned_outer", "drowned#outer"),
@@ -601,14 +603,9 @@ const HORSE_MODELS: &[&str] = &[
     "zombie_horse_saddle",
 ];
 
-/// The vanilla part an OptiFine part name of model `model` means. Names OptiFine kept from
-/// the game's own code map to themselves.
-fn vanilla_part(model: &str, part: &str) -> String {
-    // OptiFine numbers from 1, the game from 0.
-    let n = |prefix: &str| -> Option<usize> {
-        part.strip_prefix(prefix)?.parse().ok().filter(|i| *i >= 1)
-    };
-    let quadruped = matches!(
+/// The models whose legs OptiFine calls `leg1` to `leg4`.
+fn is_quadruped(model: &str) -> bool {
+    matches!(
         model,
         "cow"
             | "cold_cow"
@@ -637,7 +634,17 @@ fn vanilla_part(model: &str, part: &str) -> String {
             | "creeper"
             | "creeper_charge"
             | "axolotl"
-    );
+    )
+}
+
+/// The vanilla part an OptiFine part name of model `model` means. Names OptiFine kept from
+/// the game's own code map to themselves.
+fn vanilla_part(model: &str, part: &str) -> String {
+    // OptiFine numbers from 1, the game from 0.
+    let n = |prefix: &str| -> Option<usize> {
+        part.strip_prefix(prefix)?.parse().ok().filter(|i| *i >= 1)
+    };
+    let quadruped = is_quadruped(model);
     const LEGS: [&str; 4] = [
         "right_hind_leg",
         "left_hind_leg",
@@ -851,7 +858,18 @@ impl CemLayer {
         }
         let names = super::cem_anim::Names {
             model: &out,
-            vanilla: &|p| vanilla_part(&model, p),
+            // A quadruped's legs are `leg1` to `leg4`, so a pack's own bone named like
+            // another model's leg is what an animation means by that name, as in Fresh
+            // Animations' ravager and axolotl. As an entry's target it still names the leg.
+            vanilla: &|p| {
+                let own_leg =
+                    is_quadruped(&model) && p.ends_with("_leg") && ids.values().any(|id| id == p);
+                if own_leg {
+                    p.to_owned()
+                } else {
+                    vanilla_part(&model, p)
+                }
+            },
             ids: &ids,
         };
         let animation = super::cem_anim::compile_animation(name, &names, &entries, rules);

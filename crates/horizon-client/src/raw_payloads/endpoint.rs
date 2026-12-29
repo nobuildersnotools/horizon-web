@@ -157,8 +157,7 @@ impl Endpoint {
                 if configuring.load(Ordering::Acquire) != (epoch.phase == Phase::Configuration) {
                     return Err(PayloadSendError::WrongProtocol(id.clone()));
                 }
-                let writer = writer
-                    .lock()
+                let writer = horizon_os::sync::lock(writer)
                     .unwrap()
                     .as_ref()
                     .cloned()
@@ -262,6 +261,7 @@ impl Endpoint {
                 let _ = events.send(Event::Disconnected {
                     reason: reason.plain(),
                     key: None,
+                    component: None,
                     from_server: false,
                     exception: None,
                 });

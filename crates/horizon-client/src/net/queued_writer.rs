@@ -287,9 +287,7 @@ impl QueuedWriter {
         self.retired.store(true, Ordering::Release);
         sender.take();
         drop(sender);
-        let worker = self
-            .worker
-            .lock()
+        let worker = horizon_os::sync::lock(&self.worker)
             .unwrap()
             .take()
             .ok_or_else(|| Error::new("writer already taken"))?;

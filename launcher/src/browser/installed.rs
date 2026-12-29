@@ -59,6 +59,42 @@ pub struct Entry {
     pub pinned_deps: std::collections::BTreeMap<String, String>,
 }
 
+impl Entry {
+    /// Its page on its source's own site: `/mod/<slug>` on Modrinth, `/<id>` under Horizon's mods
+    /// and `/minecraft/mc-mods/<slug>` on CurseForge, or another kind's folder there. None where
+    /// the saved address is anything else: the system opens it, and this file can be edited.
+    pub fn listing(&self) -> Option<&str> {
+        let (site, folders): (_, &[&str]) = match self.source {
+            SourceId::Modrinth => (
+                super::modrinth::SITE,
+                &["mod", "modpack", "resourcepack", "shader", "datapack"],
+            ),
+            SourceId::Horizon => (super::horizon::SITE, &[]),
+            SourceId::CurseForge => (
+                super::curseforge::SITE,
+                &[
+                    "minecraft/mc-mods",
+                    "minecraft/modpacks",
+                    "minecraft/texture-packs",
+                    "minecraft/shaders",
+                    "minecraft/data-packs",
+                ],
+            ),
+        };
+        let path = self.page.strip_prefix(site)?.strip_prefix('/')?;
+        let name = if folders.is_empty() {
+            path
+        } else {
+            let (folder, name) = path.rsplit_once('/')?;
+            folders.contains(&folder).then_some(name)?
+        };
+        // The characters a slug can have on these sites; no `/`, `?`, `#` or `%`.
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_.!@$()+,".contains(c);
+        (name.contains(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(plain))
+            .then_some(self.page.as_str())
+    }
+}
+
 /// Whether `file` names something inside one of the folders the browser installs into, made of
 /// plain names only (no root, drive or `..`), so `home.join(file)` stays in the game folder. The
 /// list is a file in that folder, which a modpack could have put there: an entry naming any other
@@ -108,6 +144,15 @@ fn readable_entries<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Entry>
             kept
         })
         .collect())
+}
+
+/// A private run may read the selected build but must not repair the player's install.
+pub(crate) fn require_settled(home: &Path) -> Result<(), String> {
+    match home.join(transaction::PENDING).symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+        Ok(_) => Err(serde_json::json!({"kind":"state","error":"mod_install_pending"}).to_string()),
+    }
 }
 
 /// Launch and instance copy must never consume a half-published install.
@@ -466,12 +511,26 @@ pub fn update(
     home: &Path,
     progress: &dyn Fn(&str, f32),
 ) -> Result<Vec<Entry>, String> {
+    let refusal = &|old: &Entry, number: &str| Some(super::horizon::only_older(old, number));
+    install_forward(source, project, true, home, refusal, progress)
+}
+
+/// [`install`], but where it would put an older version of a registry mod in place of the
+/// installed one, it stops with what `refusal` says.
+pub fn install_forward(
+    source: &dyn Source,
+    project: &Project,
+    everything: bool,
+    home: &Path,
+    refusal: super::horizon::Refusal<'_>,
+    progress: &dyn Fn(&str, f32),
+) -> Result<Vec<Entry>, String> {
     if project.source == SourceId::Horizon && project.kind == Kind::Mod {
         let _game = crate::game_shader_api::for_home(home);
         let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
-        return super::horizon::update(project, home, progress);
+        return super::horizon::install_forward(project, home, refusal, progress);
     }
-    install(source, project, true, home, progress)
+    install(source, project, everything, home, progress)
 }
 
 /// Downloads each step's file into `home`, in the folder `folder` names for its kind, and lists
@@ -584,6 +643,11 @@ pub(super) fn put(
 /// Removes what the browser installed for `name` (a project id or slug): its file and its entry.
 pub fn remove(home: &Path, name: &str) -> Result<Entry, String> {
     remove_matching(home, |e| e.project == name || e.slug == name, name)
+}
+
+/// [`remove`] for the entry whose file is exactly `file`, never another that shares a name.
+pub fn remove_file(home: &Path, file: &str) -> Result<Entry, String> {
+    remove_matching(home, |e| e.file == file, file)
 }
 
 /// Removes the entry `source` owns for `project`: never another source's entry that happens

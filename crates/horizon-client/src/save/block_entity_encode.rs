@@ -12,6 +12,11 @@ pub fn encode(p: (i32, i32, i32), e: &crate::containers::BlockEntity, block: &st
         map.insert("id".into(), string(m.id()));
         if m.items.iter().any(Option::is_some) {
             map.insert("Items".into(), encode_items(&m.items));
+        } else if super::randomizable_container(e, block) {
+            // ContainerHelper.saveAllItems writes [] even before the slots are allocated.
+            // A non-inventory Items field belongs to the mod. Pending loot is overlaid later.
+            map.entry("Items".into())
+                .or_insert_with(|| Tag::List(Vec::new()));
         }
         if let Some(shapes) = m.shapes() {
             map.insert(
@@ -46,7 +51,7 @@ pub fn encode(p: (i32, i32, i32), e: &crate::containers::BlockEntity, block: &st
             // ShulkerBoxBlockEntity.saveAdditional: `saveAllItems(.., false)`
             // writes no list for an empty box; other containers always do.
             let empty = matches!(&list, Tag::List(l) if l.is_empty());
-            if !(empty && block.ends_with("shulker_box")) {
+            if !(empty && crate::containers::is_shulker_box_block(block)) {
                 map.insert("Items".into(), list);
             }
         }
@@ -83,6 +88,9 @@ pub fn encode(p: (i32, i32, i32), e: &crate::containers::BlockEntity, block: &st
             }
             if j.song_clock_present {
                 map.insert("ticks_since_song_started".into(), Tag::Long(j.ticks));
+            }
+            if let Some(position) = j.playlist_slot {
+                map.insert("playlist_position".into(), Tag::Int(position));
             }
         }
         BlockEntity::Beacon(b) => {

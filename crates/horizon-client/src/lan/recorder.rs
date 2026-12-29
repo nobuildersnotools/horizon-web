@@ -20,7 +20,7 @@ use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::motion::PlayerMotion;
 use crate::sprint::Keys;
 use horizon_anticheat::RecorderConfig;
-use horizon_core::geometry::Aabb;
+use horizon_core::geometry::{Aabb, Vec3};
 use horizon_os::time::{Duration, Instant, SystemTime};
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -371,8 +371,7 @@ impl Ring {
     /// region). An open window always goes on.
     fn may_open(&self, incidents: &Mutex<Incidents>) -> bool {
         self.open.is_some()
-            || incidents
-                .lock()
+            || horizon_os::sync::lock(incidents)
                 .unwrap_or_else(PoisonError::into_inner)
                 .admit(self.uuid)
     }
@@ -859,10 +858,11 @@ pub fn play_turn(
     dim: &str,
     inputs: Turn,
     tick: u64,
+    mod_boxes: &[Aabb],
     run: impl FnMut(&mut PlayerMotion, Keys, bool) -> crate::Result<()>,
 ) -> Option<Over> {
     match recorder {
-        Some(recorder) if !recorder.broken => recorder.turn(g, dim, inputs, tick, run),
+        Some(recorder) if !recorder.broken => recorder.turn(g, dim, inputs, tick, mod_boxes, run),
         _ => {
             let (Some(record), Some(server)) = (g.record.as_deref_mut(), g.motion.as_deref())
             else {
@@ -973,6 +973,7 @@ impl Recorder {
         dim: &str,
         inputs: Turn,
         tick: u64,
+        mod_boxes: &[Aabb],
         mut run: impl FnMut(&mut PlayerMotion, Keys, bool) -> crate::Result<()>,
     ) -> Option<Over> {
         let (Some(record), Some(server)) = (g.record.as_deref_mut(), g.motion.as_deref()) else {
@@ -1006,8 +1007,13 @@ impl Recorder {
         ways.clear();
         reads.clear();
         supports.clear();
+        let mut mod_area: Option<Aabb> = None;
         let traced = |body: &mut PlayerMotion, keys, sprinting| {
             let from = body.position;
+            if !mod_boxes.is_empty() {
+                let bounds = body.bounds();
+                mod_area = Some(mod_area.map_or(bounds, |a| a.union_bounds(bounds)));
+            }
             // A support the body still has from where it was (a teleport, a respawn): a client
             // whose support's chunk isn't loaded falls at a tenth a tick, so the window has it.
             if let Some(s) = body.ground.supporting_block {
@@ -1021,6 +1027,9 @@ impl Recorder {
             }
             body.collision_reads = Some(std::mem::take(&mut reads));
             let ran = run(body, keys, sprinting);
+            if let Some(area) = &mut mod_area {
+                *area = area.union_bounds(body.bounds());
+            }
             reads = body.collision_reads.take().unwrap_or_default();
             ways.push(([from, body.position].map(|p| [p.x, p.y, p.z]), reads.len()));
             ran
@@ -1031,12 +1040,27 @@ impl Recorder {
         }
         let (ops, sync) = sync;
         let after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Keep the movement sweeps and the corner columns plus their adjacent cells,
+            // not every mod box in the level. This covers all guesses, not just the winner.
+            let mod_boxes = mod_area.map_or_else(Vec::new, |area| {
+                let reach = reads
+                    .iter()
+                    .copied()
+                    .fold(area, Aabb::union_bounds)
+                    .inflate(Vec3::new(2.0, 2.0, 2.0));
+                mod_boxes
+                    .iter()
+                    .copied()
+                    .filter(|b| b.intersects(reach))
+                    .collect()
+            });
             let step = Step {
                 seq: self.seq,
                 tick,
                 ops,
                 turn: inputs,
                 sync,
+                mod_boxes,
                 server: turned.fresh.then(|| {
                     let mut w = window::codec::W::default();
                     window::codec::put_body(&mut w, server);
@@ -1731,8 +1755,7 @@ impl Recorder {
         }
         if tick.abs_diff(self.pruned) >= TICKS {
             self.lost.retain(|_, at| *at >= oldest);
-            self.incidents
-                .lock()
+            horizon_os::sync::lock(&self.incidents)
                 .unwrap_or_else(PoisonError::into_inner)
                 .sweep();
             self.pruned = tick;
@@ -2083,6 +2106,7 @@ impl Recorder {
         }
         Some(Window {
             legacy_status: false,
+            legacy_launch: false,
             commit: option_env!("HORIZON_COMMIT").unwrap_or("").to_owned(),
             dimension: level.dim.to_owned(),
             config: self.settings.clone(),

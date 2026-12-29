@@ -39,6 +39,7 @@
 use horizon_protocol::{
     PROTOCOL_VERSION,
     buf::{Reader, Writer},
+    chunk_batch::ChunkBatchSizeCalculator,
     connection::{ConnWriter, Connection, Counters},
     crypto::{OPTION_COMPRESSION, offline_uuid},
     entity_data, ids,
@@ -52,6 +53,7 @@ use horizon_protocol::{
 };
 use serde_json::json;
 mod build;
+mod chunks;
 mod far;
 mod pulls;
 mod survive;
@@ -59,7 +61,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc, LazyLock, Mutex, OnceLock,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -69,7 +71,7 @@ use std::{
 const HELP: &str = "\
 horizon-bots: load-test bots for a Minecraft Java Edition 26.4.1 server (offline mode, creative)
 
-  --server HOST:PORT     default 127.0.0.1:25565
+  --server HOST:PORT     default 127.0.0.1:25565; an IPv6 host in brackets, [::1]:25565
   --bots N               default 10
   --behaviour B          idle, hotbar, walk, explore, fight, build or mixed (60 % walk, 20 % explore, 20 % idle);
                          default mixed.
@@ -110,6 +112,13 @@ horizon-bots: load-test bots for a Minecraft Java Edition 26.4.1 server (offline
   --attack-rounds N      stop after N rounds of attacks (each hits every target seen so far once);
                          default no limit
   --no-swing             attack without swinging (a kill aura hiding its swing, for the anticheat's tests)
+  --clicks N             swing at the air N times a second, as steadily as whole client ticks allow
+                         (an autoclicker, for the anticheat's tests); default 0, never
+  --click-jitter F       spread the time between two of those clicks by F of it, as a hand does
+                         (0.15: 15 %); default 0
+  --reconnect            join again when the connection is lost (a server restart), until the run ends; prints a
+                         JSON line when a bot is back in play (\"ready\": it holds every chunk round it) and when it
+                         stops being so (\"lost\"), each with the wall-clock time (unix_ms)
   --stdin-stop           end the run, with its report, when a line `stop` arrives on standard input (a bench that
                          starts its measure window once the bots hold their chunks)
   --no-respawn           stay dead: no respawn request at SetHealth 0 (a player left on the death screen)
@@ -136,7 +145,10 @@ horizon-bots: load-test bots for a Minecraft Java Edition 26.4.1 server (offline
   --name PREFIX          bot names: PREFIX0, PREFIX1...; default Bot
   --first-index N        number the bots from N (PREFIXN, PREFIXN+1...); default 0: a second run of bots
                          beside the first, with names of their own
-  --brand B              the client brand sent in configuration (minecraft:brand); default none
+  --chunk-cache DIR      with --brand horizon, keep the chunks a Horizon server sends in DIR, one folder
+                         per bot, and take its references for them on a later run
+  --brand B              the client brand sent in configuration (minecraft:brand); default none. horizon
+                         also paces chunk batches as the game does, not by their download time as vanilla
   --far D                ask the server for far terrain out to D chunks, 1024 at most (horizon:lod, needs
                          --brand horizon and a server with horizon-lod-distance), as a Horizon client with
                          LOD Distance D does: one pass of its plan, nearest first; the report gives each
@@ -242,6 +254,9 @@ struct Options {
     attack_after: f64,
     attack_rounds: u32,
     no_swing: bool,
+    /// --clicks and --click-jitter.
+    clicks: f64,
+    click_jitter: f64,
     /// --crits: fight bots alternate jumped critical hits and sweeps at a sword's cooldown.
     crits: bool,
     flood: usize,
@@ -255,6 +270,8 @@ struct Options {
     no_respawn: bool,
     /// --stdin-stop: a line `stop` on standard input ends the run.
     stdin_stop: bool,
+    /// --reconnect: join again after the connection is lost, and say when each bot is in play.
+    reconnect: bool,
     /// --run: (tick after joining, command) every bot types.
     run: Vec<(u64, String)>,
     height: f64,
@@ -270,6 +287,8 @@ struct Options {
     first_index: usize,
     /// The `minecraft:brand` to send, if any.
     brand: Option<String>,
+    /// --chunk-cache: where each bot keeps its chunks.
+    chunk_cache: Option<PathBuf>,
     report: Option<String>,
     /// --capture: where the first bot's play packets go.
     capture: Option<String>,
@@ -285,7 +304,28 @@ struct Options {
     far_dump: Option<String>,
 }
 
-fn options() -> Result<Options, String> {
+/// `--server`'s host and port: `HOST`, `HOST:PORT`, `[IPV6]:PORT` or an IPv6 address alone. `::1:25565`
+/// is no IPv6 address, so its last part is a port; `::1:2555` is one, so a port needs `[::1]:2555`.
+fn server_address(text: &str) -> Option<(String, u16)> {
+    if !text.starts_with('[')
+        && text.parse::<std::net::Ipv6Addr>().is_err()
+        && let Some((host, port)) = text.rsplit_once(':')
+    {
+        return Some((host.to_owned(), port.parse().ok()?));
+    }
+    horizon_protocol::server_status::split_address(text)
+}
+
+/// The address as `--server` takes it.
+fn address_text(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut o = Options {
         host: "127.0.0.1".into(),
         port: 25565,
@@ -304,6 +344,8 @@ fn options() -> Result<Options, String> {
         attack_after: 5.0,
         attack_rounds: u32::MAX,
         no_swing: false,
+        clicks: 0.0,
+        click_jitter: 0.0,
         crits: false,
         flood: 100,
         chat_every: 0,
@@ -312,6 +354,7 @@ fn options() -> Result<Options, String> {
         no_loaded: false,
         no_respawn: false,
         stdin_stop: false,
+        reconnect: false,
         run: Vec::new(),
         height: 24.0,
         ground: false,
@@ -324,6 +367,7 @@ fn options() -> Result<Options, String> {
         capture: None,
         sealed_capture: None,
         brand: None,
+        chunk_cache: None,
         timer: 1.0,
         far: 0,
         far_after: 3.0,
@@ -332,7 +376,6 @@ fn options() -> Result<Options, String> {
         far_follow: false,
         far_dump: None,
     };
-    let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
             print!("{HELP}");
@@ -352,6 +395,10 @@ fn options() -> Result<Options, String> {
         }
         if arg == "--stdin-stop" {
             o.stdin_stop = true;
+            continue;
+        }
+        if arg == "--reconnect" {
+            o.reconnect = true;
             continue;
         }
         if arg == "--no-respawn" {
@@ -378,9 +425,7 @@ fn options() -> Result<Options, String> {
         let number = |what: &str| format!("{arg} needs {what}, not {value:?}");
         match arg.as_str() {
             "--server" => {
-                let (host, port) = value.rsplit_once(':').unwrap_or((&value, "25565"));
-                o.host = host.into();
-                o.port = port.parse().map_err(|_| number("a port"))?;
+                (o.host, o.port) = server_address(&value).ok_or_else(|| number("HOST:PORT"))?;
             }
             "--bots" => o.bots = value.parse().map_err(|_| number("a number"))?,
             "--behaviour" => o.behaviour = value,
@@ -399,12 +444,25 @@ fn options() -> Result<Options, String> {
                 }
                 o.survive_at = Some([x, y, z]);
             }
-            "--join-every" => o.join_every = value.parse().map_err(|_| number("seconds"))?,
-            "--seconds" => o.seconds = value.parse().map_err(|_| number("seconds"))?,
+            "--join-every" => {
+                o.join_every = value.parse().map_err(|_| number("seconds"))?;
+                if Duration::try_from_secs_f64(o.join_every).is_err() {
+                    return Err(number("0 or more finite seconds"));
+                }
+            }
+            "--seconds" => {
+                o.seconds = value.parse().map_err(|_| number("seconds"))?;
+                if o.seconds > MAX_SECONDS {
+                    return Err(number(&format!("at most {MAX_SECONDS} seconds")));
+                }
+            }
             "--view-distance" => o.view_distance = value.parse().map_err(|_| number("2 to 32"))?,
             "--seed" => o.seed = value.parse().map_err(|_| number("a number"))?,
             "--explore-speed" => {
                 o.explore_speed = value.parse().map_err(|_| number("blocks a second"))?;
+                if !o.explore_speed.is_finite() || o.explore_speed <= 0.0 {
+                    return Err(number("positive finite blocks a second"));
+                }
             }
             "--explore-distance" => {
                 o.explore_distance = value.parse().map_err(|_| number("positive blocks"))?;
@@ -443,11 +501,14 @@ fn options() -> Result<Options, String> {
             "--attack" => o.attack = Some(value),
             "--attack-after" => o.attack_after = value.parse().map_err(|_| number("seconds"))?,
             "--attack-rounds" => o.attack_rounds = value.parse().map_err(|_| number("a number"))?,
+            "--clicks" => o.clicks = value.parse().map_err(|_| number("clicks a second"))?,
+            "--click-jitter" => o.click_jitter = value.parse().map_err(|_| number("a share"))?,
             "--name" => o.name = value,
             "--report" => o.report = Some(value),
             "--capture" => o.capture = Some(value),
             "--sealed-capture" => o.sealed_capture = Some(value.into()),
             "--brand" => o.brand = Some(value),
+            "--chunk-cache" => o.chunk_cache = Some(value.into()),
             "--far" => {
                 o.far = value.parse().map_err(|_| number("chunks"))?;
                 // A server offers at most this far (`lod_net::MAX_DISTANCE`), and the plan's
@@ -565,6 +626,11 @@ fn options() -> Result<Options, String> {
     if o.sealed_capture.is_some() && (o.capture.is_some() || o.host != "127.0.0.1" || o.no_read) {
         return Err("--sealed-capture requires a reading loopback bot without --capture".into());
     }
+    if o.reconnect && (o.capture.is_some() || o.sealed_capture.is_some()) {
+        return Err(
+            "--reconnect can't record a capture: each connection would overwrite it".into(),
+        );
+    }
     Ok(o)
 }
 
@@ -580,6 +646,10 @@ struct Bot {
     resent: AtomicU64,
     /// Different chunks received over the run.
     unique: AtomicU64,
+    /// Which those are, across every connection.
+    seen: Mutex<HashSet<(i32, i32)>>,
+    /// --reconnect: the last event said was `ready`.
+    said_ready: AtomicBool,
     forgotten: AtomicU64,
     /// Teleports after the spawn one that land near the bot or its anchor: the server refused a move.
     pulled_back: AtomicU64,
@@ -601,8 +671,8 @@ struct Bot {
     sent: Mutex<Option<[f64; 3]>>,
     error: Mutex<Option<String>>,
     joined_after_ms: AtomicU64,
-    /// The connection's byte counters (wire bytes, after compression and encryption), set once it is open.
-    counters: OnceLock<Arc<Counters>>,
+    /// Each connection's byte counters (wire bytes, after compression and encryption).
+    counters: Mutex<Vec<Arc<Counters>>>,
     /// The bot stopped reading (--no-read).
     deaf: AtomicBool,
     /// A proxy sent the connection back to configuration: the bot sends nothing of the play state until it is over.
@@ -616,6 +686,8 @@ struct Bot {
     /// The bot holds every chunk round the cache centre out to the view distance less one (checked once a
     /// second): its view has loaded. The report's `ready` counts these.
     ready: AtomicBool,
+    /// A proxy logged the bot in again: it says it is loaded once the server places it.
+    relogged: AtomicBool,
     /// --no-respawn: the bot stays dead.
     no_respawn: AtomicBool,
     /// Respawn requests sent (SetHealth reached 0).
@@ -623,11 +695,28 @@ struct Bot {
     survival: Option<Mutex<survive::State>>,
     /// --far: the far terrain it asks for.
     far: far::Far,
+    /// --chunk-cache: the chunks it keeps.
+    chunk_cache: Option<chunks::Cache>,
+    /// Chunks a reference stood for.
+    referenced: AtomicU64,
     /// What a build bot did, and what the server told it of it.
     build: build::Seen,
 }
 
 impl Bot {
+    /// Forgets what the last connection told, as a client does at a new login.
+    fn forget_level(&self) {
+        if let Some(cache) = &self.chunk_cache {
+            cache.reset();
+        }
+        *lock(&self.cache_center) = None;
+        lock(&self.held).clear();
+        *lock(&self.teleport) = None;
+        *lock(&self.moved) = None;
+        *lock(&self.entities) = Default::default();
+        self.ready.store(false, Ordering::Relaxed);
+    }
+
     fn view_loaded(&self, here: (i32, i32), reach: i32) -> bool {
         let (x, z) = lock(&self.cache_center).unwrap_or(here);
         let held = lock(&self.held);
@@ -637,14 +726,16 @@ impl Bot {
     }
 
     fn bytes_in(&self) -> u64 {
-        self.counters
-            .get()
-            .map_or(0, |c| c.bytes_in.load(Ordering::Relaxed).max(0) as u64)
+        lock(&self.counters)
+            .iter()
+            .map(|c| c.bytes_in.load(Ordering::Relaxed).max(0) as u64)
+            .sum()
     }
     fn bytes_out(&self) -> u64 {
-        self.counters
-            .get()
-            .map_or(0, |c| c.bytes_out.load(Ordering::Relaxed).max(0) as u64)
+        lock(&self.counters)
+            .iter()
+            .map(|c| c.bytes_out.load(Ordering::Relaxed).max(0) as u64)
+            .sum()
     }
 }
 
@@ -696,6 +787,8 @@ impl Random {
 /// Vanilla's bare-hand attack speed is 4 a second: a full-strength swing every 20 / 4 ticks.
 /// The farthest `--far`: what a server offers at most (`horizon-lod-distance`, 1024 chunks).
 const FAR_MAX: u32 = 1024;
+/// The longest `--seconds`: a century. The clock can't hold a time much further off.
+const MAX_SECONDS: u64 = 100 * 365 * 24 * 60 * 60;
 
 const ATTACK_COOLDOWN_TICKS: u32 = 5;
 /// How far, in blocks, a fight bot strikes (the survival entity interaction range is 3).
@@ -1013,8 +1106,16 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 /// Handshake, offline login and configuration; returns the connection in the play state.
-fn join(o: &Options, name: &str, far: &far::Far) -> Result<Connection, String> {
-    let mut c = Connection::connect(&o.host, o.port, Duration::from_secs(10)).map_err(err)?;
+fn join(
+    o: &Options,
+    name: &str,
+    far: &far::Far,
+    cache: Option<&chunks::Cache>,
+) -> Result<Connection, String> {
+    // Under `--reconnect` a server still loading is waited for as vanilla's client waits (30 s), not left
+    // with a half-made login behind.
+    let wait = Duration::from_secs(if o.reconnect { 30 } else { 10 });
+    let mut c = Connection::connect(&o.host, o.port, wait).map_err(err)?;
     c.send(
         &handshake::Serverbound::Intention(Intention {
             protocol: PROTOCOL_VERSION,
@@ -1103,7 +1204,7 @@ fn join(o: &Options, name: &str, far: &far::Far) -> Result<Connection, String> {
         )
         .map_err(err)?;
     }
-    configure(o.brand.as_deref(), far, &mut c)?;
+    configure(o.brand.as_deref(), far, cache, &mut c)?;
     Ok(c)
 }
 
@@ -1136,8 +1237,16 @@ impl Phase for Reconfiguring<'_> {
 
 /// Answers the server's configuration, up to its FinishConfiguration: at a join, and again when a
 /// proxy's next server configures the connection a second time.
-fn configure(brand: Option<&str>, far: &far::Far, phase: &mut impl Phase) -> Result<(), String> {
+fn configure(
+    brand: Option<&str>,
+    far: &far::Far,
+    cache: Option<&chunks::Cache>,
+    phase: &mut impl Phase,
+) -> Result<(), String> {
     use ids::configuration::clientbound as cb;
+    if let Some(cache) = cache {
+        cache.close();
+    }
     loop {
         let (id, body) = phase.recv()?;
         let reply = match id {
@@ -1156,7 +1265,13 @@ fn configure(brand: Option<&str>, far: &far::Far, phase: &mut impl Phase) -> Res
                             far.offered(&p.data);
                             continue;
                         }
-                        let Some(answer) = raw_protocol_answer(brand, &p)? else {
+                        let answer = match cache {
+                            Some(cache) if p.channel == horizon_protocol::chunk_ref::CHANNEL => {
+                                cache.answer(&p.data)?
+                            }
+                            _ => raw_protocol_answer(brand, &p)?,
+                        };
+                        let Some(answer) = answer else {
                             continue;
                         };
                         configuration::Serverbound::CustomPayload(answer)
@@ -1214,35 +1329,10 @@ fn raw_protocol_answer(
     }
 }
 
-/// ChunkBatchSizeCalculator: the chunks per tick a vanilla client asks for, from how long its batches take
-/// to arrive.
-struct BatchSize {
-    nanos_per_chunk: f64,
-    old_samples_weight: u32,
-    started: Instant,
-}
-
-impl BatchSize {
-    fn new() -> Self {
-        Self {
-            nanos_per_chunk: 2_000_000.0,
-            old_samples_weight: 1,
-            started: Instant::now(),
-        }
-    }
-    fn finished(&mut self, size: i32) {
-        if size > 0 {
-            let per_chunk = self.started.elapsed().as_nanos() as f64 / f64::from(size);
-            let clamped = per_chunk.clamp(self.nanos_per_chunk / 3.0, self.nanos_per_chunk * 3.0);
-            let weight = f64::from(self.old_samples_weight);
-            self.nanos_per_chunk = (self.nanos_per_chunk * weight + clamped) / (weight + 1.0);
-            self.old_samples_weight = (self.old_samples_weight + 1).min(49);
-        }
-    }
-    fn desired_chunks_per_tick(&self) -> f32 {
-        (7_000_000.0 / self.nanos_per_chunk) as f32
-    }
-}
+/// What a chunk costs the game's batch timer. The game times a batch by the work its polls did, not the
+/// wait for its bytes; a bot does no such work, so `--brand horizon` counts this much a chunk instead. It
+/// reproduces what the game asked for offscreen on 16 threads: 5.2 chunks a tick, rising to about 25.
+const GAME_TIME_PER_CHUNK: Duration = Duration::from_micros(250);
 
 /// `--capture`: one record per play packet, little-endian: u32 milliseconds since the
 /// bot joined, i32 packet id, u32 body length, then the body (without the id).
@@ -1302,8 +1392,8 @@ fn read(
     use ids::play::clientbound as cb;
     use ids::play::serverbound as sb;
     let send = |body: Vec<u8>| lock(&writer).send(&body);
-    let mut seen = HashSet::new();
-    let mut batch = BatchSize::new();
+    let mut batch = ChunkBatchSizeCalculator::default();
+    let as_game = brand.as_deref() == Some("horizon");
     // The spot the bot's walk centres on, as the teleports tell it: the spawn (the first), then the last far one.
     let mut anchor: Option<[f64; 3]> = None;
     loop {
@@ -1313,7 +1403,7 @@ fn read(
             }
             return;
         }
-        let (id, body) = match reader.recv() {
+        let (mut id, mut body) = match reader.recv() {
             Ok(packet) => packet,
             Err(e) => {
                 if bot.online.swap(false, Ordering::SeqCst) {
@@ -1333,6 +1423,28 @@ fn read(
                 return;
             }
         };
+        // A reference is taken as the chunk it stands for.
+        if let Some(cache) = &bot.chunk_cache {
+            if id == cb::CUSTOM_PAYLOAD {
+                let mut r = Reader::new(&body);
+                if r.string(32767)
+                    .is_ok_and(|channel| channel == horizon_protocol::chunk_ref::CHANNEL)
+                {
+                    match cache.message(&body[body.len() - r.remaining()..]) {
+                        chunks::Play::Nothing => {}
+                        chunks::Play::Chunk(chunk) => {
+                            bot.referenced.fetch_add(1, Ordering::Relaxed);
+                            (id, body) = (cb::LEVEL_CHUNK_WITH_LIGHT, chunk);
+                        }
+                        chunks::Play::Miss(miss) => {
+                            let _ = send(play::Serverbound::CustomPayload(miss).encode());
+                        }
+                    }
+                }
+            } else if id == cb::LEVEL_CHUNK_WITH_LIGHT {
+                cache.keep(&body);
+            }
+        }
         match &mut capture {
             Some(Recording::Replay(c)) => c.record(id, &body),
             Some(Recording::Fixture(log)) => {
@@ -1415,7 +1527,7 @@ fn read(
                     if !lock(&bot.held).insert((x, z)) {
                         bot.resent.fetch_add(1, Ordering::Relaxed);
                     }
-                    if seen.insert((x, z)) {
+                    if lock(&bot.seen).insert((x, z)) {
                         bot.unique.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -1468,15 +1580,19 @@ fn read(
                 Ok(())
             }
             cb::CHUNK_BATCH_START => {
-                batch.started = Instant::now();
+                batch.on_batch_start();
                 Ok(())
             }
             cb::CHUNK_BATCH_FINISHED => {
-                batch.finished(r.varint().unwrap_or(0));
+                let size = r.varint().unwrap_or(0);
+                let desired = if as_game {
+                    batch.on_batch_took(size, GAME_TIME_PER_CHUNK * size.max(0) as u32)
+                } else {
+                    batch.on_batch_finished(size)
+                };
                 send(
                     play::Serverbound::ChunkBatchReceived(play::ChunkBatchReceived {
-                        chunks_per_tick: ack_rate
-                            .unwrap_or_else(|| batch.desired_chunks_per_tick()),
+                        chunks_per_tick: ack_rate.unwrap_or(desired),
                     })
                     .encode(),
                 )
@@ -1539,6 +1655,9 @@ fn read(
             // (the proxy replays what it said at its first login) and play goes on.
             cb::START_CONFIGURATION => {
                 bot.configuring.store(true, Ordering::SeqCst);
+                bot.forget_level();
+                bot.relogged.store(true, Ordering::SeqCst);
+                anchor = None;
                 bot.far.reconfiguring();
                 // The writer's lock is let go before `configure` takes it again for each answer.
                 let acknowledged = lock(&writer)
@@ -1548,6 +1667,7 @@ fn read(
                     configure(
                         brand.as_deref(),
                         &bot.far,
+                        bot.chunk_cache.as_ref(),
                         &mut Reconfiguring(&mut reader, &writer),
                     )
                 });
@@ -1601,8 +1721,60 @@ fn send_play(bot: &Bot, writer: &Mutex<ConnWriter>, body: &[u8], fixture: bool) 
     true
 }
 
-/// One bot: join, then move every 50 ms until `until`.
+/// A bot's `--reconnect` event line.
+fn event(o: &Options, what: &str, index: usize) {
+    if o.reconnect {
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        println!(
+            "{}",
+            json!({ "event": what, "bot": index, "unix_ms": unix_ms })
+        );
+    }
+}
+
+/// With `--reconnect`, a `ready` or `lost` line each time that changes.
+fn say_ready(o: &Options, bot: &Bot, index: usize, ready: bool) {
+    if bot.said_ready.swap(ready, Ordering::Relaxed) != ready {
+        event(o, if ready { "ready" } else { "lost" }, index);
+    }
+}
+
+/// One bot's run: one connection, or with `--reconnect` one after another until `until`.
 fn run_bot(
+    o: Arc<Options>,
+    index: usize,
+    behaviour: Behaviour,
+    bots: Arc<HashSet<u128>>,
+    bot: Arc<Bot>,
+    until: Arc<Mutex<Option<Instant>>>,
+) {
+    loop {
+        run_session(
+            o.clone(),
+            index,
+            behaviour,
+            bots.clone(),
+            bot.clone(),
+            until.clone(),
+        );
+        let over =
+            STOPPED.load(Ordering::SeqCst) || lock(&until).is_some_and(|u| Instant::now() >= u);
+        if !o.reconnect || over {
+            return;
+        }
+        say_ready(&o, &bot, index, false);
+        bot.forget_level();
+        bot.configuring.store(false, Ordering::SeqCst);
+        // A player's next try; the server is down for seconds.
+        thread::sleep(Duration::from_millis(100));
+        *lock(&bot.error) = None;
+    }
+}
+
+/// One connection: join, then move every 50 ms until `until` or until it is lost.
+fn run_session(
     o: Arc<Options>,
     index: usize,
     behaviour: Behaviour,
@@ -1612,7 +1784,7 @@ fn run_bot(
 ) {
     let name = format!("{}{}", o.name, index + o.first_index);
     let asked = Instant::now();
-    let connection = match join(&o, &name, &bot.far) {
+    let connection = match join(&o, &name, &bot.far, bot.chunk_cache.as_ref()) {
         Ok(c) => c,
         Err(e) => {
             *lock(&bot.error) = Some(e);
@@ -1620,7 +1792,7 @@ fn run_bot(
         }
     };
     let (reader, writer) = connection.split();
-    let _ = bot.counters.set(reader.counters.clone());
+    lock(&bot.counters).push(reader.counters.clone());
     let writer = Arc::new(Mutex::new(writer));
     *lock(&bot.target) = o
         .attack
@@ -1664,6 +1836,11 @@ fn run_bot(
             if lock(&bot.error).is_none() {
                 *lock(&bot.error) = Some("no spawn position within 60 s".into());
             }
+            bot.online.store(false, Ordering::SeqCst);
+            lock(&writer).shutdown();
+            if o.reconnect {
+                let _ = reading.join();
+            }
             return;
         }
         thread::sleep(Duration::from_millis(20));
@@ -1706,6 +1883,7 @@ fn run_bot(
     }
     let mut sequence = 0;
     let mut rounds = 0;
+    let mut clicker = Clicker::new(o.clicks, o.click_jitter);
     let mut random = Random(o.seed ^ (index as u64).wrapping_mul(0x2545_F491_4F6C_DD1D));
     let mut survival = o
         .survive_at
@@ -1736,6 +1914,13 @@ fn run_bot(
         // A teleport from the server wins over where the bot thought it was. One that moved it far makes where
         // it landed the walk's centre, and its target, so the bot walks around there.
         if let Some(at) = lock(&bot.teleport).take() {
+            if bot.relogged.swap(false, Ordering::SeqCst) {
+                if !o.no_loaded {
+                    send(raw(sb::PLAYER_LOADED, |_| {}));
+                }
+                spawn = at;
+                target = at;
+            }
             // A roam bot walks about wherever it was put last (a respawn is far from where it died).
             // A roam bot that was pulled back (a wall in its way) picks another goal: the same one would
             // push it into the same wall every tick.
@@ -1752,10 +1937,14 @@ fn run_bot(
             }
         }
         let here = ((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
-        if tick % 20 == 0 {
+        // Every second, and with `--reconnect` every tick until the view is there: the time it took counts.
+        // The reader clears `ready` on a respawn or a reconfiguration.
+        say_ready(&o, &bot, index, bot.ready.load(Ordering::Relaxed));
+        if tick % 20 == 0 || o.reconnect && !bot.ready.load(Ordering::Relaxed) {
             let reach = i32::from(o.view_distance).max(2) - 1;
-            let complete = bot.view_loaded(here, reach);
+            let complete = bot.view_loaded(here, reach) && !bot.configuring.load(Ordering::SeqCst);
             bot.ready.store(complete, Ordering::Relaxed);
+            say_ready(&o, &bot, index, complete);
         }
         // The abusive client doesn't wait for its chunk, as a real client must.
         let mut survival_move = false;
@@ -2004,6 +2193,11 @@ fn run_bot(
                 bot.attacks.fetch_add(1, Ordering::Relaxed);
             }
         }
+        if !bot.configuring.load(Ordering::SeqCst) {
+            for _ in 0..clicker.tick(&mut random) {
+                send(play::Serverbound::Punch(Empty).encode());
+            }
+        }
         tick += 1;
         if o.far > 0 && joined.elapsed().as_secs_f64() >= o.far_after {
             let dump =
@@ -2059,8 +2253,46 @@ fn run_bot(
     // fails, an EOF after this stop seals a complete fixture.
     bot.online.store(false, Ordering::SeqCst);
     lock(&writer).shutdown();
-    if fixture && reading.join().is_err() {
+    // A reader left running would take the next connection's bot offline.
+    if (fixture || o.reconnect) && reading.join().is_err() {
         *lock(&bot.error) = Some("fixture reader panicked".into());
+    }
+}
+
+/// Clicks at the air (--clicks): the time between two of them is `period` ticks, spread by `jitter` of it.
+struct Clicker {
+    period: f64,
+    jitter: f64,
+    /// Ticks until the next click.
+    next: f64,
+}
+
+impl Clicker {
+    fn new(per_second: f64, jitter: f64) -> Self {
+        // No rate, no click: the next one never comes.
+        let period = if per_second > 0.0 {
+            20.0 / per_second
+        } else {
+            f64::INFINITY
+        };
+        Self {
+            period,
+            jitter,
+            next: period,
+        }
+    }
+
+    /// The clicks of the next client tick.
+    fn tick(&mut self, random: &mut Random) -> u32 {
+        self.next -= 1.0;
+        let mut clicks = 0;
+        while self.next < 0.0 {
+            // The sum of twelve even draws is close to a normal one, of deviation 1 round 6.
+            let spread = (0..12).map(|_| random.unit()).sum::<f64>() - 6.0;
+            self.next += (self.period * (1.0 + self.jitter * spread)).max(0.1);
+            clicks += 1;
+        }
+        clicks
     }
 }
 
@@ -2104,7 +2336,7 @@ fn behaviour_of(mode: &str, index: usize) -> Behaviour {
 }
 
 fn main() {
-    let o = match options() {
+    let o = match options(std::env::args().skip(1)) {
         Ok(o) => Arc::new(o),
         Err(e) => {
             eprintln!("horizon-bots: {e}");
@@ -2114,9 +2346,14 @@ fn main() {
     let start = Instant::now();
     let until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     let bots: Vec<Arc<Bot>> = (0..o.bots)
-        .map(|_| {
+        .map(|i| {
             Arc::new(Bot {
                 survival: (o.behaviour == "survive").then(Default::default),
+                chunk_cache: o.chunk_cache.as_ref().and_then(|dir| {
+                    chunks::Cache::new(dir.join(i.to_string()))
+                        .map_err(|e| eprintln!("--chunk-cache: {e}"))
+                        .ok()
+                }),
                 ..Bot::default()
             })
         })
@@ -2201,7 +2438,8 @@ fn main() {
         previous_chunks = chunks;
         let far_over = o.far_exit && o.far > 0 && far_done == o.bots;
         let over = far_over || lock(&until).is_some_and(|u| Instant::now() >= u);
-        let all_failed = failed == o.bots;
+        // With `--reconnect` every bot is lost for a moment at a restart.
+        let all_failed = failed == o.bots && !o.reconnect;
         if over || all_failed || (first.is_none() && start.elapsed() > Duration::from_secs(120)) {
             *lock(&until) = Some(Instant::now());
             break;
@@ -2220,7 +2458,7 @@ fn main() {
         total.report()
     });
     let mut summary = json!({
-        "server": format!("{}:{}", o.host, o.port),
+        "server": address_text(&o.host, o.port),
         "bots": o.bots,
         "behaviour": o.behaviour,
         "seed": o.seed,
@@ -2256,6 +2494,7 @@ fn main() {
             "bytes_in": b.bytes_in(),
             "bytes_out": b.bytes_out(),
             "chunks": b.chunks.load(Ordering::Relaxed),
+            "referenced": b.referenced.load(Ordering::Relaxed),
             "unique_chunks": b.unique.load(Ordering::Relaxed),
             "resent": b.resent.load(Ordering::Relaxed),
             "forgotten": b.forgotten.load(Ordering::Relaxed),
@@ -2272,6 +2511,9 @@ fn main() {
             "far": (o.far > 0).then(|| b.far.report()),
         })).collect::<Vec<_>>(),
     });
+    bots.iter()
+        .filter_map(|b| b.chunk_cache.as_ref())
+        .for_each(chunks::Cache::flush);
     if let Some(survival) = survival {
         summary["survival"] = survival;
     }
@@ -2302,6 +2544,92 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_takes_a_name_ipv4_or_ipv6_address_with_or_without_a_port() {
+        for (given, host, port) in [
+            ("127.0.0.1:25570", "127.0.0.1", 25570),
+            ("localhost", "localhost", 25565),
+            ("[::1]:25570", "::1", 25570),
+            ("[::1]", "::1", 25565),
+            ("::1", "::1", 25565),
+            ("::1:25570", "::1", 25570),
+            ("::1:2557", "::1:2557", 25565),
+        ] {
+            let o = options(["--server", given].map(str::to_owned).into_iter())
+                .unwrap_or_else(|e| panic!("{given}: {e}"));
+            assert_eq!((o.host.as_str(), o.port), (host, port), "{given}");
+            // The report's address is one `--server` takes back.
+            let text = address_text(host, port);
+            assert_eq!(server_address(&text), Some((o.host, o.port)), "{text}");
+        }
+        for bad in ["localhost:x", "[::1", "localhost:70000", ""] {
+            assert!(
+                options(["--server", bad].map(str::to_owned).into_iter()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn times_and_speeds_a_run_cannot_use_are_refused() {
+        let one = |flag: &str, value: &str| {
+            options([flag, value].map(str::to_owned).into_iter())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        for (flag, bad) in [
+            ("--join-every", "-1"),
+            ("--join-every", "NaN"),
+            ("--join-every", "inf"),
+            ("--join-every", "1e300"),
+            ("--seconds", "18446744073709551615"),
+            ("--explore-speed", "NaN"),
+            ("--explore-speed", "-22"),
+            ("--explore-speed", "0"),
+            ("--explore-speed", "inf"),
+        ] {
+            let error = one(flag, bad).expect_err(&format!("{flag} {bad}"));
+            assert!(error.contains(flag) && error.contains(bad), "{error}");
+        }
+        for (flag, good) in [
+            ("--join-every", "0"),
+            ("--join-every", "0.08"),
+            ("--seconds", "0"),
+            ("--seconds", "31536000"),
+            ("--explore-speed", "0.5"),
+            ("--explore-speed", "200"),
+        ] {
+            one(flag, good).unwrap_or_else(|e| panic!("{flag} {good}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_reconnecting_bot_dials_again_after_the_server_drops_it() {
+        use std::net::TcpListener;
+
+        for (extra, again) in [(None, false), (Some("--reconnect"), true)] {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            server.set_nonblocking(true).unwrap();
+            let address = server.local_addr().unwrap().to_string();
+            let args = ["--server".to_owned(), address];
+            let o = options(args.into_iter().chain(extra.map(str::to_owned))).unwrap();
+            let until = Arc::new(Mutex::new(Some(Instant::now() + Duration::from_secs(2))));
+            let bot = thread::spawn(move || {
+                let bot = Arc::new(Bot::default());
+                run_bot(Arc::new(o), 0, Behaviour::Idle, Arc::default(), bot, until)
+            });
+            let mut dials = 0;
+            while !bot.is_finished() {
+                match server.accept() {
+                    Ok(_) => dials += 1,
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            bot.join().unwrap();
+            assert_eq!(dials > 1, again, "{dials} connections with {extra:?}");
+        }
+    }
 
     #[test]
     fn a_roaming_bot_checks_the_sent_view_even_while_predicting_a_step_across_its_edge() {
@@ -2409,18 +2737,19 @@ mod tests {
         }
     }
 
-    /// Exercise the production reader over framed connections. Pings are barriers
-    /// so extra ACKs are observable without sleeps or timing guesses.
-    fn check_chunk_acks(ack_rate: Option<f32>) {
+    fn local_reader(
+        bot: Arc<Bot>,
+        ack_rate: Option<f32>,
+        brand: Option<String>,
+    ) -> (Connection, thread::JoinHandle<()>) {
         use horizon_protocol::connection::Pipe;
         let (client, server) = Pipe::pair();
         let (reader, writer) = Connection::local(client).split();
-        let mut server = Connection::local(server);
+        let server = Connection::local(server);
         server
             .reader
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let bot = Arc::new(Bot::default());
         bot.online.store(true, Ordering::SeqCst);
         let handle = thread::spawn(move || {
             read(
@@ -2430,9 +2759,18 @@ mod tests {
                 false,
                 ack_rate,
                 None,
-                None,
+                brand,
             )
         });
+        (server, handle)
+    }
+
+    /// Exercise the production reader over framed connections. Pings are barriers
+    /// so extra ACKs are observable without sleeps or timing guesses.
+    fn check_chunk_acks(ack_rate: Option<f32>, brand: Option<&str>) {
+        let brand = brand.map(str::to_owned);
+        let as_game = brand.as_deref() == Some("horizon");
+        let (mut server, handle) = local_reader(Arc::new(Bot::default()), ack_rate, brand);
         for (nonce, size) in [0, 1, 5].into_iter().enumerate() {
             server
                 .send(&raw(ids::play::clientbound::CHUNK_BATCH_START, |_| {}))
@@ -2447,6 +2785,10 @@ mod tests {
                 "batch start must not send an ACK"
             );
             assert_eq!(Reader::new(&body).i32().unwrap(), nonce as i32);
+            if as_game {
+                // A wait the game would not count: vanilla's clock would ask for 2.8, not 5.25.
+                thread::sleep(Duration::from_millis(3));
+            }
             server
                 .send(&raw(ids::play::clientbound::CHUNK_BATCH_FINISHED, |w| {
                     w.varint(size)
@@ -2460,6 +2802,10 @@ mod tests {
             let rate = Reader::new(&body).f32().unwrap();
             if let Some(fixed) = ack_rate {
                 assert_eq!(rate, fixed);
+            } else if as_game {
+                // By hand: each of these batches is at the calculator's lower clamp, a third of what it held.
+                let want = [3.5, 5.25, 6.75][nonce];
+                assert!((rate - want).abs() < 1e-4, "{rate} for {want}");
             } else if size == 0 {
                 assert_eq!(rate, 3.5, "vanilla initial rate must remain the default");
             } else {
@@ -2479,39 +2825,25 @@ mod tests {
 
     #[test]
     fn fixed_64_ack_is_sent_once_per_finished_batch() {
-        check_chunk_acks(Some(64.0));
+        check_chunk_acks(Some(64.0), None);
     }
 
     #[test]
     fn vanilla_acks_remain_once_per_finished_batch() {
-        check_chunk_acks(None);
+        check_chunk_acks(None, None);
+    }
+
+    /// The game's own batches ask for the same whatever the wait for their bytes was.
+    #[test]
+    fn a_horizon_bot_paces_batches_by_the_games_work() {
+        check_chunk_acks(None, Some("horizon"));
     }
 
     /// A death (SetHealth 0) is answered with a respawn request (ClientCommand action 0); health above 0 is not.
     #[test]
     fn a_bot_respawns_when_its_health_reaches_zero() {
-        use horizon_protocol::connection::Pipe;
-        let (client, server) = Pipe::pair();
-        let (reader, writer) = Connection::local(client).split();
-        let mut server = Connection::local(server);
-        server
-            .reader
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let bot = Arc::new(Bot::default());
-        bot.online.store(true, Ordering::SeqCst);
-        let watched = bot.clone();
-        let handle = thread::spawn(move || {
-            read(
-                reader,
-                Arc::new(Mutex::new(writer)),
-                bot,
-                false,
-                None,
-                None,
-                None,
-            )
-        });
+        let watched = Arc::new(Bot::default());
+        let (mut server, handle) = local_reader(Arc::clone(&watched), None, None);
         let set_health = |health: f32| {
             play::Clientbound::SetHealth(play::SetHealth {
                 health,
@@ -2787,7 +3119,20 @@ mod tests {
         let counters = Arc::new(Counters::default());
         counters.bytes_in.store(1234, Ordering::Relaxed);
         counters.bytes_out.store(56, Ordering::Relaxed);
-        let _ = bot.counters.set(counters);
+        lock(&bot.counters).push(counters);
         assert_eq!((bot.bytes_in(), bot.bytes_out()), (1234, 56));
+    }
+
+    /// --clicks: a steady row keeps its rate to the click, a jittered one keeps it on average, none is none.
+    #[test]
+    fn the_clicker_keeps_its_rate() {
+        let clicks = |rate, jitter| {
+            let mut random = Random(7);
+            let mut clicker = Clicker::new(rate, jitter);
+            (0..2000).map(|_| clicker.tick(&mut random)).sum::<u32>()
+        };
+        assert_eq!(clicks(0.0, 0.0), 0);
+        assert!((1299..=1300).contains(&clicks(13.0, 0.0)));
+        assert!((1260..=1340).contains(&clicks(13.0, 0.15)));
     }
 }

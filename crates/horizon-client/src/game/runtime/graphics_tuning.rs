@@ -1,7 +1,6 @@
 //! Supervises graphics benchmark workers without giving them the player's game directory.
 use horizon_bench::autotune::{
-    Basis, Failure, Identity, Limit, Mode, Outcome, Preset, Profile, SESSION_VERSION,
-    Session,
+    Basis, Failure, Identity, Limit, Mode, Outcome, Preset, Profile, SESSION_VERSION, Session,
 };
 use horizon_bench::{Gpu, Report};
 use horizon_client::benchmark::{
@@ -9,8 +8,8 @@ use horizon_client::benchmark::{
 };
 use horizon_client::graphics::{Graphics, GraphicsApi};
 use horizon_client::graphics_ui::{
-    BenchmarkAction, BenchmarkChange, BenchmarkLimit, BenchmarkOutcome,
-    BenchmarkPreset, BenchmarkPresetView, BenchmarkReason, BenchmarkResult, BenchmarkView,
+    BenchmarkAction, BenchmarkChange, BenchmarkLimit, BenchmarkOutcome, BenchmarkPreset,
+    BenchmarkPresetView, BenchmarkReason, BenchmarkResult, BenchmarkView,
 };
 use horizon_client::settings::Settings;
 use horizon_os::fs::PathExt;
@@ -23,6 +22,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(test)]
+#[path = "graphics_tuning/transaction_tests.rs"]
+mod transaction_tests;
 #[path = "graphics_tuning/world.rs"]
 mod world;
 
@@ -66,6 +68,18 @@ impl Journal {
         write_json(&self.path, session)
     }
 
+    /// Under the session lock, never replace a previous recovery copy.
+    fn preserve_invalid(&self) -> io::Result<PathBuf> {
+        for index in 0u64.. {
+            let backup = self.path.with_extension(format!("corrupt-{index}.json"));
+            if !backup.fs_try_exists()? {
+                fs::rename(&self.path, &backup)?;
+                return Ok(backup);
+            }
+        }
+        unreachable!()
+    }
+
     fn run_trial(
         &self,
         resources: &Path,
@@ -84,7 +98,9 @@ impl Journal {
                 profile.render_distance,
             )
             .map_err(|error| {
-                log::warn!("Horizon graphics benchmark: couldn't copy the benchmark world: {error}");
+                log::warn!(
+                    "Horizon graphics benchmark: couldn't copy the benchmark world: {error}"
+                );
                 Failure::Unavailable
             })?;
         let worker = spawn_worker(&scratch.0, resources, mode.scenario())?;
@@ -92,8 +108,8 @@ impl Journal {
             Mode::Quick => Duration::from_secs(80),
             Mode::Thorough => Duration::from_secs(180),
         };
-        let result = wait_for_report(worker, deadline, &mut || {})
-            .and_then(|()| read_report(&scratch.0));
+        let result =
+            wait_for_report(worker, deadline, &mut || {}).and_then(|()| read_report(&scratch.0));
         if result.is_err() {
             log_worker_tail(&scratch.0);
         }
@@ -120,12 +136,8 @@ impl Journal {
         if staging.fs_is_dir() {
             fs::rename(staging, &world)?;
         }
-        let worker = spawn_worker(
-            &scratch.0,
-            resources,
-            &format!("{WORLD_SCENARIO}{radius}"),
-        )
-        .map_err(|failure| io::Error::other(format!("couldn't start a worker: {failure:?}")))?;
+        let worker = spawn_worker(&scratch.0, resources, &format!("{WORLD_SCENARIO}{radius}"))
+            .map_err(|failure| io::Error::other(format!("couldn't start a worker: {failure:?}")))?;
         let progress_file = scratch.0.join(WORLD_PROGRESS_FILE);
         let waited = wait_for_report(worker, GENERATION_LIMIT, &mut || {
             if let Some(done) = fs::read_to_string(&progress_file)
@@ -141,10 +153,8 @@ impl Journal {
                 "the world generation failed: {failure:?}"
             )));
         }
-        let generation: WorldGeneration =
-            read_json(&scratch.0.join(WORLD_GENERATION_FILE))?.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "no world generation result")
-            })?;
+        let generation: WorldGeneration = read_json(&scratch.0.join(WORLD_GENERATION_FILE))?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no world generation result"))?;
         fs::rename(&world, staging)?;
         Ok(generation)
     }
@@ -409,6 +419,41 @@ struct Undo {
     after: Profile,
 }
 
+/// Publish the new record (including `null` for Undo) before committing graphics.
+/// No cleanup remains that could revive a consumed Undo on restart.
+fn commit_profile(
+    file: &Path,
+    current: &mut Option<Undo>,
+    next: Option<Undo>,
+    save_graphics: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let publish = |record: &Option<Undo>| -> io::Result<()> {
+        let text = serde_json::to_string(record).map_err(io::Error::other)?;
+        horizon_core::settings_file::write_atomic(file, &text)
+    };
+    let sync_parent = || -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(parent) = file.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    };
+    // A failed atomic write leaves the old file intact. A directory sync,
+    // however, can fail after the rename has already committed.
+    publish(&next)?;
+    if let Err(error) = sync_parent().and_then(|_| save_graphics()) {
+        if let Err(rollback) = publish(current).and_then(|_| sync_parent()) {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{error}; could not restore {}: {rollback}", file.display()),
+            ));
+        }
+        return Err(error);
+    }
+    *current = next;
+    Ok(())
+}
+
 impl Tuning {
     fn open(
         dir: PathBuf,
@@ -464,8 +509,8 @@ impl Tuning {
                     })
                 })
             });
-        let undo = read_json(&undo_path(&dir.join(STATE_DIR), &options_path))
-            .ok()
+        let undo = read_json::<Option<Undo>>(&undo_path(&dir.join(STATE_DIR), &options_path))
+            .unwrap_or_default()
             .flatten();
         let mut tuning = Self {
             dir,
@@ -754,22 +799,14 @@ pub(super) fn action(action: BenchmarkAction, settings: &mut Settings) -> bool {
                 .to_path_buf();
             let result = Journal::lock(&tuning.dir, &tuning.identity).and_then(|journal| {
                 let undo_file = undo_path(&journal.dir, &tuning.options_path);
-                if matches!(action, BenchmarkAction::Apply(_)) {
-                    let previous_undo = tuning.undo.clone();
-                    let undo = Some(Undo { before, after });
-                    write_json(&undo_file, &undo)?;
-                    if let Err(error) = g.try_save(&options_dir) {
-                        let _ = write_json(&undo_file, &previous_undo);
-                        return Err(error);
-                    }
-                    tuning.undo = undo;
-                } else {
-                    // Keep the undo record durable until the restored graphics file is written.
-                    g.try_save(&options_dir)?;
-                    write_json(&undo_file, &None::<Undo>)?;
-                    tuning.undo = None;
-                }
-                Ok(())
+                let next =
+                    matches!(action, BenchmarkAction::Apply(_)).then_some(Undo { before, after });
+                commit_profile(&undo_file, &mut tuning.undo, next, || {
+                    horizon_core::settings_file::write_atomic(
+                        &options_dir.join(horizon_client::graphics::FILE),
+                        &g.serialize(),
+                    )
+                })
             });
             if let Err(error) = result {
                 tuning.error = true;
@@ -794,12 +831,7 @@ fn start(tuning: &mut Tuning, mode: Option<Mode>) {
         let current = match Journal::load(&tuning.dir, &tuning.identity) {
             Ok(session) => session,
             Err(error) if error.kind() == io::ErrorKind::InvalidData && mode.is_some() => {
-                let stamp = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let backup = journal.path.with_extension(format!("corrupt-{stamp}.json"));
-                let _ = fs::rename(&journal.path, &backup);
+                let backup = journal.preserve_invalid()?;
                 log::warn!(
                     "Horizon graphics benchmark: preserved invalid journal at {}: {error}",
                     backup.display()
@@ -835,7 +867,8 @@ fn start(tuning: &mut Tuning, mode: Option<Mode>) {
             match horizon_os::thread::Builder::new()
                 .name("Graphics benchmark".into())
                 .spawn(move || {
-                    if let Err(error) = run(journal, plan, &resources, identity, current, &choices) {
+                    if let Err(error) = run(journal, plan, &resources, identity, current, &choices)
+                    {
                         log::warn!("Horizon graphics benchmark: couldn't save a trial: {error}");
                         let mut tuning = TUNING.get().unwrap().lock().unwrap();
                         tuning.error = true;

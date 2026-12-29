@@ -580,8 +580,7 @@ impl Game<'_> {
                     .iter()
                     .filter_map(|e| self.management_user(e))
                     .collect();
-                let current: Vec<NameAndId> = lists
-                    .lock()
+                let current: Vec<NameAndId> = horizon_os::sync::lock(&lists)
                     .unwrap()
                     .white
                     .entries()
@@ -594,8 +593,7 @@ impl Game<'_> {
                 }
                 for user in wanted.iter().filter(|u| !current.contains(u)) {
                     rpc(format!("Add player '{}' to allowlist", shown(user)));
-                    lists
-                        .lock()
+                    horizon_os::sync::lock(&lists)
                         .unwrap()
                         .white
                         .add(WhiteEntry { user: user.clone() });
@@ -627,8 +625,7 @@ impl Game<'_> {
                     .iter()
                     .filter_map(|e| self.management_ban(e))
                     .collect();
-                let current: Vec<Ban> = lists
-                    .lock()
+                let current: Vec<Ban> = horizon_os::sync::lock(&lists)
                     .unwrap()
                     .bans
                     .entries()
@@ -676,8 +673,7 @@ impl Game<'_> {
                         Some(management_ip_ban(e, ip.to_owned()))
                     })
                     .collect();
-                let current: Vec<IpBan> = lists
-                    .lock()
+                let current: Vec<IpBan> = horizon_os::sync::lock(&lists)
                     .unwrap()
                     .ip_bans
                     .entries()
@@ -725,8 +721,7 @@ impl Game<'_> {
                     .iter()
                     .filter_map(|e| self.management_op(e))
                     .collect();
-                let current: Vec<Op> = lists
-                    .lock()
+                let current: Vec<Op> = horizon_os::sync::lock(&lists)
                     .unwrap()
                     .ops
                     .entries()
@@ -878,8 +873,7 @@ impl Game<'_> {
             .as_str()
             .and_then(|s| u128::from_str_radix(s, 16).ok())
         {
-            let cached = super::USER_CACHE
-                .lock()
+            let cached = horizon_os::sync::lock(&super::USER_CACHE)
                 .unwrap()
                 .as_mut()
                 .and_then(|c| c.get_by_id(id));

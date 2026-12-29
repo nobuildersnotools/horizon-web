@@ -1202,12 +1202,9 @@ pub fn apply_trim(
 mod tests {
     use super::*;
     use crate::enchant::tests::{sample, sample_items};
+    // The menu tests run without mods so every part keeps vanilla's answer.
+    use crate::test_resources::server_loop_context as context;
     use horizon_core::nbt::Tag;
-
-    /// The loop a menu under test runs in: no mods, so every part keeps vanilla's answer.
-    fn context() -> &'static LoopContext {
-        crate::test_resources::server_loop_context()
-    }
 
     fn sword(ench: &[(&str, u32)]) -> ItemStack {
         let mut s = ItemStack::new("minecraft:diamond_sword", 1);
@@ -1325,13 +1322,7 @@ mod tests {
             Some(Tag::String("minecraft:copper".into())),
         );
         let out = recipes
-            .smithing_result(
-                crate::test_resources::server_loop_context(),
-                &e,
-                Some(&template),
-                Some(&base),
-                Some(&gold),
-            )
+            .smithing_result(context(), &e, Some(&template), Some(&base), Some(&gold))
             .expect("the gold ingot provides a trim material");
         assert_eq!(
             crate::item_data::trim::named(
@@ -1349,13 +1340,7 @@ mod tests {
             ])),
         );
         let out = recipes
-            .smithing_result(
-                crate::test_resources::server_loop_context(),
-                &e,
-                Some(&template),
-                Some(&base),
-                Some(&inline),
-            )
+            .smithing_result(context(), &e, Some(&template), Some(&base), Some(&inline))
             .expect("the inline material applies");
         assert!(matches!(
             out.data().and_then(|d| d.trim.as_ref()).map(|t| &t.0),
@@ -2067,7 +2052,7 @@ mod tests {
         let out = data
             .recipes
             .smithing_result(
-                crate::test_resources::server_loop_context(),
+                context(),
                 e,
                 Some(&ItemStack::new(
                     "minecraft:netherite_upgrade_smithing_template",
@@ -2125,7 +2110,7 @@ mod tests {
         let out = data
             .recipes
             .smithing_result(
-                crate::test_resources::server_loop_context(),
+                context(),
                 e,
                 Some(&ItemStack::new(
                     "minecraft:coast_armor_trim_smithing_template",
@@ -2165,10 +2150,7 @@ mod tests {
         );
         assert!(
             data.recipes
-                .stonecutter(
-                    crate::test_resources::server_loop_context(),
-                    &ItemStack::new("minecraft:stone", 1)
-                )
+                .stonecutter(context(), &ItemStack::new("minecraft:stone", 1))
                 .len()
                 >= 10
         );
@@ -2424,7 +2406,7 @@ mod tests {
         let mut base = ItemStack::new("minecraft:stone", 1);
         base.stack_id = horizon_core::provenance::StackId::from_raw(123);
         let ench = Enchantments::default();
-        let ctx = crate::test_resources::server_loop_context();
+        let ctx = context();
         let output = stations
             .smithing_result(ctx, &ench, None, Some(&base), None)
             .unwrap();
@@ -2456,13 +2438,7 @@ mod tests {
         let base = ItemStack::new("minecraft:diamond_sword", 1);
         assert!(
             stations
-                .smithing_result(
-                    crate::test_resources::server_loop_context(),
-                    &Enchantments::default(),
-                    None,
-                    Some(&base),
-                    None
-                )
+                .smithing_result(context(), &Enchantments::default(), None, Some(&base), None)
                 .is_none()
         );
     }
@@ -2510,8 +2486,8 @@ mod tests {
         }"#,
         )
         .unwrap();
-        let context = crate::test_resources::server_load();
-        let ctx = crate::test_resources::server_loop_context();
+        let load = crate::test_resources::server_load();
+        let ctx = context();
         let defaults = horizon_world::item_defaults::read(&root).unwrap();
         let items = Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
         let recipe = serde_json::json!({"type":"minecraft:smithing_transform",
@@ -2523,7 +2499,7 @@ mod tests {
             vec![serde_json::to_vec(&recipe).unwrap()],
         )];
         let overlay = PackOverlay::new(&files);
-        let stations = StationRecipes::load(&root, &items, &overlay, &context);
+        let stations = StationRecipes::load(&root, &items, &overlay, &load);
         let e = sample();
         let mut base = ItemStack::new("minecraft:stick", 2);
         base.data_mut()
@@ -2562,7 +2538,7 @@ mod tests {
                 .smithing_result(ctx, &e, None, Some(&base), None)
                 .is_none()
         );
-        let recipes = Recipes::load(&root, &items, &PackOverlay::NONE, &context).unwrap();
+        let recipes = Recipes::load(&root, &items, &PackOverlay::NONE, &load).unwrap();
         let brewing = Brewing::load(&root, &items, &PackOverlay::NONE);
         let banners = Banners::load(&root, &defaults);
         let names = Names::default();
@@ -2609,7 +2585,7 @@ mod tests {
                 "recipe/test:invalid".to_owned(),
                 vec![serde_json::to_vec(&invalid).unwrap()],
             )];
-            let stations = StationRecipes::load(&root, &items, &PackOverlay::new(&files), &context);
+            let stations = StationRecipes::load(&root, &items, &PackOverlay::new(&files), &load);
             assert!(
                 stations
                     .smithing_result(ctx, &e, None, menu.slot(1), menu.slot(2))
@@ -2624,7 +2600,7 @@ mod tests {
                 "recipe/test:invalid".to_owned(),
                 vec![serde_json::to_vec(&invalid).unwrap()],
             )];
-            let stations = StationRecipes::load(&root, &items, &PackOverlay::new(&files), &context);
+            let stations = StationRecipes::load(&root, &items, &PackOverlay::new(&files), &load);
             assert!(
                 stations.smithing.is_empty(),
                 "malformed {key} must not become optional"
@@ -2674,7 +2650,7 @@ mod tests {
         assert_eq!(recipes.smithing.len(), 1);
         let out = recipes
             .smithing_result(
-                crate::test_resources::server_loop_context(),
+                context(),
                 &items.enchantments,
                 Some(&ItemStack::new(
                     "minecraft:coast_armor_trim_smithing_template",
@@ -2717,10 +2693,7 @@ mod tests {
             &crate::test_resources::server_load(),
         );
         let _ = fs::remove_dir_all(&root);
-        let listed = recipes.stonecutter(
-            crate::test_resources::server_loop_context(),
-            &ItemStack::new("minecraft:stone", 1),
-        );
+        let listed = recipes.stonecutter(context(), &ItemStack::new("minecraft:stone", 1));
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].result.custom_name().as_deref(), Some("Cut Stone"));
     }
@@ -2754,10 +2727,7 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
         let listed: Vec<_> = recipes
-            .stonecutter(
-                crate::test_resources::server_loop_context(),
-                &ItemStack::new("minecraft:stone", 1),
-            )
+            .stonecutter(context(), &ItemStack::new("minecraft:stone", 1))
             .iter()
             .map(|r| (r.id.as_str(), &*r.result.item))
             .collect();

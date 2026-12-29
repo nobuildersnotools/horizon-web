@@ -34,7 +34,9 @@ struct Globals {
     hdr_light: vec4<f32>,
     // What `hdr_written` reads (hdr_light.wgsl): the display's headroom, the look and debug.
     hdr_settings: vec4<f32>,
-    // The eye fog is measured from, camera-relative: zero but in a mod's world view.
+    // The view's eye, camera-relative: zero but in a mod's world view. w: how far a merged quad's
+    // corners stand out of it (terrain.wgsl's `merged_position`), in blocks per block of distance
+    // from that eye.
     view_origin: vec4<f32>,
     // A mod's world view's own, zero outside one (gfx/world_views.rs's `ViewCamera`): x -1 when
     // mirrored (its screen runs right to left), else 1; y the clip-space depth its clip plane's
@@ -71,11 +73,13 @@ struct Out {
     // light_color.rgb in .xyz, fog_distance.y in .w.
     @location(3) light_fog_y: vec4<f32>,
     // Overlays 9 and 10: projection_from_position(gl_Position), the End portal's texProj0.
+    // Held cutout items use xy for the UV relative to the quad's origin, in texels.
     @location(4) proj: vec4<f32>,
     // .x: overlay (0..16) | (cull << 16) | (tier << 17)
     // .y: wrap packed as two 16-bit unorms
     // .z: weather_rect.xy packed as two 16-bit unorms
     // .w: weather_rect.zw packed as two 16-bit unorms
+    // Held cutout items use zw for the integer UV origin plus one.
     @location(5) @interpolate(flat) flat_data: vec4<u32>,
     // light_color.a: 1.0 in vanilla's lightmap, but a resource pack's core/lightmap may write less.
     @location(6) light_alpha: f32,
@@ -83,6 +87,11 @@ struct Out {
 fn out_overlay(in: Out) -> u32 { return in.flat_data.x & 0xffffu; }
 fn out_cull(in: Out) -> u32 { return (in.flat_data.x >> 16u) & 1u; }
 fn out_tier(in: Out) -> u32 { return (in.flat_data.x >> 17u) & 0xffu; }
+// pack2x16unorm by hand: OpenGL 3.3's GLSL (3.30) has no packUnorm2x16.
+fn pack_unorms(v: vec2<f32>) -> u32 {
+    let n = vec2<u32>(floor(clamp(v, vec2(0.0), vec2(1.0)) * 65535.0 + 0.5));
+    return n.x | (n.y << 16u);
+}
 fn out_wrap(in: Out) -> vec2<f32> { return unpack2x16unorm(in.flat_data.y); }
 fn out_weather_rect(in: Out) -> vec4<f32> {
     return vec4(unpack2x16unorm(in.flat_data.z), unpack2x16unorm(in.flat_data.w));
@@ -94,11 +103,11 @@ fn entity_light(normal: vec3<f32>, nether: bool) -> f32 {
     return min(1.0, (max(0.0, dot(l0, normal)) + max(0.0, dot(l1, normal))) * 0.6 + 0.4);
 }
 // The OverlayTexture texel entity.vsh fetches (constants from overlay.rs):
-// the hurt red for overlays 1 and 8, the white row at column 15 for the
+// the hurt red alone or with item or armour glint, the white row at column 15 for the
 // primed TNT flash (5) and at column overlay - 16 for 16..=31 (a creeper's
 // swelling). Alpha 1 changes nothing.
 fn overlay_texel(overlay: u32) -> vec4<f32> {
-    if overlay == 1u || overlay == 8u {
+    if overlay == 1u || overlay == 8u || overlay == HURT_ARMOR_GLINT {
         // PvP & HUD's hit colour (pvp.rs `Hit::texel`) rides in colored_count.y; 0 is vanilla's,
         // or a native mod's hurt colour (`mod_tints[0]`: rgb and strength).
         let hit = globals.colored_count.y;
@@ -180,7 +189,7 @@ fn world_vertex(bent: bool, position: vec3<f32>, uv: vec2<f32>,
     if overlay == 4u { fog_x = length(position); }
     out.back_fog_x = vec4(back.rgb, fog_x);
     out.light_fog_y = vec4(light_rgb, fog_y);
-    out.flat_data = vec4((overlay & 0xffffu) | (cull << 16u), pack2x16unorm(wrap), 0u, 0u);
+    out.flat_data = vec4((overlay & 0xffffu) | (cull << 16u), pack_unorms(wrap), 0u, 0u);
     return out;
 }
 @vertex fn vs_entity(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
@@ -189,6 +198,15 @@ fn world_vertex(bent: bool, position: vec3<f32>, uv: vec2<f32>,
     var out = entity_vertex(position, uv, overlay & 0xffffu, color, light, normal);
     out.uv_glint = vec4(uv, glint_uv);
     out.flat_data.x |= ((overlay >> 16u) & 0xffu) << 17u;
+    let material = overlay & 0xffffu;
+    if (overlay & 0x80000000u) != 0u && (material == 0u || material == 7u) {
+        // HAND_UV_ORIGIN (EntityBatch::set_hand_uv_origins). Keep the original atlas
+        // UVs and the glint intact for shaders that read them.
+        let size = vec2<f32>(textureDimensions(atlas));
+        let origin = floor(vec2<f32>(light.zw) * (size / 256.0));
+        out.proj = vec4(uv * size - origin, out.proj.zw);
+        out.flat_data = vec4(out.flat_data.xy, vec2<u32>(origin) + vec2(1u));
+    }
     return out;
 }
 // The sky box and celestial bodies: `vs_entity`, unbent by the world warp.
@@ -213,11 +231,44 @@ fn world_vertex(bent: bool, position: vec3<f32>, uv: vec2<f32>,
 struct CloudInfo {
     offset: vec4<f32>,
     colors: array<vec4<f32>, 4>,
+    faces: array<vec4<u32>, 4>,
 }
 @group(1) @binding(0) var<uniform> cloud: CloudInfo;
-@vertex fn vs_cloud(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
-    @location(2) overlay: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>, @location(5) normal: vec4<f32>) -> Out {
-    return entity_vertex(position + cloud.offset.xyz, uv, overlay, cloud.colors[light.x], light, normal);
+struct CloudCorner {
+    position: vec3<f32>,
+    light: u32,
+}
+// One corner of the quad an instance holds (`clouds::Quad::packed`): the cell's X and Z from
+// the snapped origin, and the face, whose corners and colour `clouds::FACE_BITS` gives.
+fn cloud_quad(quad: u32, corner: u32) -> CloudCorner {
+    let face = quad & 15u;
+    let bits = cloud.faces[face >> 2u][face & 3u];
+    let at = bits >> (3u * corner);
+    let cell = vec2(f32(bitcast<i32>(quad) >> 18u), f32(bitcast<i32>(quad << 14u) >> 18u));
+    let far = vec3(f32(at & 1u), f32((at >> 1u) & 1u), f32((at >> 2u) & 1u));
+    let position = vec3(cell.x * 12.0, 0.0, cell.y * 12.0) + far * vec3(12.0, 4.0, 12.0);
+    return CloudCorner(position + cloud.offset.xyz, (bits >> 12u) & 3u);
+}
+// `clouds.vsh` and `clouds.fsh`: unlit and untextured (their sprite is opaque white), so they
+// pass on only the colour and the distance the fog fades them by, not `entity_vertex`'s `Out`.
+struct CloudOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) fog_dist: f32,
+}
+@vertex fn vs_cloud(@location(0) quad: u32, @builtin(vertex_index) corner: u32) -> CloudOut {
+    let at = cloud_quad(quad, corner);
+    return CloudOut(globals.view_proj * vec4(world_warp_point(at.position), 1.0),
+        cloud.colors[at.light], length(at.position));
+}
+@fragment fn fs_cloud(in: CloudOut) -> @location(0) vec4<f32> {
+    // Alpha fades out towards the cloud fog end.
+    let color = vec4(in.color.rgb,
+        in.color.a * (1.0 - linear_fog(in.fog_dist, 0.0, globals.fog_ends.y)));
+    if HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 {
+        return vec4(hdr_written(color.rgb, 1.0, globals.hdr_settings), color.a);
+    }
+    return frame_stored(color);
 }
 // rendertype_end_portal.fsh: the layer colours.
 // Switch instead of a dynamically indexed constant array: older OpenGL drivers
@@ -342,10 +393,18 @@ fn world_text_color(in: Out, color: vec4<f32>) -> vec4<f32> {
 @fragment fn fs_entity_unmarked(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return frame_stored(entity_color(in, front));
 }
+// A generated item's face overlaps its sides by only a fraction of a texel at a
+// grazing angle. Pick the nearest texel before adding the large atlas origin back,
+// so rounding cannot put a pixel through the transparent side of the edge (#29767).
+fn entity_atlas_uv(in: Out) -> vec2<f32> {
+    if in.flat_data.z == 0u { return in.uv_glint.xy; }
+    let origin = vec2<f32>(in.flat_data.zw - vec2(1u));
+    return (origin + floor(in.proj.xy) + 0.5) / vec2<f32>(textureDimensions(atlas));
+}
 fn entity_color(in: Out, front: bool) -> vec4<f32> {
     let overlay = out_overlay(in);
     let wrap = out_wrap(in);
-    var uv = in.uv_glint.xy;
+    var uv = entity_atlas_uv(in);
     let glint_uv = in.uv_glint.zw;
     if overlay == 6u { uv.y = wrap.x + fract(uv.y) * wrap.y; }
     if overlay == 11u || overlay == 12u {
@@ -400,7 +459,7 @@ fn entity_color(in: Out, front: bool) -> vec4<f32> {
         let faded_alpha = color.a;
         color = glint_over(color, textureSample(glint_tex, glint_sampler, glint_uv));
         color.a = faded_alpha;
-    } else if overlay == 36u {
+    } else if overlay == 36u || overlay == HURT_ARMOR_GLINT {
         // Enchanted armour (mobs::render::ARMOR_GLINT): enchanted_glint_armor at the scrolling model UV.
         color = glint_over(
             color,
@@ -436,7 +495,7 @@ fn shadow_color(in: Out) -> vec4<f32> {
 // way terrain.wgsl works out a light source's.
 fn hdr_entity_mark(in: Out) -> f32 {
     let overlay = out_overlay(in);
-    var uv = in.uv_glint.xy;
+    var uv = entity_atlas_uv(in);
     if overlay == 6u {
         let wrap = out_wrap(in);
         uv.y = wrap.x + fract(uv.y) * wrap.y;
@@ -693,8 +752,8 @@ struct WeatherTime { values: vec4<f32> }
     @location(6) light: vec4<u32>, @location(7) snow: u32) -> Out {
     let phase = weather_phase(animation, bases, snow, weather_time.values);
     var out = entity_vertex(position, uv + phase, 0u, color, light, vec4(0.0));
-    out.flat_data.z = pack2x16unorm(rect.xy);
-    out.flat_data.w = pack2x16unorm(rect.zw);
+    out.flat_data.z = pack_unorms(rect.xy);
+    out.flat_data.w = pack_unorms(rect.zw);
     return out;
 }
 @fragment fn fs_weather(in: Out) -> @location(0) vec4<f32> {
@@ -710,4 +769,100 @@ fn weather_color(in: Out) -> vec4<f32> {
     let f = max(linear_fog(in.back_fog_x.w, globals.fog.x, globals.fog.y),
                 linear_fog(in.light_fog_y.w, globals.fog.z, globals.fog.w));
     return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
+}
+
+// The classic pass draws a sparse rain or snow texture as its visible streaks
+// only (weather.rs `streaks`): one instance a column, one quad per streak and
+// texture repeat, rasterizing the same texels vanilla's one quad would keep.
+struct WeatherCover {
+    // x: rectangles, y: copies across (rain's u stays in one repeat, snow drifts).
+    info: vec4<u32>,
+    // Texels of the sprite: x0, y0, x1, y1.
+    rects: array<vec4<u32>, 256>,
+}
+@group(2) @binding(0) var<uniform> weather_cover: WeatherCover;
+struct StreakOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    // The sprite's size in .xy; its origin less this quad's whole repeats in .zw.
+    @location(1) @interpolate(flat) sprite: vec4<i32>,
+    // This quad's texels, counted from uv 0: x0, y0, x1, y1.
+    @location(2) @interpolate(flat) bounds: vec4<i32>,
+    @location(3) color: vec4<f32>,
+    // Lightmap rgb and alpha.
+    @location(4) light: vec4<f32>,
+    // Spherical and cylindrical fog distances.
+    @location(5) fog: vec2<f32>,
+}
+@vertex fn vs_weather_streaks(@builtin(vertex_index) index: u32,
+    @location(0) top_left: vec3<f32>, @location(1) uv0: vec2<f32>,
+    @location(2) rect: vec4<f32>, @location(3) animation: vec4<f32>,
+    @location(4) bases: vec4<u32>, @location(5) color: vec4<f32>,
+    @location(6) light: vec4<u32>, @location(7) snow: u32,
+    @location(8) bottom_right: vec3<f32>, @location(9) uv1: vec2<f32>) -> StreakOut {
+    var out: StreakOut;
+    let slot = index / 4u;
+    let corner = index % 4u;
+    let count = weather_cover.info.x;
+    let streak = vec4<i32>(weather_cover.rects[slot % count]);
+    let copy = slot / count;
+    let phase = weather_phase(animation, bases, snow, weather_time.values);
+    let a0 = uv0 + phase;
+    let a1 = uv1 + phase;
+    let size = vec2<f32>(textureDimensions(atlas));
+    let extent = max(vec2<i32>(round(rect.zw * size)), vec2(1));
+    let repeat = vec2<i32>(floor(a0))
+        + vec2<i32>(vec2(copy % weather_cover.info.y, copy / weather_cover.info.y));
+    let lo = repeat * extent + streak.xy;
+    let hi = repeat * extent + streak.zw;
+    // A quarter texel of margin, so rounding can't lose an edge pixel; the
+    // fragment's texel bounds keep neighbours from blending a texel twice.
+    let a = clamp((vec2<f32>(lo) - 0.25) / vec2<f32>(extent), a0, a1);
+    let b = clamp((vec2<f32>(hi) + 0.25) / vec2<f32>(extent), a0, a1);
+    if any(b <= a) {
+        out.clip = vec4(0.0);
+        return out;
+    }
+    let at = vec2(corner == 1u || corner == 2u, corner >= 2u);
+    let uv = select(a, b, at);
+    let s = select((uv - a0) / (a1 - a0), vec2(1.0), uv == a1);
+    let position = vec3(
+        top_left.x * (1.0 - s.x) + bottom_right.x * s.x,
+        top_left.y * (1.0 - s.y) + bottom_right.y * s.y,
+        top_left.z * (1.0 - s.x) + bottom_right.z * s.x);
+    let v = entity_vertex(position, uv, 0u, color, light, vec4(0.0));
+    out.clip = v.clip;
+    out.uv = uv;
+    out.sprite = vec4(extent, vec2<i32>(round(rect.xy * size)) - repeat * extent);
+    out.bounds = vec4(lo, hi);
+    out.color = v.color;
+    out.light = vec4(v.light_fog_y.xyz, v.light_alpha);
+    // Fog distances as the whole column's two triangles interpolate them.
+    let p0 = top_left - globals.view_origin.xyz;
+    let p2 = bottom_right - globals.view_origin.xyz;
+    let p1 = vec3(p2.x, p0.y, p2.z);
+    let p3 = vec3(p0.x, p2.y, p0.z);
+    let f0 = weather_fog_distances(p0);
+    let f2 = weather_fog_distances(p2);
+    if s.y <= s.x {
+        let f1 = weather_fog_distances(p1);
+        out.fog = f0 + (f1 - f0) * s.x + (f2 - f1) * s.y;
+    } else {
+        let f3 = weather_fog_distances(p3);
+        out.fog = f0 + (f3 - f0) * s.y + (f2 - f3) * s.x;
+    }
+    return out;
+}
+fn weather_fog_distances(eye: vec3<f32>) -> vec2<f32> {
+    return vec2(length(eye), max(length(eye.xz), abs(eye.y)));
+}
+@fragment fn fs_weather_streaks(in: StreakOut) -> @location(0) vec4<f32> {
+    let texel = vec2<i32>(floor(in.uv * vec2<f32>(in.sprite.xy)));
+    if any(texel < in.bounds.xy) || any(texel >= in.bounds.zw) { discard; }
+    var color = textureLoad(atlas, in.sprite.zw + texel, 0) * in.color;
+    if color.a < 0.1 { discard; }
+    color *= in.light;
+    let f = max(linear_fog(in.fog.x, globals.fog.x, globals.fog.y),
+                linear_fog(in.fog.y, globals.fog.z, globals.fog.w));
+    return frame_stored(vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a));
 }

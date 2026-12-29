@@ -103,8 +103,7 @@ impl Game<'_> {
                 let seed = match seed {
                     Some(seed) => seed,
                     None => {
-                        let Some(seed) =
-                            self.lan.as_ref().map(|host| host.hub.next_sound_seed())
+                        let Some(seed) = self.lan.as_ref().map(|host| host.hub.next_sound_seed())
                         else {
                             return;
                         };
@@ -587,7 +586,7 @@ mod tests {
             seed: 0,
             max_players: 4,
             integrated: true,
-            levels: game.level_shapes,
+            levels: game.level_shapes.clone(),
             level_seeds: game.levels.runtime.seeds(),
         };
         let settings = LanSettings {

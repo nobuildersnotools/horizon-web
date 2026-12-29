@@ -20,6 +20,7 @@ pub mod box_memo;
 pub mod brake;
 pub mod carried_sync;
 pub mod chunk_cache;
+pub mod chunk_ref;
 pub mod chunk_watch;
 pub mod chunks;
 pub mod clientbound_rewriter;
@@ -39,6 +40,7 @@ mod flood;
 pub mod forwarding;
 #[cfg(test)]
 pub(crate) mod fuzz_rng;
+pub mod geysers;
 pub mod guest;
 pub mod guest_list;
 pub mod handoff;
@@ -46,6 +48,7 @@ pub mod handshake_gate;
 pub mod hub;
 pub mod import;
 mod io_pool;
+pub mod lids;
 pub mod menu;
 pub mod menu_extra_rev;
 pub mod outgoing_watch;
@@ -65,6 +68,7 @@ mod recording;
 mod registry_names;
 mod restart;
 pub mod scoreboard;
+mod solids;
 mod sound_order;
 mod terrain_view;
 pub mod tracking;
@@ -81,6 +85,7 @@ use horizon_protocol::{
     GAME_VERSION, PROTOCOL_VERSION, crypto::uuid_string, packets::configuration::ClientInformation,
     text::translatable,
 };
+pub use io_pool::wait_for_disconnects;
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -343,6 +348,12 @@ pub struct NetConfig {
     /// allowed-connection-ids (empty: no gate): when non-empty, status and login handshakes
     /// must carry a matching `_id` query in their host.
     pub allowed_connection_ids: Vec<String>,
+    /// status-contact-details (empty: omitted): sent in the status response JSON
+    /// under `contact`, so server listings can show how to reach the owners.
+    pub status_contact_details: String,
+    /// enable-legacy-status: answer pre-1.7 (`0xFE`) legacy status pings, on top
+    /// of `enable_status` (vanilla's default is on).
+    pub enable_legacy_status: bool,
     pub hide_online_players: bool,
     /// server-icon.png (64x64 PNG bytes).
     pub favicon: Option<Vec<u8>>,
@@ -430,6 +441,8 @@ impl NetConfig {
             rate_limit: 0,
             enable_status: true,
             allowed_connection_ids: Vec::new(),
+            status_contact_details: String::new(),
+            enable_legacy_status: true,
             hide_online_players: false,
             favicon: None,
             secure_chat: None,
@@ -551,6 +564,8 @@ pub struct Shared {
     /// serves it.
     pub far: Option<crate::lod_net::Front>,
     motd: Mutex<String>,
+    /// The hashes of the chunks sent, for clients that keep them (`chunk_ref`).
+    pub chunk_refs: chunk_ref::Server,
     max_players: AtomicUsize,
     hide_online_players: AtomicBool,
     enable_status: AtomicBool,
@@ -721,9 +736,7 @@ impl Shared {
         // `isSingleplayerOwner`) is refused while a player of that name is online.
         if let Some((owner, _)) = &self.config.singleplayer_profile
             && owner.eq_ignore_ascii_case(name)
-            && self
-                .online
-                .lock()
+            && horizon_os::sync::lock(&self.online)
                 .unwrap()
                 .iter()
                 .any(|(_, online, _)| online.eq_ignore_ascii_case(name))
@@ -928,8 +941,8 @@ impl Shared {
             hide_players: false,
         }
     }
-    /// `ServerStatus.CODEC`: the description, players with their sample, version, favicon and
-    /// enforcesSecureChat when true.
+    /// `ServerStatus.CODEC`: the description, players with their sample, version, favicon,
+    /// enforcesSecureChat when true and contact when configured.
     pub fn render_status(&self, parts: &StatusParts, protocol: i32) -> String {
         use crate::server::json::Json;
         let mut status = vec![("description".to_owned(), parts.description.clone())];
@@ -976,6 +989,25 @@ impl Shared {
         if self.config.enforces_secure_chat() {
             status.push(("enforcesSecureChat".to_owned(), Json::Bool(true)));
         }
+        if !self.config.status_contact_details.is_empty() {
+            status.push((
+                "contact".to_owned(),
+                Json::String(self.config.status_contact_details.clone()),
+            ));
+            // Vanilla's stringUtf8(32767) counts UTF-16 units: a contact that
+            // pushes the whole answer past it would make every ping unreadable,
+            // so it is dropped (logged once) and the rest still answers. This
+            // covers status_for's plain and fallback answers too, which render
+            // through here.
+            let encoded = Json::Object(status.clone()).compact();
+            if encoded.encode_utf16().count() > STATUS_ANSWER_LIMIT {
+                static CONTACT_TOO_LONG: AtomicBool = AtomicBool::new(false);
+                if !CONTACT_TOO_LONG.swap(true, Ordering::Relaxed) {
+                    log::warn!("[lan] status-contact-details too long; omitting contact");
+                }
+                status.pop();
+            }
+        }
         Json::Object(status).compact()
     }
     /// Whether a mod listens to `server_list_ping` (the game sets it each tick).
@@ -984,8 +1016,7 @@ impl Shared {
     }
     /// The status requests the game has to put to the mods, oldest first.
     pub fn take_status_asks(&self) -> Vec<StatusAsk> {
-        self.status_asks
-            .lock()
+        horizon_os::sync::lock(&self.status_asks)
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)
             .collect()
@@ -1078,6 +1109,8 @@ pub struct RosterEntry {
     pub info: play::PlayerInfo,
     pub latency: Arc<std::sync::atomic::AtomicI32>,
     pub permission: u8,
+    /// The debug sample subscriptions the player asked for, kept for emitters on other hubs.
+    pub debug_subscriptions: Vec<i32>,
     /// The player's client chat visibility (`0` = full chat, `1` = system only, `2` = hidden).
     pub chat_visibility: i32,
     /// The scoreboard as this player's client has it, while the player is in another hub than the one whose tick
@@ -1104,10 +1137,16 @@ impl RosterEntry {
 pub struct RosterPlace {
     pub dimension: horizon_core::LevelName,
     pub position: [f64; 3],
+    /// Their eyes above `position`, by their pose.
+    pub eye_height: f64,
     pub rotation: [f32; 2],
     /// Their health and game mode then, for the native mods of the other hubs (`FarPlayer`).
     pub health: f32,
     pub game_mode: i32,
+    /// They watch the End credits, out of every level (`Guest::won_game`).
+    pub won_game: bool,
+    /// Whether this player's pearl may leave the End from another region.
+    pub seen_credits: bool,
 }
 
 /// A player another hub holds, as the roster has them: what a native mod running in this hub reads of them
@@ -1177,26 +1216,6 @@ impl SystemLine {
     pub const fn bit(self) -> u8 {
         1 << self as u8
     }
-    /// The name a mod uses: `join`, `leave`, `death`, `advancement` or `whisper`.
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "join" => Self::Join,
-            "leave" => Self::Leave,
-            "death" => Self::Death,
-            "advancement" => Self::Advancement,
-            "whisper" => Self::Whisper,
-            _ => return None,
-        })
-    }
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Join => "join",
-            Self::Leave => "leave",
-            Self::Death => "death",
-            Self::Advancement => "advancement",
-            Self::Whisper => "whisper",
-        }
-    }
 }
 
 /// The most changes [`SharedNames`] keeps; a hub further behind copies the whole set.
@@ -1230,9 +1249,7 @@ impl Shared {
     }
     /// The scoreboard a player's client has, kept here while a region holds the player.
     pub fn roster_lend_scoreboard(&self, conn: u32, view: scoreboard::View) {
-        if let Some(e) = self
-            .roster
-            .lock()
+        if let Some(e) = horizon_os::sync::lock(&self.roster)
             .unwrap()
             .iter_mut()
             .find(|e| e.conn == conn)
@@ -1243,9 +1260,7 @@ impl Shared {
     /// The scoreboard a player's client has, kept while another game holds them, unless the entry keeps one
     /// already (a player handed on from one region to another: the kept view is the one the server updates).
     pub fn roster_keep_scoreboard(&self, conn: u32, view: &scoreboard::View) {
-        if let Some(e) = self
-            .roster
-            .lock()
+        if let Some(e) = horizon_os::sync::lock(&self.roster)
             .unwrap()
             .iter_mut()
             .find(|e| e.conn == conn && e.scoreboard.is_none())
@@ -1255,8 +1270,7 @@ impl Shared {
     }
     /// The scoreboard kept for a player coming home (and the entry stops keeping one).
     pub fn roster_return_scoreboard(&self, conn: u32) -> Option<scoreboard::View> {
-        self.roster
-            .lock()
+        horizon_os::sync::lock(&self.roster)
             .unwrap()
             .iter_mut()
             .find(|e| e.conn == conn)
@@ -1264,9 +1278,7 @@ impl Shared {
     }
     /// Sends the scoreboard changes since each kept view to the players whose connection `own` does not hold.
     pub fn roster_sync_scoreboard(&self, own: impl Fn(u32) -> bool, view: &scoreboard::View) {
-        for e in self
-            .roster
-            .lock()
+        for e in horizon_os::sync::lock(&self.roster)
             .unwrap()
             .iter_mut()
             .filter(|e| !own(e.conn))
@@ -1301,6 +1313,35 @@ impl Shared {
             }
         }
     }
+    /// Replaces the debug sample subscriptions kept for a player in the roster.
+    pub fn roster_set_debug_subscriptions(&self, conn: u32, subscriptions: &[i32]) {
+        let mut roster = self.roster.lock().unwrap();
+        if let Some(entry) = roster.iter_mut().find(|entry| entry.conn == conn) {
+            entry.debug_subscriptions.clear();
+            entry.debug_subscriptions.extend_from_slice(subscriptions);
+        }
+    }
+    /// Subscribers of `subscription` held by other hubs, before the permission gate:
+    /// `(conn, uuid, permission, sender)`.
+    pub fn roster_debug_targets(
+        &self,
+        subscription: i32,
+        own: impl Fn(u32) -> bool,
+    ) -> Vec<(u32, u128, u8, PlayerSender)> {
+        horizon_os::sync::lock(&self.roster)
+            .unwrap()
+            .iter()
+            .filter(|entry| !own(entry.conn) && entry.debug_subscriptions.contains(&subscription))
+            .map(|entry| {
+                (
+                    entry.conn,
+                    entry.uuid,
+                    entry.permission,
+                    entry.sender.clone(),
+                )
+            })
+            .collect()
+    }
     pub fn roster_has(&self, conn: u32) -> bool {
         self.roster.lock().unwrap().iter().any(|e| e.conn == conn)
     }
@@ -1315,7 +1356,7 @@ impl Shared {
     /// Brings the entries `update` changes up to date, before anyone is told: who is sent an entry from
     /// now on gets it as it is. The latency is always read anew ([`RosterEntry::info_now`]).
     fn roster_update(&self, update: &play::PlayerInfoUpdate) {
-        let mut roster = self.roster.lock().unwrap();
+        let mut roster = horizon_os::sync::lock(&self.roster).unwrap();
         let mut changed = false;
         for new in &update.entries {
             for e in roster.iter_mut().filter(|e| e.uuid == new.uuid) {
@@ -1352,8 +1393,7 @@ impl Shared {
         own: impl Fn(u32) -> bool,
         hit: impl Fn(&RosterEntry) -> bool,
     ) -> Option<FarPlayer> {
-        self.roster
-            .lock()
+        horizon_os::sync::lock(&self.roster)
             .unwrap()
             .iter()
             .find(|e| !own(e.conn) && hit(e))
@@ -1361,8 +1401,7 @@ impl Shared {
     }
     /// Every player of the other hubs, in the roster's order.
     pub fn roster_far_all(&self, own: impl Fn(u32) -> bool) -> Vec<FarPlayer> {
-        self.roster
-            .lock()
+        horizon_os::sync::lock(&self.roster)
             .unwrap()
             .iter()
             .filter(|e| !own(e.conn))
@@ -1381,8 +1420,7 @@ impl Shared {
     /// The far-terrain seat of `conn` if they are in the roster for `dimension` (or have no
     /// recorded place yet), so a terrain-view change on another hub can unsettle it at once.
     pub fn roster_far_seat(&self, conn: u32, dimension: &str) -> Option<Arc<crate::lod_net::Seat>> {
-        self.roster
-            .lock()
+        horizon_os::sync::lock(&self.roster)
             .unwrap()
             .iter()
             .find(|e| {
@@ -1399,16 +1437,14 @@ impl Shared {
     }
     /// Whether `uuid` asked not to be sent the server line `line`.
     pub fn hides_line(&self, uuid: u128, line: SystemLine) -> bool {
-        self.hidden_lines
-            .lock()
+        horizon_os::sync::lock(&self.hidden_lines)
             .unwrap()
             .get(&uuid)
             .is_some_and(|mask| mask & line.bit() != 0)
     }
     /// The lines `uuid` asked not to be sent, as [`SystemLine::bit`]s.
     pub fn hidden_lines_of(&self, uuid: u128) -> u8 {
-        self.hidden_lines
-            .lock()
+        horizon_os::sync::lock(&self.hidden_lines)
             .unwrap()
             .get(&uuid)
             .copied()
@@ -1478,8 +1514,7 @@ impl Shared {
     }
     /// The roster entries whose connection `own` does not hold: the players of the other hubs.
     pub fn roster_others(&self, own: impl Fn(u32) -> bool) -> Vec<RosterEntry> {
-        self.roster
-            .lock()
+        horizon_os::sync::lock(&self.roster)
             .unwrap()
             .iter()
             .filter(|e| !own(e.conn))
@@ -1543,6 +1578,7 @@ impl Lan {
         let shared = Arc::new(Shared {
             payload_local: crate::raw_payloads::Local::capture(crate::raw_payloads::Side::Server)
                 .map_err(io::Error::other)?,
+            chunk_refs: Default::default(),
             sync: Mutex::new(sync),
             events: tx,
             motd: Mutex::new(config.motd.clone()),
@@ -1812,9 +1848,7 @@ struct Counted(Arc<Shared>, IpAddr, u64, Arc<Pending>);
 impl Drop for Counted {
     fn drop(&mut self) {
         self.0.give_back(&self.3);
-        self.0
-            .waiting
-            .lock()
+        horizon_os::sync::lock(&self.0.waiting)
             .unwrap_or_else(|e| e.into_inner())
             .retain(|w| w.pending.id != self.2);
         let mut by = self.0.by_address.lock().unwrap_or_else(|e| e.into_inner());
@@ -1867,8 +1901,7 @@ impl Shared {
             let n = reserved(&r) + 1;
             r.insert(key, n);
         }
-        self.tally
-            .lock()
+        horizon_os::sync::lock(&self.tally)
             .unwrap_or_else(|e| e.into_inner())
             .opened();
         self.connections.fetch_add(1, Ordering::AcqRel);
@@ -1999,17 +2032,13 @@ impl Shared {
             return;
         };
         let mut waiting = [0; 3];
-        for &n in self
-            .reserved
-            .lock()
+        for &n in horizon_os::sync::lock(&self.reserved)
             .unwrap_or_else(|e| e.into_inner())
             .values()
         {
             waiting[n.clamp(1, 3) - 1] += 1;
         }
-        let silent = self
-            .waiting
-            .lock()
+        let silent = horizon_os::sync::lock(&self.waiting)
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|w| {
@@ -2075,9 +2104,7 @@ impl Shared {
         let most = self.max_players().saturating_add(SPARE_CONNECTIONS);
         let not_admitted = self.waiting.lock().unwrap_or_else(|e| e.into_inner()).len();
         let closing = self.closing.load(Ordering::Acquire);
-        let mut held: Vec<(IpAddr, usize)> = self
-            .by_address
-            .lock()
+        let mut held: Vec<(IpAddr, usize)> = horizon_os::sync::lock(&self.by_address)
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(&ip, &n)| (ip, n))
@@ -2359,6 +2386,12 @@ pub(super) fn test_loopback() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use horizon_protocol::{
+        connection::Connection,
+        crypto::offline_uuid,
+        packets::{Empty, configuration as cfg, handshake, login, status},
+    };
+
     #[test]
     #[ignore = "daily"]
     fn a_local_server_accepts_only_the_requested_loopback_address() {
@@ -2420,7 +2453,6 @@ mod tests {
 
     use super::conn::MEMORY_ADDRESS;
     use super::*;
-    use horizon_os::time::Instant;
     use std::io::Read;
 
     #[test]
@@ -3154,11 +3186,130 @@ mod tests {
         assert_eq!(reply.motd, "Allowed");
     }
 
+    /// status-contact-details: omitted from the status JSON while empty, and
+    /// JSON-escaped under `contact` when set.
+    #[test]
+    fn status_contact_details_omitted_when_empty_and_escaped_when_set() {
+        let plain = Lan::start_with(
+            Arc::new(data::SyncData::empty()),
+            NetConfig::loopback(0, "Plain".into(), 20),
+        )
+        .unwrap();
+        assert!(
+            !plain.shared.status_json().contains("\"contact\""),
+            "an empty contact stays out of the status JSON"
+        );
+
+        let config = NetConfig {
+            status_contact_details: "say \"hi\"\nthen bye".into(),
+            ..NetConfig::loopback(0, "Contacted".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let json = lan.shared.status_json();
+        assert!(
+            json.contains("\"contact\":\"say \\\"hi\\\"\\nthen bye\""),
+            "contact is escaped into the status JSON: {json}"
+        );
+
+        let config = NetConfig {
+            status_contact_details: "a".repeat(32_768),
+            ..NetConfig::loopback(0, "Huge".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let json = lan.shared.status_json();
+        assert!(
+            !json.contains("\"contact\""),
+            "an oversized contact is omitted"
+        );
+        assert!(
+            json.encode_utf16().count() <= STATUS_ANSWER_LIMIT,
+            "the answer stays within the status string limit"
+        );
+        assert!(
+            json.contains("Huge"),
+            "the rest of the answer survives: {json}"
+        );
+    }
+
+    /// enable-legacy-status: off silences only the `0xFE` ping (modern status
+    /// still answers); enable-status off silences both.
+    #[test]
+    fn enable_legacy_status_gates_only_the_legacy_ping() {
+        use std::io::Write;
+
+        let timeout = Duration::from_secs(5);
+        let legacy_reads_empty = |address: &str| {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket.set_read_timeout(Some(timeout)).unwrap();
+            socket.write_all(&[0xFE, 1]).unwrap();
+            socket.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut byte = [0];
+            socket.read(&mut byte).unwrap()
+        };
+        let modern_status = |address: &str, port: u16| -> Result<String, String> {
+            let mut c = Connection::connect("127.0.0.1", port, timeout)
+                .map_err(|error| error.to_string())?;
+            c.reader
+                .set_read_timeout(Some(timeout))
+                .map_err(|error| error.to_string())?;
+            c.send(
+                &handshake::Serverbound::Intention(handshake::Intention {
+                    protocol: horizon_protocol::PROTOCOL_VERSION,
+                    host: address.into(),
+                    port,
+                    intent: handshake::STATUS,
+                })
+                .encode(),
+            )
+            .map_err(|error| error.to_string())?;
+            c.send(&status::Serverbound::StatusRequest(Empty).encode())
+                .map_err(|error| error.to_string())?;
+            let (id, payload) = c.recv().map_err(|error| error.to_string())?;
+            match status::Clientbound::decode(id, &payload) {
+                Ok(status::Clientbound::StatusResponse(response)) => Ok(response.json),
+                Ok(other) => Err(format!("unexpected status packet {other:?}")),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+
+        let config = NetConfig {
+            enable_legacy_status: false,
+            ..NetConfig::loopback(0, "Modern".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let address = format!("127.0.0.1:{}", lan.port);
+        assert_eq!(
+            legacy_reads_empty(&address),
+            0,
+            "the legacy ping gets no reply"
+        );
+        let json = modern_status(&address, lan.port).unwrap();
+        assert!(
+            json.contains("Modern"),
+            "modern status still answers: {json}"
+        );
+
+        let config = NetConfig {
+            enable_status: false,
+            ..NetConfig::loopback(0, "Quiet".into(), 20)
+        };
+        let lan = Lan::start_with(Arc::new(data::SyncData::empty()), config).unwrap();
+        let address = format!("127.0.0.1:{}", lan.port);
+        assert_eq!(
+            legacy_reads_empty(&address),
+            0,
+            "the legacy ping gets no reply"
+        );
+        assert!(
+            modern_status(&address, lan.port).is_err(),
+            "modern status is silenced too"
+        );
+    }
+
     /// allowed-connection-ids gates status and login: a handshake without a matching
     /// `_id` query closes (status) or disconnects (login), while the listed id proceeds.
     #[test]
     fn allowed_connection_ids_gate_status_and_login() {
-        use horizon_protocol::packets::{Empty, handshake, login, status};
         let config = NetConfig {
             announce: false,
             listen: false,
@@ -3171,7 +3322,7 @@ mod tests {
             let (client, server) = socket_pair();
             let thread =
                 admit(shared, server, SocketAddr::new(ip.parse().unwrap(), 25565)).expect("served");
-            let mut c = horizon_protocol::connection::Connection::from_stream(client).unwrap();
+            let mut c = Connection::from_stream(client).unwrap();
             c.reader
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
@@ -3260,6 +3411,51 @@ mod tests {
         (lan, lines)
     }
 
+    fn start_guest_login(client: TcpStream, name: &str) -> Connection {
+        let mut c = Connection::from_stream(client).unwrap();
+        c.reader
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        for packet in [
+            handshake::Serverbound::Intention(handshake::Intention {
+                protocol: horizon_protocol::PROTOCOL_VERSION,
+                host: "127.0.0.1".into(),
+                port: 0,
+                intent: handshake::LOGIN,
+            })
+            .encode(),
+            login::Serverbound::Hello(login::ServerHello {
+                name: name.into(),
+                uuid: offline_uuid(name),
+            })
+            .encode(),
+        ] {
+            c.send(&packet).unwrap();
+        }
+        c
+    }
+
+    fn finish_guest_login(c: &mut Connection) {
+        let mut threshold = None;
+        let options = loop {
+            let (id, body) = c.recv().unwrap();
+            match login::Clientbound::decode(id, &body).unwrap() {
+                login::Clientbound::SetupCompression(t) => threshold = Some(t.threshold),
+                login::Clientbound::LoginFinished(done) => break done.options,
+                other => panic!("unexpected login packet {other:?}"),
+            }
+        };
+        // LoginFinished's options turn compression on around the acknowledgement.
+        horizon_protocol::login_client::apply_connection_options(
+            c,
+            options,
+            threshold,
+            None,
+            &login::Serverbound::LoginAcknowledged(Empty).encode(),
+        )
+        .unwrap();
+    }
+
     /// A connected pair of sockets: the client's end and the server's.
     fn socket_pair() -> (TcpStream, TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3273,8 +3469,7 @@ mod tests {
 
     /// Sends a status handshake and request from `client` and reads the answer.
     fn status_request(client: TcpStream) -> horizon_protocol::connection::Connection {
-        use horizon_protocol::packets::{Empty, handshake, status};
-        let mut c = horizon_protocol::connection::Connection::from_stream(client).unwrap();
+        let mut c = Connection::from_stream(client).unwrap();
         c.send(
             &handshake::Serverbound::Intention(handshake::Intention {
                 protocol: horizon_protocol::PROTOCOL_VERSION,
@@ -3660,7 +3855,6 @@ mod tests {
     /// Server-list pings, however many, are answered and never strikes.
     #[test]
     fn twenty_status_pings_in_a_minute_are_answered() {
-        use horizon_protocol::packets::status;
         let (lan, _) = flood_lan(true);
         let public = SocketAddr::new(ip("203.0.113.11"), 40000);
         for n in 0..20 {
@@ -3746,11 +3940,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_blocked_report_leaves_the_players_socket_served() {
-        use horizon_protocol::{
-            connection::Connection,
-            crypto::offline_uuid,
-            packets::{Empty, configuration as cfg, handshake, login, play},
-        };
         use std::sync::{Condvar, mpsc};
         let (blocked, writing) = mpsc::channel();
         let blocked = Mutex::new(blocked);
@@ -3788,44 +3977,8 @@ mod tests {
             SocketAddr::new(ip("198.51.100.41"), 40000),
         )
         .expect("served");
-        let mut c = Connection::from_stream(client).unwrap();
-        c.reader
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        for packet in [
-            handshake::Serverbound::Intention(handshake::Intention {
-                protocol: horizon_protocol::PROTOCOL_VERSION,
-                host: "127.0.0.1".into(),
-                port: 0,
-                intent: handshake::LOGIN,
-            })
-            .encode(),
-            login::Serverbound::Hello(login::ServerHello {
-                name: "Guest".into(),
-                uuid: offline_uuid("Guest"),
-            })
-            .encode(),
-        ] {
-            c.send(&packet).unwrap();
-        }
-        let mut threshold = None;
-        let options = loop {
-            let (id, body) = c.recv().unwrap();
-            match login::Clientbound::decode(id, &body).unwrap() {
-                login::Clientbound::SetupCompression(t) => threshold = Some(t.threshold),
-                login::Clientbound::LoginFinished(done) => break done.options,
-                other => panic!("unexpected login packet {other:?}"),
-            }
-        };
-        // LoginFinished's options turn compression on around the acknowledgement.
-        horizon_protocol::login_client::apply_connection_options(
-            &mut c,
-            options,
-            threshold,
-            None,
-            &login::Serverbound::LoginAcknowledged(Empty).encode(),
-        )
-        .unwrap();
+        let mut c = start_guest_login(client, "Guest");
+        finish_guest_login(&mut c);
         loop {
             let (id, body) = c.recv().unwrap();
             match cfg::Clientbound::decode(id, &body).unwrap() {
@@ -3901,11 +4054,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_full_server_never_closes_an_admitted_login() {
-        use horizon_protocol::{
-            connection::Connection,
-            crypto::offline_uuid,
-            packets::{Empty, configuration as cfg, handshake, login},
-        };
         let config = NetConfig {
             announce: false,
             listen: false,
@@ -3920,44 +4068,8 @@ mod tests {
         let rest: Vec<Counted> = (1..most)
             .map(|_| shared.count(ip("127.0.0.1")).unwrap())
             .collect();
-        let mut c = Connection::from_stream(client).unwrap();
-        c.reader
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        for packet in [
-            handshake::Serverbound::Intention(handshake::Intention {
-                protocol: horizon_protocol::PROTOCOL_VERSION,
-                host: "127.0.0.1".into(),
-                port: 0,
-                intent: handshake::LOGIN,
-            })
-            .encode(),
-            login::Serverbound::Hello(login::ServerHello {
-                name: "Guest".into(),
-                uuid: offline_uuid("Guest"),
-            })
-            .encode(),
-        ] {
-            c.send(&packet).unwrap();
-        }
-        let mut threshold = None;
-        let options = loop {
-            let (id, body) = c.recv().unwrap();
-            match login::Clientbound::decode(id, &body).unwrap() {
-                login::Clientbound::SetupCompression(t) => threshold = Some(t.threshold),
-                login::Clientbound::LoginFinished(done) => break done.options,
-                other => panic!("unexpected login packet {other:?}"),
-            }
-        };
-        // LoginFinished's options turn compression on around the acknowledgement.
-        horizon_protocol::login_client::apply_connection_options(
-            &mut c,
-            options,
-            threshold,
-            None,
-            &login::Serverbound::LoginAcknowledged(Empty).encode(),
-        )
-        .unwrap();
+        let mut c = start_guest_login(client, "Guest");
+        finish_guest_login(&mut c);
         let packs = loop {
             let (id, body) = c.recv().unwrap();
             match cfg::Clientbound::decode(id, &body).unwrap() {
@@ -3990,11 +4102,6 @@ mod tests {
     /// longer keeps a stalled session in a place for good.
     #[test]
     fn a_login_that_trickles_bytes_is_closed_and_its_place_given_back() {
-        use horizon_protocol::{
-            connection::Connection,
-            crypto::offline_uuid,
-            packets::{Empty, configuration as cfg, handshake, login},
-        };
         use std::io::Write;
         let config = NetConfig {
             announce: false,
@@ -4008,44 +4115,8 @@ mod tests {
         let mut raw = client.try_clone().unwrap();
         let thread =
             admit(shared, server, SocketAddr::new(ip("198.51.100.43"), 40000)).expect("served");
-        let mut c = Connection::from_stream(client).unwrap();
-        c.reader
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        for packet in [
-            handshake::Serverbound::Intention(handshake::Intention {
-                protocol: horizon_protocol::PROTOCOL_VERSION,
-                host: "127.0.0.1".into(),
-                port: 0,
-                intent: handshake::LOGIN,
-            })
-            .encode(),
-            login::Serverbound::Hello(login::ServerHello {
-                name: "Slow".into(),
-                uuid: offline_uuid("Slow"),
-            })
-            .encode(),
-        ] {
-            c.send(&packet).unwrap();
-        }
-        let mut threshold = None;
-        let options = loop {
-            let (id, body) = c.recv().unwrap();
-            match login::Clientbound::decode(id, &body).unwrap() {
-                login::Clientbound::SetupCompression(t) => threshold = Some(t.threshold),
-                login::Clientbound::LoginFinished(done) => break done.options,
-                other => panic!("unexpected login packet {other:?}"),
-            }
-        };
-        // LoginFinished's options turn compression on around the acknowledgement.
-        horizon_protocol::login_client::apply_connection_options(
-            &mut c,
-            options,
-            threshold,
-            None,
-            &login::Serverbound::LoginAcknowledged(Empty).encode(),
-        )
-        .unwrap();
+        let mut c = start_guest_login(client, "Slow");
+        finish_guest_login(&mut c);
         loop {
             let (id, body) = c.recv().unwrap();
             if let cfg::Clientbound::SelectKnownPacks(_) =
@@ -4090,15 +4161,7 @@ mod tests {
     /// progress: the configuration's deadline still closes it and gives its place back.
     #[test]
     fn a_login_that_stops_reading_in_configuration_loses_its_place_at_the_deadline() {
-        use horizon_protocol::{
-            connection::Connection,
-            crypto::offline_uuid,
-            packets::{
-                Empty,
-                configuration::{self, ServerLink, ServerLinkKind},
-                handshake, login,
-            },
-        };
+        use horizon_protocol::packets::configuration::{self, ServerLink, ServerLinkKind};
         // Half a megabyte of links, sent uncompressed before the client's first answer.
         let links = (0..32)
             .map(|n| ServerLink {
@@ -4131,26 +4194,7 @@ mod tests {
             .unwrap();
         let thread =
             admit(shared, server, SocketAddr::new(ip("198.51.100.45"), 40000)).expect("served");
-        let mut c = Connection::from_stream(client).unwrap();
-        c.reader
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        for packet in [
-            handshake::Serverbound::Intention(handshake::Intention {
-                protocol: horizon_protocol::PROTOCOL_VERSION,
-                host: "127.0.0.1".into(),
-                port: 0,
-                intent: handshake::LOGIN,
-            })
-            .encode(),
-            login::Serverbound::Hello(login::ServerHello {
-                name: "Stall".into(),
-                uuid: offline_uuid("Stall"),
-            })
-            .encode(),
-        ] {
-            c.send(&packet).unwrap();
-        }
+        let mut c = start_guest_login(client, "Stall");
         let mut threshold = None;
         let options = loop {
             let (id, body) = c.recv().unwrap();
@@ -4199,11 +4243,6 @@ mod tests {
     /// resources (`HORIZON_TEST_RESOURCES`, or the checkout's `.local`); prints its numbers.
     #[test]
     fn the_configuration_payload_of_the_real_data() {
-        use horizon_protocol::{
-            connection::Connection,
-            crypto::offline_uuid,
-            packets::{Empty, configuration as cfg, handshake, login},
-        };
         use std::path::{Path, PathBuf};
         let root = std::env::var_os("HORIZON_TEST_RESOURCES")
             .map(PathBuf::from)
@@ -4329,11 +4368,6 @@ mod tests {
     /// first of the steps the client completes by itself, under the same limit.
     #[test]
     fn a_login_that_trickles_its_acknowledgment_is_closed_and_its_place_given_back() {
-        use horizon_protocol::{
-            connection::Connection,
-            crypto::offline_uuid,
-            packets::{handshake, login},
-        };
         use std::io::Write;
         let config = NetConfig {
             announce: false,
@@ -4347,26 +4381,7 @@ mod tests {
         let mut raw = client.try_clone().unwrap();
         let thread =
             admit(shared, server, SocketAddr::new(ip("198.51.100.44"), 40000)).expect("served");
-        let mut c = Connection::from_stream(client).unwrap();
-        c.reader
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        for packet in [
-            handshake::Serverbound::Intention(handshake::Intention {
-                protocol: horizon_protocol::PROTOCOL_VERSION,
-                host: "127.0.0.1".into(),
-                port: 0,
-                intent: handshake::LOGIN,
-            })
-            .encode(),
-            login::Serverbound::Hello(login::ServerHello {
-                name: "Ack".into(),
-                uuid: offline_uuid("Ack"),
-            })
-            .encode(),
-        ] {
-            c.send(&packet).unwrap();
-        }
+        let mut c = start_guest_login(client, "Ack");
         // 26.4 turns compression on only around the acknowledgement, which this client sends raw.
         loop {
             let (id, body) = c.recv().unwrap();
@@ -4452,7 +4467,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn a_full_server_closes_the_connection_that_waited_longest() {
-        use std::io::Read;
         // With a log writer, as on a dedicated server: making room logs, and must not deadlock.
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let into = lines.clone();

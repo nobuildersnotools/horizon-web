@@ -1,6 +1,6 @@
 //! Exercise the generated proxies and service against the real guest dispatcher, without wasm.
 // Generated fixtures exercise every shape; TODO(arismoko/horizon#2273): make the generator emit clippy-clean code.
-#![allow(clippy::all, unused_comparisons, unreachable_patterns, dead_code)]
+#![allow(clippy::all, unused_comparisons, unreachable_patterns)]
 #![allow(dead_code, unused_variables, unused_mut, unsafe_op_in_unsafe_fn)]
 use mod_api::wire::{Id, Reader, WireError, Writer, guest};
 use mod_api::{Hooks, LoopContext, StructurePiece};
@@ -12,6 +12,8 @@ include!(concat!(env!("OUT_DIR"), "/wire_loopback_hooks.rs"));
 mod boundary {
     include!(concat!(env!("OUT_DIR"), "/wire_host_generated.rs"));
 }
+#[path = "../../src/published_hooks.rs"]
+mod published_hooks;
 // `boundary::serve` grows a frame with every hook, and debug builds overflow libtest's default 2 MiB thread stack.
 // Raise it before main, while the process is still single-threaded, so every test thread reads it (the same
 // constructor pattern as horizon-threads' test_game_dir).
@@ -100,7 +102,7 @@ impl WasmHandler {
                 |r| r.take(),
             )
             .unwrap();
-        boundary::subscriptions_of(owner, names)
+        published_hooks::subscriptions(owner, names, self.module.wire_revision())
     }
 }
 thread_local! {
@@ -114,6 +116,12 @@ impl Drop for TransportScope {
     }
 }
 impl WasmMod {
+    fn wire_revision(&self) -> u32 {
+        OLDER_GUEST
+            .get()
+            .map_or(mod_api::wire::REVISION, |(revision, _)| revision)
+    }
+
     // The synchronous loopback has no competing guest-store owner.
     fn call_payload<R>(
         &self,
@@ -145,7 +153,11 @@ impl WasmMod {
         // Each mock Cx models a fresh store; real stores own their guest string table.
         guest::reset_static_strings();
         let mut cx = Box::new(boundary::Cx::default());
-        cx.frames.push(frame);
+        let older = OLDER_GUEST.get();
+        cx.frames.push(match older {
+            Some((revision, _)) => frame.for_revision(revision),
+            None => frame,
+        });
         cx.module = self as *const Self;
         let pointer = &mut *cx as *mut boundary::Cx;
         let _resources = unsafe { boundary::resource_scope(pointer, true) };
@@ -156,13 +168,17 @@ impl WasmMod {
             LOOPBACK_TRANSPORT.with(|active| active.borrow_mut().replace(transport.clone()));
         let _transport = TransportScope(previous);
         guest::set_transport(Some(transport));
-        let mut input = Writer::new();
+        let mut input =
+            older.map_or_else(Writer::new, |(revision, _)| Writer::for_revision(revision));
         if let Some(handler) = handler {
             input.put(&handler);
         }
         encode(&mut input);
         if input.error().is_some() {
             return None;
+        }
+        if let Some((revision, guest)) = older {
+            return decode(&mut Reader::for_revision(&guest(input.bytes()), revision)).ok();
         }
         prepared_equip::record(id, input.bytes());
         let at = guest::input(input.bytes().len());
@@ -205,6 +221,9 @@ impl WasmMod {
             out.put(&u32::MAX);
             invalid = out.into_bytes();
             invalid.as_slice()
+        } else if let Some(forged) = item_storage_page::FORGED_PAGE.take() {
+            invalid = forged;
+            invalid.as_slice()
         } else {
             bytes
         };
@@ -237,7 +256,7 @@ impl StructurePiece for Piece {
     }
     fn beardifier(&self) -> Option<mod_api::PieceBeardifier> {
         Some(mod_api::PieceBeardifier::new(
-            mod_api::BoundingBox::new([1, 2, 3], [4, 5, 6]),
+            self.bounding_box(),
             mod_api::TerrainAdjustment::BeardThin,
             2,
         ))
@@ -281,10 +300,14 @@ impl mod_api::BlockEntityPart for MachineBlock {
         event.entity.data[0] += 3;
     }
 }
+fn enter_world() -> impl Drop {
+    mod_api::__private::initialize().unwrap();
+    mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World)
+}
+
 #[test]
 fn wire_loopback_machine_tick_uses_checked_snapshot_writeback() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use mod_api::BlockEntityPart;
     let id = guest::add_handler(vec![guest::view::<dyn mod_api::BlockEntityPart>(Arc::new(
         MachineBlock,
@@ -343,8 +366,7 @@ fn wire_loopback_machine_tick_uses_checked_snapshot_writeback() {
 }
 #[test]
 fn borrowed_view_reply_is_byte_identical_to_owned_snapshot() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use horizon_core::nbt::Tag;
     install_counter();
     let stack = mod_api::ItemStack::new(REGISTERED_ITEM.get().unwrap(), 17).unwrap();
@@ -408,8 +430,7 @@ fn static_reply(
 }
 #[test]
 fn static_reply_definitions_are_checked_before_acknowledgement() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     guest::reset_static_strings();
     assert_eq!(
         static_reply(0, 0, None, false),
@@ -478,8 +499,7 @@ fn static_reply_definitions_are_checked_before_acknowledgement() {
 }
 #[test]
 fn static_reply_table_is_bounded() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     guest::reset_static_strings();
     for id in 0..4096 {
         assert_eq!(static_reply(1, id, Some("value"), false).unwrap(), "value");
@@ -490,8 +510,7 @@ fn static_reply_table_is_bounded() {
 }
 #[test]
 fn native_static_reply_resends_until_guest_acknowledges() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use std::cell::Cell;
     struct World(Cell<usize>);
     impl mod_api::Host for World {}
@@ -539,8 +558,7 @@ fn native_static_reply_resends_until_guest_acknowledges() {
 }
 #[test]
 fn native_static_reply_table_refuses_overflow_without_losing_existing_ids() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use std::cell::Cell;
     struct World(Cell<&'static str>);
     impl mod_api::Host for World {}
@@ -588,8 +606,7 @@ fn native_static_reply_table_refuses_overflow_without_losing_existing_ids() {
 }
 #[test]
 fn wire_loopback_readonly_private_projection() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use horizon_core::nbt::Tag;
     struct Client;
     impl mod_api::Host for Client {}
@@ -635,8 +652,7 @@ fn wire_loopback_readonly_private_projection() {
 /// each entry it pushed, after the native one's.
 #[test]
 fn wire_loopback_answered_collect_names_the_guest_mod() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use mod_api::__private::game::RegistrationContextNew;
     let id = |id: &str| mod_api::Identifier::parse(id).unwrap();
     struct First;
@@ -710,10 +726,96 @@ fn wire_loopback_biome_region_declaration_reaches_the_host_bit_exact() {
     assert_eq!(declared[0].id, "wire_test:ember_marsh");
     assert_eq!(declared[0].region, biome_region_registration::region());
 }
+/// The SDK of 7ec3f5b (revision 2) knew an effect tick's first four changes. Its mods' own changes
+/// and `keep` arrive, whatever the list held before them, and what they never saw stays.
+#[test]
+fn wire_loopback_an_older_mod_adds_its_effect_tick_changes() {
+    let _phase = enter_world();
+    use mod_api::EffectTickChange::{Heal, StopNavigation};
+    struct World;
+    impl mod_api::Host for World {}
+    mod_api::impl_host_areas!(World);
+    let mods = [mod_api::ModEntry::new(
+        "wire_test",
+        Box::new(WasmMod {
+            subscribed: &[Some(mod_api::HookId::ApplyEffectTick)],
+            ..Default::default()
+        }),
+    )];
+    mod_api::__private::install_parts(
+        &mods,
+        &mod_api::__private::part_tests::rule_schema(),
+        |_| false,
+    )
+    .unwrap();
+    // The changes as that SDK wrote them: a count, then each change's number and amount.
+    fn list(amounts: &[f32]) -> Vec<u8> {
+        let mut bytes = (amounts.len() as u32).to_le_bytes().to_vec();
+        for amount in amounts {
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(amount.to_le_bytes());
+        }
+        bytes
+    }
+    fn holder() -> mod_api::LivingRef {
+        mod_api::LivingRef::new(mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), 7))
+    }
+    // Its whole answer: the event's own values as they were, `keep` cleared, then its list.
+    fn answer(amounts: &[f32]) -> Vec<u8> {
+        let mut out = Writer::for_revision(2);
+        out.put(&REGISTERED_EFFECT.get().unwrap());
+        out.put(&Some(7i32));
+        out.put(&0i32);
+        out.put(&holder());
+        out.put(&10f32);
+        out.put(&20f32);
+        out.put(&None::<mod_api::PlayerFood>);
+        out.put(&false);
+        [out.into_bytes(), list(amounts)].concat()
+    }
+    let holder = holder();
+    let tick = |mut changes: Vec<mod_api::EffectTickChange>, guest: fn(&[u8]) -> Vec<u8>| {
+        OLDER_GUEST.set(Some((2, guest)));
+        let mut keep = true;
+        mod_api::dispatch_apply_effect_tick(
+            &World,
+            mod_api::__private::ApplyEffectTickCall {
+                effect: REGISTERED_EFFECT.get().unwrap(),
+                dimension: "test:world",
+                entity: Some(7),
+                amplifier: 0,
+                holder,
+                health: 10.,
+                max_health: 20.,
+                food: None,
+                changes: &mut changes,
+                keep: &mut keep,
+            },
+        );
+        OLDER_GUEST.set(None);
+        (changes, keep)
+    };
+    mod_api::testing::with_mods(Arc::from(mods), || {
+        assert_eq!(tick(vec![], |_| answer(&[2.5])), (vec![Heal(2.5)], false));
+        // `StopNavigation` is newer than the mod: it is sent, and hands back, the `Heal` alone.
+        assert_eq!(
+            tick(vec![StopNavigation, Heal(1.0)], |sent| {
+                let known = list(&[1.0]);
+                assert!(sent.windows(known.len()).any(|bytes| bytes == known));
+                answer(&[1.0, 2.5])
+            }),
+            (vec![StopNavigation, Heal(1.0), Heal(2.5)], false)
+        );
+        // A change it was sent and did not hand back as it was refuses its answer.
+        assert_eq!(
+            tick(vec![StopNavigation, Heal(1.0)], |_| { answer(&[4.0, 2.5]) }),
+            (vec![StopNavigation, Heal(1.0)], true)
+        );
+    });
+}
 #[test]
 fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use mod_api::EffectTickChange;
     struct World;
     impl mod_api::Host for World {}
@@ -788,8 +890,7 @@ fn wire_loopback_checked_append_is_atomic_and_bit_exact() {
 }
 #[test]
 fn wire_loopback_optional_borrowed_render_record() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     struct Client;
     impl mod_api::Host for Client {}
     mod_api::impl_host_areas!(Client);
@@ -851,8 +952,7 @@ fn wire_loopback_optional_borrowed_render_record() {
 }
 #[test]
 fn wire_loopback_optional_borrowed_record() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     struct World;
     impl mod_api::Host for World {}
     mod_api::impl_host_areas!(World);
@@ -877,8 +977,7 @@ fn wire_loopback_optional_borrowed_record() {
 }
 #[test]
 fn wire_loopback_item_picked_up_post_carries_the_original_and_writes_back_the_remainder() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     struct World;
     impl mod_api::Host for World {}
     mod_api::impl_host_areas!(World);
@@ -908,8 +1007,7 @@ fn wire_loopback_item_picked_up_post_carries_the_original_and_writes_back_the_re
 }
 #[test]
 fn wire_loopback_item_toss_carries_the_item_entity_and_its_cancel() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     struct World;
     impl mod_api::Host for World {}
     mod_api::impl_host_areas!(World);
@@ -933,8 +1031,7 @@ fn wire_loopback_item_toss_carries_the_item_entity_and_its_cancel() {
 }
 #[test]
 fn wire_loopback_item_picked_up_partial_carries_the_original_and_writes_back_the_remainder() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     struct World;
     impl mod_api::Host for World {}
     mod_api::impl_host_areas!(World);
@@ -961,8 +1058,7 @@ fn wire_loopback_item_picked_up_partial_carries_the_original_and_writes_back_the
 }
 #[test]
 fn wire_loopback_array_of_optional_borrowed_records() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use mod_api::BlockEntityDrawContext;
     struct Draw(bool);
     impl BlockEntityDrawContext for Draw {
@@ -1009,8 +1105,7 @@ fn wire_loopback_array_of_optional_borrowed_records() {
 }
 #[test]
 fn wire_loopback_borrowed_tuple_inside_optional_context() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use mod_api::__private::game::BackendRefOf;
     struct World;
     impl mod_api::Host for World {
@@ -1088,8 +1183,7 @@ fn wire_loopback_borrowed_tuple_inside_optional_context() {
 }
 #[test]
 fn wire_loopback_item_fished_edits_catch() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     struct World;
     impl mod_api::Host for World {}
     mod_api::impl_host_areas!(World);
@@ -1118,8 +1212,7 @@ fn wire_loopback_item_fished_edits_catch() {
 }
 #[test]
 fn wire_loopback_nested_tuple_reference_writes_back() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     let module = WasmMod::default();
     install_counter();
     let mut carried = Some(mod_api::ItemStack::new(REGISTERED_ITEM.get().unwrap(), 1).unwrap());
@@ -1149,6 +1242,9 @@ thread_local! {
     static REGISTERED_ITEM:std::cell::Cell<Option<mod_api::ItemKey>> = const {std::cell::Cell::new(None)};
     static REGISTERED_BLOCK:std::cell::Cell<Option<mod_api::BlockKey>> = const {std::cell::Cell::new(None)};
     static REGISTERED_EFFECT:std::cell::Cell<Option<mod_api::EffectKey>> = const {std::cell::Cell::new(None)};
+    /// A mod built with an earlier revision of the wire form: its answer to a call's bytes.
+    static OLDER_GUEST: std::cell::Cell<Option<(u32, fn(&[u8]) -> Vec<u8>)>> =
+        const { std::cell::Cell::new(None) };
     static APPEND_ATTACK:std::cell::Cell<u8> = const {std::cell::Cell::new(0)};
     static REGISTERED_KIND:std::cell::Cell<Option<mod_api::BlockEntityTypeKey>> = const {std::cell::Cell::new(None)};
     static PICKED_UP_POST: std::cell::Cell<Option<(u128, u32, u32, Option<u32>)>> = const { std::cell::Cell::new(None) };
@@ -1169,8 +1265,7 @@ fn install_counter() {
 }
 #[test]
 fn wire_loopback_registration_attaches_subscribed_part() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     install_counter();
     assert!(
         mod_api::__private::block_entity_types()
@@ -1183,8 +1278,7 @@ fn wire_loopback_registration_attaches_subscribed_part() {
 }
 #[test]
 fn wire_loopback_tagged_frame_enum_preserves_side() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use mod_api::BlockEntityPart;
     install_counter();
     let index = guest::add_handler(vec![guest::view::<dyn mod_api::BlockEntityPart>(Arc::new(
@@ -1211,8 +1305,7 @@ fn wire_loopback_tagged_frame_enum_preserves_side() {
 }
 #[test]
 fn wire_loopback_owned_box_handlers_inside_result_and_vec() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use mod_api::ReloadApply;
     let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut out = Writer::new();
@@ -1258,8 +1351,7 @@ fn wire_loopback_owned_box_handlers_inside_result_and_vec() {
 }
 #[test]
 fn wire_loopback_returned_frame_resource_uses_source_permissions() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     struct Start {
         draws: i64,
     }
@@ -1346,8 +1438,7 @@ fn wire_loopback_returned_frame_resource_uses_source_permissions() {
 }
 #[test]
 fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeback() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use mod_api::*;
     struct NoopBlockProvider;
     impl<T: ?Sized> BlockCapabilityProvider<T> for NoopBlockProvider {
@@ -1449,6 +1540,12 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
         }
         fn block_container_keeps_contents(&self, _: &str) -> bool {
             false
+        }
+        fn block_container_facing(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn block_energy_facing(&self, _: &str) -> Option<String> {
+            None
         }
         fn block_fluids(&self, _: &str) -> Option<ModFluidTanks> {
             None
@@ -1565,8 +1662,7 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
 
 #[test]
 fn wire_loopback_panic_hook_without_transport_does_not_panic_again() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     install_counter();
     guest::set_transport(None);
     let panic = std::panic::catch_unwind(|| panic!("native panic after the guest call ended"));
@@ -1575,8 +1671,7 @@ fn wire_loopback_panic_hook_without_transport_does_not_panic_again() {
 
 #[test]
 fn wire_loopback_erased_resource_restores_identity_and_refuses_other_groups() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     struct Capture(std::sync::Mutex<Vec<String>>);
     impl log::Log for Capture {
         fn enabled(&self, _: &log::Metadata<'_>) -> bool {
@@ -1658,8 +1753,7 @@ fn wire_loopback_erased_resource_restores_identity_and_refuses_other_groups() {
 
 #[test]
 fn wire_loopback_builtin_provider_invokes_nested_box_handler() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use mod_api::{EnergyHandler, ItemCapabilityProvider, ItemProviderOf, ServerHost, Transaction};
     struct Energy(u32);
     impl EnergyHandler for Energy {
@@ -1715,8 +1809,7 @@ fn wire_loopback_builtin_provider_invokes_nested_box_handler() {
 
 #[test]
 fn wire_loopback_bad_import_bytes_are_typed_errors() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     let mut cx = boundary::Cx::default();
     let mut out = Writer::new();
     let id = boundary::import_id("StructureRandom", "next_int_bound").unwrap();
@@ -1728,8 +1821,7 @@ fn wire_loopback_bad_import_bytes_are_typed_errors() {
 }
 #[test]
 fn wire_loopback_owner_thread_guards_access_and_drop() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Local {
         _local: Rc<()>,
@@ -1772,8 +1864,7 @@ fn wire_loopback_owner_thread_guards_access_and_drop() {
 }
 #[test]
 fn wire_loopback_roundtrip_and_atomic_writeback() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     let module = WasmMod {
         subscribed: &[],
         listeners: &[],
@@ -1886,8 +1977,7 @@ fn wire_loopback_roundtrip_and_atomic_writeback() {
 
 #[test]
 fn wire_loopback_resource_codec_restores_context_between_groups() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     fn encode() -> Id {
         let apply: Arc<dyn mod_api::ReloadApply> = <dyn mod_api::ReloadApply>::new(|| {}).into();
         let mut writer = Writer::new();
@@ -1927,8 +2017,7 @@ fn wire_loopback_resource_codec_restores_context_between_groups() {
 
 #[test]
 fn wire_loopback_resource_load_restores_module_after_cross_group_unwind() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     fn load(id: Id) -> Arc<dyn StructurePiece> {
         let mut bytes = Writer::new();
         bytes.put(&id);
@@ -1964,8 +2053,7 @@ fn wire_loopback_resource_load_restores_module_after_cross_group_unwind() {
 
 #[test]
 fn listener_metadata_and_cancellation_cross_the_real_guest() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     let module = WasmMod::default();
     let metadata: Vec<(String, i32, bool)> = module
         .call(
@@ -2001,8 +2089,7 @@ fn listener_metadata_and_cancellation_cross_the_real_guest() {
 
 #[test]
 fn wire_loopback_render_living_pre_hidden_parts_write_back() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     struct Client;
     impl mod_api::Host for Client {}
     mod_api::impl_host_areas!(Client);
@@ -2114,8 +2201,7 @@ fn wrong_phase_fallible_call_returns_unavailable_to_guest() {
 fn wire_loopback_entity_by_uuid_returns_a_handle_or_absence() {
     use mod_api::{EntityRef, EntityUuid, ServerHost, WorldEpoch};
 
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
 
     struct World;
     impl mod_api::Host for World {}
@@ -2284,8 +2370,7 @@ fn wire_loopback_block_entity_data_received_preserves_tag_and_handle() {
     impl mod_api::ClientHost for Client {}
     mod_api::impl_client_host_areas!(Client);
     // The platform phase this scope sets is process-wide state another test may not have installed yet.
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     let index = guest::add_handler(vec![guest::view::<dyn BlockEntityPart>(Arc::new(Notice))]);
     let proxy = WasmHandler {
         index,
@@ -2305,8 +2390,7 @@ fn wire_loopback_block_entity_data_received_preserves_tag_and_handle() {
 
 #[test]
 fn datapack_sync_recipient_and_answer_cross_the_wire() {
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let _phase = enter_world();
     struct World;
     impl mod_api::Host for World {}
     mod_api::impl_host_areas!(World);

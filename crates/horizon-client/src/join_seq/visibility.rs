@@ -90,9 +90,7 @@ fn report(counter: &Arc<AtomicUsize>) -> (usize, Vec<String>) {
         return (counter.load(Ordering::Acquire), Vec::new());
     }
     let key = key(counter);
-    let sites = SITES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sites = horizon_os::sync::lock(&SITES).unwrap_or_else(std::sync::PoisonError::into_inner);
     let named = sites
         .values()
         .filter(|(k, _)| *k == key)
@@ -139,9 +137,8 @@ impl PassLease {
             frames.join(" < ")
         );
         // Counted with its place under one lock: `pass_report` never sees the one without the other.
-        let mut sites = SITES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sites =
+            horizon_os::sync::lock(&SITES).unwrap_or_else(std::sync::PoisonError::into_inner);
         sites.insert(id, (key(&counter), site));
         counter.fetch_add(1, Ordering::Relaxed);
         drop(sites);
@@ -154,9 +151,7 @@ impl PassLease {
 impl Drop for PassLease {
     fn drop(&mut self) {
         let sites = self.site.map(|_| {
-            SITES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            horizon_os::sync::lock(&SITES).unwrap_or_else(std::sync::PoisonError::into_inner)
         });
         self.counter.fetch_sub(1, Ordering::Release);
         if let (Some(id), Some(mut sites)) = (self.site, sites) {

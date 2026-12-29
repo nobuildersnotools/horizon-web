@@ -52,7 +52,7 @@ impl Launcher {
     pub(super) fn glass_create_dialog(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let creating = self.servers.creating;
         self.servers.create.as_ref()?;
-        let aside = self.create_aside();
+        let aside = crate::pad_nav::viewport_scope(self.create_aside());
         let main = self.create_main(cx);
         let close = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
             if !creating {
@@ -360,7 +360,7 @@ impl Launcher {
                         })),
                 );
             }
-            list.into_any_element()
+            crate::pad_nav::viewport_scope(list).into_any_element()
         };
         let world = section(
             tr("World").into(),
@@ -782,7 +782,7 @@ impl Launcher {
             None
         };
         let fix = self.servers.problem.as_ref().and_then(|p| match &p.fix {
-            Some(fix @ Fix::Prepare) => Some(fix.clone()),
+            Some(fix @ Fix::Prepare(_)) => Some(fix.clone()),
             _ => None,
         });
         let cancel = keyboard(
@@ -849,10 +849,14 @@ impl Launcher {
                     this.servers.problem = None;
                     cx.notify();
                 })))
-                .child(create.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.create_server();
-                    cx.notify();
-                })))
+                .child(if self.servers.busy.is_some() {
+                    create.opacity(0.5)
+                } else {
+                    create.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.create_server();
+                        cx.notify();
+                    }))
+                })
         };
         create_foot_row(agree, read.flex_none(), status, buttons)
     }
