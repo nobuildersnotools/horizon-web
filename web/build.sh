@@ -9,8 +9,8 @@
 #   BUNDLE=0 web/build.sh   only the game and the page, not the resources
 #
 # Threads are Web Workers on shared memory, which std only supports when it is
-# rebuilt with atomics: that build needs the pinned nightly below with its
-# rust-src (rustup component add rust-src --toolchain <it>).
+# rebuilt with atomics: that build needs the latest stable Rust with its
+# rust-src (rustup component add rust-src --toolchain stable).
 # Needs: rustup target add wasm32-unknown-unknown, and the wasm-bindgen CLI of
 # the version in Cargo.lock (cargo install wasm-bindgen-cli --version <it>); for
 # the release build, wasm-opt (binaryen's package, e.g. pacman -S binaryen).
@@ -21,7 +21,9 @@ profile="${PROFILE:-release}"
 resources="${HORIZON_RESOURCES:-.local/horizon-client/26.4.1}"
 dist="${DIST:-web/dist}"
 
-nightly=nightly-2026-10-14
+toolchain=stable
+# Rebuilding std (-Z build-std) is an unstable option, which stable's cargo takes only with this.
+export RUSTC_BOOTSTRAP=1
 # Replaces .cargo/config.toml's flags for the target, so it repeats them.
 # The linker flags give the module a shared memory the page hands each
 # worker, and the thread-local storage symbols wasm-bindgen sets up per thread.
@@ -42,15 +44,16 @@ flags=(
     -C link-arg=--export=__stack_pointer
 )
 export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${flags[*]}"
-cargo=(cargo "+$nightly" -Z build-std=std,panic_abort)
+cargo=(cargo "+$toolchain" -Z build-std=std,panic_abort)
 
 # std's locks, `OnceLock`s and the like wait in one function, and a browser
 # traps that wait on the page's thread: the page would die whenever a worker
 # held one of them. So std is built from a copy where the page looks again
 # instead (horizon-os's `horizon_page_spins`). Cargo has no public setting for
-# std's source; this one is what its own tests use, and the nightly is pinned.
-__CARGO_TESTS_ONLY_SRC_ROOT="$(python3 web/patch_std.py "$(rustc "+$nightly" --print sysroot)" \
-    "${CARGO_TARGET_DIR:-target}/web-std/$nightly")"
+# std's source; this one is what its own tests use. The copy is kept per compiler
+# version, so an updated stable gets its own; patch_std.py stops if std's wait changed.
+__CARGO_TESTS_ONLY_SRC_ROOT="$(python3 web/patch_std.py "$(rustc "+$toolchain" --print sysroot)" \
+    "${CARGO_TARGET_DIR:-target}/web-std/$(rustc "+$toolchain" --version | cut -d' ' -f2)")"
 export __CARGO_TESTS_ONLY_SRC_ROOT
 "${cargo[@]}" build --target wasm32-unknown-unknown --profile "$profile" \
     -p horizon-game --bin horizon-client --no-default-features --features audio,controllers

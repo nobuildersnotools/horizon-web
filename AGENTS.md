@@ -145,15 +145,15 @@ web/build.sh                       # the browser build into web/dist (release: L
 python3 web/serve.py               # http://localhost:8080, cross-origin isolated
 # the browser build's check (the flags web/build.sh sets)
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="wasm_js" -C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128' \
-  cargo +nightly-2026-10-14 -Z build-std=std,panic_abort clippy --target wasm32-unknown-unknown -p horizon-game --bin horizon-client --no-default-features --features audio,controllers -- -D warnings
+  RUSTC_BOOTSTRAP=1 cargo +stable -Z build-std=std,panic_abort clippy --target wasm32-unknown-unknown -p horizon-game --bin horizon-client --no-default-features --features audio,controllers -- -D warnings
 cargo clippy --workspace --all-targets -- -D warnings      # native must stay clean too
 ```
 
 - The web build keeps `controllers` (gilrs reads the Gamepad API); `horizon-dualsense` builds without
   hidapi there, as on iOS. `.cargo/config.toml` sets getrandom's
   `wasm_js` backend for wasm only, so don't export it in `RUSTFLAGS` (it breaks native builds).
-- The browser build needs the pinned nightly with `rust-src` (`rustup component add rust-src --toolchain
-  nightly-2026-10-14`): std is rebuilt with atomics, and the module imports a shared memory the page hands
+- The browser build needs the latest stable Rust with `rust-src` (`rustup component add rust-src --toolchain
+  stable`): std is rebuilt with atomics, and the module imports a shared memory the page hands
   each worker (`web/worker.js`).
 - After a change, check that **both** the native client and the page reach the title screen
   (`Horizon: first frame after … ms` in the log or the browser console).

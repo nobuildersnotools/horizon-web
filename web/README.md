@@ -21,9 +21,8 @@ You need the prepared resources in `.local/horizon-client/26.4.1` (see the main
 README's *Build from source*), and once:
 
 ```sh
-rustup target add wasm32-unknown-unknown
-rustup toolchain install nightly-2026-10-14 --component rust-src   # threads: std rebuilt with atomics
-cargo install wasm-bindgen-cli --version 0.2.130   # the version in Cargo.lock
+rustup toolchain install stable --component rust-src --target wasm32-unknown-unknown   # threads: std rebuilt with atomics
+cargo install wasm-bindgen-cli --version 0.2.131   # the version in Cargo.lock
 # and binaryen (wasm-opt, for the release build): pacman -S binaryen, brew install binaryen, or its GitHub releases
 # (apt's version 108 breaks the module, so web/build.sh doesn't use it)
 ```
@@ -46,7 +45,7 @@ on: `brave --enable-unsafe-webgpu --enable-features=Vulkan http://localhost:8080
 `web/build.sh` makes the release build: LTO, then `wasm-opt` when it is installed
 (slow to build; what players should get). `PROFILE=fast web/build.sh` skips both and
 rebuilds in about a minute while you work. There is one build: the game's
-threads are Web Workers on shared memory, so it needs the pinned nightly and a
+threads are Web Workers on shared memory, so it needs the latest stable Rust with `rust-src` and a
 cross-origin isolated page.
 
 ### Packages for players: the web folder
@@ -187,7 +186,7 @@ world `Test` in creative mode at start.
   before the limit's slot (`FramerateLimiter::frame_due`). In a world at
   60 fps the page's thread is busy about 60–100 ms a second.
 - **Threads** (`horizon-os/src/workers.rs`, `web/worker.js`): the module is
-  built with atomics on a shared memory (std rebuilt on nightly, the linker's
+  built with atomics on a shared memory (std rebuilt from source, the linker's
   `--shared-memory`). Each spawned thread is a module worker that instantiates
   the same module on that memory and runs the closure it was handed. Workers
   are always started by the page, since a worker's own JS is busy running its
