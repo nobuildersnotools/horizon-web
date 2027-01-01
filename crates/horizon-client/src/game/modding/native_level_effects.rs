@@ -62,7 +62,7 @@ pub(in crate::game) enum PendingLevelEffect {
         at: [f64; 3],
     },
     PlayerSound {
-        target: Target,
+        target: PlayerRef,
         sound: String,
         at: [f64; 3],
         volume: f32,
@@ -146,6 +146,11 @@ impl Game<'_> {
                 pitch,
                 source,
             } => {
+                // A transaction can outlive a guest's acting turn. Resolve the listener
+                // now so the old Target::Player cannot play the cue for the next actor.
+                let Some(target) = self.native_player_sound_target(target) else {
+                    return;
+                };
                 let seed = self.world.random.next_long();
                 self.play_sound_to(target, &sound, at, volume, pitch, source, seed);
             }
@@ -310,7 +315,7 @@ impl Game<'_> {
         let Some(dimension) = self.native_level_dimension(level) else {
             return false;
         };
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let state_ok = |id| registry.state(id).is_some();
         if !mod_particles_ok(
             spec.options,
@@ -432,7 +437,7 @@ impl Game<'_> {
         if positions.len() > MAX_PARTICLE_POSITIONS {
             return false;
         }
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let state_ok = |id| registry.state(id).is_some();
         if !positions
             .iter()
@@ -768,9 +773,9 @@ mod tests {
 
             assert!(game.creatures.lan_sounds.is_empty());
             assert!(game.creatures.lan_particles.is_empty());
-            assert!(game.lan_events.is_empty());
-            assert!(game.lan_global_events.is_empty());
-            assert!(game.lan_entity_events.is_empty());
+            assert!(game.level_outbox.events.is_empty());
+            assert!(game.hub_outbox.global_events.is_empty());
+            assert!(game.level_outbox.entity_events.is_empty());
             assert!(packets(&rx).is_empty());
             // Aborted PlayerRef::play_sound must not have advanced world.random.
             let expected_seed = expected_rng.next_long();
@@ -825,9 +830,9 @@ mod tests {
             // Nothing published before root commit.
             assert!(game.creatures.lan_sounds.is_empty());
             assert!(game.creatures.lan_particles.is_empty());
-            assert!(game.lan_events.is_empty());
-            assert!(game.lan_global_events.is_empty());
-            assert!(game.lan_entity_events.is_empty());
+            assert!(game.level_outbox.events.is_empty());
+            assert!(game.hub_outbox.global_events.is_empty());
+            assert!(game.level_outbox.entity_events.is_empty());
             assert!(packets(&rx).is_empty());
 
             game.transaction_close(&outer, true);
@@ -851,10 +856,10 @@ mod tests {
             assert_eq!(game.creatures.lan_particles[1].at, [2.0, 64.0, 2.0]);
             assert_eq!(game.creatures.lan_particles[2].at, [3.0, 64.0, 3.0]);
 
-            assert_eq!(game.lan_events.len(), 1);
-            assert_eq!(game.lan_events[0].kind, 1500);
+            assert_eq!(game.level_outbox.events.len(), 1);
+            assert_eq!(game.level_outbox.events[0].kind, 1500);
             assert_eq!(
-                game.lan_global_events,
+                game.hub_outbox.global_events,
                 [("minecraft:overworld", 1023, [1, 64, 2], 0)]
             );
             assert_eq!(game.queued_entity_packets(), [(10, 3)]);
@@ -869,8 +874,8 @@ mod tests {
 
             // Global level event with global_sound_events = false also defers and falls back
             // to a plain level event on commit.
-            game.lan_events.clear();
-            game.lan_global_events.clear();
+            game.level_outbox.events.clear();
+            game.hub_outbox.global_events.clear();
             assert!(
                 game.ui
                     .rules
@@ -878,13 +883,13 @@ mod tests {
             );
             let local_global = game.transaction_open();
             assert!(game.level_global_level_event(level, 1028, [4, 64, 5], 0));
-            assert!(game.lan_events.is_empty());
-            assert!(game.lan_global_events.is_empty());
+            assert!(game.level_outbox.events.is_empty());
+            assert!(game.hub_outbox.global_events.is_empty());
             game.transaction_close(&local_global, true);
-            assert!(game.lan_global_events.is_empty());
-            assert_eq!(game.lan_events.len(), 1);
-            assert_eq!(game.lan_events[0].kind, 1028);
-            assert_eq!(game.lan_events[0].pos, [4, 64, 5]);
+            assert!(game.hub_outbox.global_events.is_empty());
+            assert_eq!(game.level_outbox.events.len(), 1);
+            assert_eq!(game.level_outbox.events[0].kind, 1028);
+            assert_eq!(game.level_outbox.events[0].pos, [4, 64, 5]);
         });
     }
 

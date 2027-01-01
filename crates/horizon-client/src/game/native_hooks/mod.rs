@@ -90,9 +90,9 @@ use mod_api::{
     InsideEffects, InteractionAttempt, InteractionKey, ItemEntityRef, JsonAnimationType,
     LayerDefinition, LifecycleContext, LivingRef, LoadConditions, NoteBlockChange,
     ParticleProviders, PathComputationType, Placement, PlayerRef, PoiTypeExtensions,
-    RecipeBookCategory, ScreenId, ScreenOpening, ScreenshotImage, ServerReloadListeners,
-    ServerTickPhase, SpecialModelRenderers, TicketController, ToolUse, VillagerProfessions,
-    VillagerTypes, WorldPhase,
+    RecipeBookCategory, ResourcePackInfo, ScreenId, ScreenOpening, ScreenshotImage,
+    ServerReloadListeners, ServerTickPhase, SpecialModelRenderers, TicketController, ToolUse,
+    VillagerProfessions, VillagerTypes, WorldPhase,
 };
 use mod_api::{
     ActiveEffect, AttachmentStore, BlockClick, BlockUpdateFlags, BonemealSource, ChunkRef,
@@ -101,8 +101,8 @@ use mod_api::{
 };
 use mod_api::{
     BlockKey, DebugEntry, DebugRenderer, EffectKey, GuiLayer, HiddenParts, HttpOutcome, HttpTicket,
-    MapDecorationType, ParticleGroup, PlayerBodyPose, PosedParts, RuntimeSprite, SkullModel,
-    TaskId, TextureAtlasRegistration,
+    MapDecorationType, ParticleGroup, PlayerBodyPose, PosedParts, RuntimeSprite,
+    SessionJoinOutcome, SessionJoinTicket, SkullModel, TaskId, TextureAtlasRegistration,
 };
 pub(crate) use mod_api::{
     BlockRim, ClientPacket, ClientPayload, ColoredLight, ContainerLootFilled, ExplosionStart,
@@ -207,8 +207,9 @@ pub(in crate::game) use add_attribute_tooltips::HookedAttributeTooltips;
 pub(in crate::game) use base::parse_recipe_fluid_ingredient;
 pub(in crate::game) use bounce_restitution::install_block_contact_hooks;
 pub(in crate::game) use client_gui_state::ToastHolds;
+#[cfg(test)]
+pub(in crate::game) use client_sign_submit::tests::with_listener as with_sign_submit_listener;
 pub(in crate::game) use client_toasts::ModToasts;
-pub(in crate::game) use fishing_medium::NativeFishingMedium;
 pub(in crate::game) use living_change_target::NativeHookHost;
 pub(in crate::game) use living_death::death_listened;
 // The fork's own hook points' values (native mods' mixins fill their bodies).
@@ -232,6 +233,7 @@ pub(in crate::game) use no_render::{no_render_now, unless};
 pub(crate) use overlay_input::NativeInput;
 pub(in crate::game) use resolve_player_skin::ActiveLocalPlayerSkin;
 use resource::resource_path;
+pub(in crate::game) use screen_controls::Presentations;
 pub(in crate::game) use screen_transparent_background::BlurRegions;
 pub(in crate::game) use sound_type::SoundView;
 include!("shared.rs");

@@ -4,10 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "The dedicated server's chat filter: its [chat_filter] settings, the slur list's matcher and the mutes, with no game state (docs/mutes.md)"
+description = "The dedicated server's legacy word-list matcher and compatibility API (docs/mutes.md)"
 
 [dependencies]
-# The hook the hub asks (`chat_guard`), and the moderation durations.
+# The legacy word-list hook and compatibility types.
 horizon-server-files = { path = "../horizon-server-files" }
 # Files through the browser's virtual filesystem on the web (std's has none there).
 horizon-os = { path = "../horizon-os" }

@@ -103,7 +103,8 @@ impl ColumnWalk {
             if let Some(chunk) = level(dim).and_then(|w| w.chunks.get(&at)) {
                 self.column(chunk, server);
             }
-            if budget.is_some_and(|b| self.left.len().is_multiple_of(16) && started.elapsed() >= b) {
+            if budget.is_some_and(|b| self.left.len().is_multiple_of(16) && started.elapsed() >= b)
+            {
                 break;
             }
         }

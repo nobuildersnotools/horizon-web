@@ -184,6 +184,7 @@ pub(super) fn write_job(
         u8::from(settings.smooth_lighting),
         u8::from(settings.cutout_leaves),
         u8::from(settings.opaque_ice),
+        u8::from(settings.flat_light),
         match settings.better_grass_mode {
             Mode::Auto => 0,
             Mode::Off => 1,
@@ -226,6 +227,11 @@ pub(super) fn write_job(
     *to = out.0;
 }
 
+thread_local! {
+    static GREEDY_VETO: std::cell::RefCell<crate::mesher::packed::GreedyVeto> =
+        std::cell::RefCell::default();
+}
+
 /// The mesher's switches for the whole program, which a helper sets to the page's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Switches {
@@ -243,7 +249,8 @@ impl Switches {
         crate::mesher::meshlet::pack_meshlets(self.meshlets);
         crate::mesher::group_parts(self.grouped);
         crate::mesher::set_greedy_meshing(self.greedy);
-        crate::mesher::packed::set_greedy_decodable(self.greedy_decodable);
+        // A helper has no views of its own: this stands for the page's.
+        GREEDY_VETO.with(|veto| veto.borrow_mut().set(!self.greedy_decodable));
         crate::mesher::narrow::narrow_quads(self.narrow);
         crate::mesher::narrow::source_quads(self.sourced);
     }
@@ -281,8 +288,9 @@ pub(super) fn read_job(bytes: &[u8]) -> Option<MeshJob> {
         smooth_lighting,
         cutout_leaves,
         opaque_ice,
+        flat_light,
         grass,
-    ] = input.get::<[u8; 12]>()?;
+    ] = input.get::<[u8; 13]>()?;
     let settings = MeshSettings {
         nether: nether != 0,
         shader_pack_lighting: shader_pack_lighting != 0,
@@ -305,6 +313,7 @@ pub(super) fn read_job(bytes: &[u8]) -> Option<MeshJob> {
             _ => return None,
         },
         opaque_ice: opaque_ice != 0,
+        flat_light: flat_light != 0,
         translucent_layers: Arc::from([]),
         block_layers: Arc::default(),
         leaf_culling: *LeafCullingMode::ALL.get(usize::from(input.get::<u8>()?))?,

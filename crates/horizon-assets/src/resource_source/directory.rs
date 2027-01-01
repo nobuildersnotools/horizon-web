@@ -18,6 +18,7 @@ fn walk(
     root: &Path,
     dir: &Path,
     scope: Option<Scope<'_>>,
+    matches: &dyn Fn(&str) -> bool,
     active: &mut BTreeSet<PathBuf>,
     out: &mut Vec<String>,
 ) {
@@ -56,12 +57,12 @@ fn walk(
                     continue;
                 }
             }
-            walk(root, &path, child, active, out);
+            walk(root, &path, child, matches, active, out);
         } else if scope.is_none()
             && let Ok(relative) = path.strip_prefix(root)
         {
             let name = relative.to_string_lossy().replace('\\', "/");
-            if stays_inside(&name) {
+            if stays_inside(&name) && matches(&name) {
                 out.push(name);
             }
         }
@@ -69,7 +70,7 @@ fn walk(
     active.remove(&canonical);
 }
 
-pub(super) fn list(root: &Path, prefix: &str) -> Vec<String> {
+pub(super) fn list(root: &Path, prefix: &str, matches: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut out = Vec::new();
     let directory = if prefix.ends_with('/') || prefix.is_empty() {
         prefix
@@ -80,10 +81,10 @@ pub(super) fn list(root: &Path, prefix: &str) -> Vec<String> {
         root,
         &root.join(directory),
         None,
+        &|name| name.starts_with(prefix) && matches(name),
         &mut BTreeSet::new(),
         &mut out,
     );
-    out.retain(|name| name.starts_with(prefix));
     out.sort_unstable();
     out
 }
@@ -92,7 +93,14 @@ pub(super) fn list_under(root: &Path, top: &str, kinds: &[&str]) -> Vec<String> 
     let mut out = Vec::new();
     let top = root.join(top);
     let scope = Scope { top: &top, kinds };
-    walk(root, &top, Some(scope), &mut BTreeSet::new(), &mut out);
+    walk(
+        root,
+        &top,
+        Some(scope),
+        &|_| true,
+        &mut BTreeSet::new(),
+        &mut out,
+    );
     out.sort_unstable();
     out
 }

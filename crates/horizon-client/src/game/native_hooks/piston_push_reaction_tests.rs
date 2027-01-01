@@ -257,7 +257,7 @@ fn piston_push_reaction_parts_cache_reload_and_replay() {
                 ExecutionRole::IntegratedServer
             },
             |game| {
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry;
                 let a = state(registry, "test:lock", &[("locked", "false")]);
                 let z = state(registry, "test:lock", &[("locked", "true")]);
                 assert_eq!(
@@ -504,7 +504,7 @@ fn piston_push_reaction_real_block_entity_payload_lifecycle() {
             game.block_ticks
                 .add_empty_chunk(ChunkPos::new(0, 0))
                 .unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let piston = state(registry, "minecraft:sticky_piston", &[("facing", "east")]);
             let chest = registry.default_state("minecraft:chest").unwrap();
             let power = registry.default_state("minecraft:redstone_block").unwrap();
@@ -665,7 +665,7 @@ fn piston_push_reaction_client_received_tags_refresh_the_cache() {
             use horizon_protocol::packets::configuration::{RegistryTags, TagEntry, UpdateTags};
             let (pipe, _server) = horizon_protocol::connection::Pipe::pair();
             game.connect_local(pipe, "PistonTags").unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let stone = registry.default_state("minecraft:stone").unwrap();
             let protocol_stone = game
                 .remote
@@ -778,7 +778,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                 }
                 let from = (3, 64, 2);
                 let to = (4, 64, 2);
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry.clone();
                 let name = match case.as_str() {
                     "furnace" => "minecraft:furnace",
                     "hopper" | "same-scope" => "minecraft:hopper",
@@ -880,10 +880,11 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                     game.world.set_block_entity_extras(from, extras);
                 }
                 if case == "hopper" || case == "same-scope" {
-                    game.hoppers
+                    game.block_activity
+                        .hoppers
                         .insert(from, crate::game::machines::HopperState::with_cooldown(40));
                 }
-                game.lid_openers.insert(from, 2);
+                game.block_activity.lid_openers.insert(from, 2);
                 game.world.chest_openers.insert(from, (2, 4.0));
                 game.be_anims.chests.insert(
                     [3, 64, 2],
@@ -915,7 +916,10 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                         assert!(level.land_carried_block_entity(BlockPos::new(5, 64, 2)));
                     });
                     assert_eq!(game.hopper_cooldown(far), 40);
-                    assert!(!game.hoppers.contains_key(&from) && !game.hoppers.contains_key(&to));
+                    assert!(
+                        !game.block_activity.hoppers.contains_key(&from)
+                            && !game.block_activity.hoppers.contains_key(&to)
+                    );
                     assert!(
                         matches!(game.world.block_entities.get(&far),Some(BlockEntity::Chest(after)) if after==&slots)
                     );
@@ -942,7 +946,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                 assert!(!game.world.block_names.contains_key(&from));
                 assert!(game.world.block_lock(from).is_none());
                 assert_eq!(game.world.container_stack_limit(from), None);
-                assert!(!game.lid_openers.contains_key(&from));
+                assert!(!game.block_activity.lid_openers.contains_key(&from));
                 assert!(!game.world.chest_openers.contains_key(&from));
                 assert!(!game.be_anims.chests.contains_key(&[3, 64, 2]));
                 // Save/reload in flight also keeps the position-owned fields.
@@ -1004,7 +1008,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                         matches!(game.world.block_entities.get(&to),Some(BlockEntity::Chest(after)) if after==&slots)
                     );
                     if case == "hopper" {
-                        assert!(!game.hoppers.contains_key(&from));
+                        assert!(!game.block_activity.hoppers.contains_key(&from));
                         assert_eq!(game.hopper_cooldown(to), 40);
                     } else if case != "loot" && case != "mixed-loot" {
                         game.spectator_open_menu([4, 64, 2]);
@@ -1162,7 +1166,7 @@ fn piston_push_reaction_unowned_vanilla_data_stays_refused() {
             game.block_ticks
                 .add_empty_chunk(ChunkPos::new(0, 0))
                 .unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let comparator = registry.default_state("minecraft:comparator").unwrap();
             let piston = state(registry, "minecraft:piston", &[("facing", "east")]);
             let power = registry.default_state("minecraft:redstone_block").unwrap();

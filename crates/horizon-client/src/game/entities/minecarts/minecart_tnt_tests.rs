@@ -21,7 +21,7 @@ fn tnt_cart(game: &mut Game<'_>, id: u32, silent: bool) {
     game.carts
         .push(Minecart::new(id, CartKind::Tnt, Vec3::new(0.5, 64.0, 0.5)));
     game.persist.raw.remove(&id);
-    game.lan_entity_events.clear();
+    game.level_outbox.entity_events.clear();
     if silent {
         let (tag, _) = horizon_core::nbt::parse_snbt("{Silent:1b}").unwrap();
         game.persist.raw.insert(id, tag);
@@ -64,7 +64,7 @@ fn a_silent_tnt_cart_primes_without_its_sound() {
             .iter()
             .any(|(id, event)| *id == 42 && *event == 70),
         "a silent cart still broadcasts EntityEvent.TNT_PRIME: {:?}",
-        game.lan_entity_events
+        game.level_outbox.entity_events
     );
     let sounds = game.audio.capture.take().unwrap();
     assert!(sounds.is_empty(), "a silent cart hissed: {sounds:?}");
@@ -266,7 +266,7 @@ fn the_tick_a_cart_leaves_lava_still_scales_each_fall_check() {
         (0, 0),
         std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
     );
-    let registry = game.pack.assets.registry;
+    let registry = &game.pack.assets.registry;
     let lava = registry.default_state("minecraft:lava").unwrap();
     let air = registry.default_state("minecraft:air").unwrap();
     game.world.set(8, 64, 8, lava).unwrap();

@@ -119,7 +119,7 @@ fn start(
         fingerprint: fingerprint(&context.render),
     }
     .write(
-        &facts.to_bytes(context.assets.registry)?,
+        &facts.to_bytes(&context.assets.registry)?,
         &context.biomes.mesh_bytes(),
     )?;
     // The player's own packs, which the page's held files don't have.
@@ -164,7 +164,10 @@ fn close() {
 
 fn requeue(out: Out) {
     if let Some(shared) = out.shared.upgrade() {
-        horizon_os::sync::lock(&shared.queue).unwrap().push(out.job);
+        horizon_os::sync::lock(&shared.queue)
+            .unwrap()
+            .pending
+            .push(out.job);
     }
 }
 
@@ -265,15 +268,21 @@ impl Helpers {
             self.biomes = context.biomes.clone();
         }
         let mut queue = horizon_os::sync::lock(&shared.queue).unwrap();
-        if !queue.iter().any(
-            |q| matches!(&q.job, Job::Mesh(_, _, _, region, data, _, s) if mesh_wire::carries(s, data, region)),
-        ) {
+        let carried = |q: &Queued| {
+            matches!(&q.job, Job::Mesh(_, _, _, region, data, _, s)
+                if mesh_wire::carries(s, data, region))
+        };
+        if !queue.pending.iter().any(carried) {
             return Vec::new();
         }
         let until = Instant::now() + TURN;
         let mut held = Vec::new();
-        let mut rest = Vec::with_capacity(queue.len());
-        while let Some(queued) = queue.pop() {
+        let mut rest = Vec::with_capacity(queue.pending.len());
+        while let Some((queued, cancelled)) = queue.pop() {
+            // Superseded while it waited: dropped, as the page's own run drops it.
+            if cancelled {
+                continue;
+            }
             let Job::Mesh(x, sy, z, region, data, _, settings) = &queued.job else {
                 rest.push(queued);
                 continue;
@@ -311,12 +320,10 @@ impl Helpers {
             self.out.insert(head.id, out);
         }
         // The rest of the mesh jobs wait too, apart from what the page is to run.
-        let (mesh, others): (Vec<_>, Vec<_>) = queue.drain().partition(
-            |q| matches!(&q.job, Job::Mesh(_, _, _, region, data, _, s) if mesh_wire::carries(s, data, region)),
-        );
+        let (mesh, others): (Vec<_>, Vec<_>) = queue.pending.drain().partition(carried);
         held.extend(mesh);
         rest.extend(others);
-        queue.extend(rest);
+        queue.pending.extend(rest);
         for one in self.all.iter_mut().flatten() {
             one.helper.send(&one.jobs);
             one.jobs.clear();

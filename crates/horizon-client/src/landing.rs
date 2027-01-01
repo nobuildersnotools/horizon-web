@@ -323,7 +323,7 @@ impl MotionWorld<'_, '_, '_> {
         crate::block_contact::fall(
             &mut crate::health::DamageLevel::of(
                 &mut *self.scene,
-                self.assets.registry,
+                &self.assets.registry,
                 self.tag_items,
                 self.block_registries,
                 self.damage_hooks,
@@ -605,7 +605,7 @@ impl BlockLandingWorld for MotionWorld<'_, '_, '_> {
         cancel
     }
     fn template_suppressed(&self, state: BlockStateId) -> bool {
-        crate::block_contact::template_suppressed(self.assets.registry, state)
+        crate::block_contact::template_suppressed(&self.assets.registry, state)
     }
     fn suppressing_bounce(&mut self) -> Result<bool> {
         Ok(self.player.shift_key_down)
@@ -806,7 +806,7 @@ impl LivingFallWorld for FallCall<'_, '_, '_, '_> {
         self.world.player.hurt(
             &mut crate::health::DamageLevel::of(
                 self.world.scene,
-                self.world.assets.registry,
+                &self.world.assets.registry,
                 self.world.tag_items,
                 self.world.block_registries,
                 self.world.damage_hooks,
@@ -839,7 +839,7 @@ mod tests {
                 root.to_path_buf(),
             ))
             .unwrap();
-        let collision = crate::collisions::load(&root, assets.registry).unwrap();
+        let collision = crate::collisions::load(&root, &assets.registry).unwrap();
         let resources = MotionResources::load(&root, &assets).unwrap();
         let files = vec![
             (
@@ -925,7 +925,7 @@ mod tests {
                 root.to_path_buf(),
             ))
             .unwrap();
-        let collision = crate::collisions::load(&root, assets.registry).unwrap();
+        let collision = crate::collisions::load(&root, &assets.registry).unwrap();
         let resources = MotionResources::load(&root, &assets).unwrap();
         let mut scene = World::test_scene(&assets, &render, 1).unwrap();
         let egg = assets

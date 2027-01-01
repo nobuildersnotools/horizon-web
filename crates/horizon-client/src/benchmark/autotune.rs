@@ -1,10 +1,10 @@
 //! Local-only graphics trial workloads driven through the game's control queue.
 
 use horizon_os::fs;
+use horizon_os::thread;
 use horizon_os::time::{Duration, Instant};
 use std::path::PathBuf;
 use std::sync::mpsc::RecvTimeoutError;
-use std::thread;
 
 use horizon_bench::{Frames, Report};
 use serde::{Deserialize, Serialize};

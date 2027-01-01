@@ -62,10 +62,10 @@ impl MeshHelper {
         if found != expected {
             return Err(format!("its sprites differ ({found:x}, not {expected:x})").into());
         }
-        let facts = BlockFacts::from_bytes(facts, assets.registry)?;
-        let visibility = models::load_visibility(root.prepared(), assets.registry)?;
+        let facts = BlockFacts::from_bytes(facts, &assets.registry)?;
+        let visibility = models::load_visibility(root.prepared(), &assets.registry)?;
         let tables = MeshTables::new(&assets, &render, &facts, visibility, None)?
-            .with_polytone_colormaps(root.source(), assets.registry);
+            .with_polytone_colormaps(root.source(), &assets.registry);
         Ok(Self {
             context: WorkerContext {
                 tables: Arc::new(tables),

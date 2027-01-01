@@ -145,9 +145,14 @@ pub struct ResolvedCuboidModel {
     pub transform: Option<ModelTransform>,
     geometry: Option<Arc<CuboidModel>>,
     generated: bool,
+    missing: bool,
     loader: Option<ResolvedLoader>,
 }
 impl ResolvedCuboidModel {
+    /// Whether this model, a parent or a visible composite child used the missing model.
+    pub fn uses_missing_model(&self) -> bool {
+        self.missing
+    }
     /// Geometry from a custom loader, baked after the elements.
     pub fn loader(&self) -> Option<&ResolvedLoader> {
         self.loader.as_ref()
@@ -563,6 +568,10 @@ impl ModelLibrary {
                 }
             }
         }
+        // The built-in missing model has no parent, so it always terminates its chain.
+        let missing = chain.last().is_some_and(|m| Arc::ptr_eq(m, &self.missing))
+            || matches!(&loader, Some(ResolvedLoader::Composite(children))
+                if children.iter().any(ResolvedCuboidModel::uses_missing_model));
         Ok(ResolvedCuboidModel {
             ambient_occlusion,
             gui_light,
@@ -573,6 +582,7 @@ impl ModelLibrary {
             transform,
             geometry,
             generated,
+            missing,
             loader,
         })
     }
@@ -949,6 +959,27 @@ mod tests {
         ]);
         assert!(library.resolve("block/few").is_ok());
         assert!(library.resolve("block/many").is_err());
+    }
+    #[test]
+    fn only_visible_composite_children_propagate_a_missing_parent() {
+        let library = library(&[
+            ("block/branch", r#"{"parent":"block/absent"}"#),
+            (
+                "block/base",
+                r#"{"loader":"neoforge:composite","children":{"arm":{"parent":"block/branch"}}}"#,
+            ),
+            (
+                "block/hidden",
+                r#"{"parent":"block/base","visibility":{"arm":false}}"#,
+            ),
+        ]);
+        assert!(library.resolve("block/base").unwrap().uses_missing_model());
+        assert!(
+            !library
+                .resolve("block/hidden")
+                .unwrap()
+                .uses_missing_model()
+        );
     }
     #[test]
     fn absent_parents_fall_back_but_cycles_invalidate_descendants() {

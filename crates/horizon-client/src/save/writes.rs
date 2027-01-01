@@ -34,6 +34,7 @@ impl Drop for Receipt {
         }
         out.chunks.fetch_sub(self.chunks, Ordering::Release);
         *count -= self.jobs;
+        out.finished.fetch_add(self.jobs as u64, Ordering::Relaxed);
         out.done.notify_all();
     }
 }
@@ -65,6 +66,8 @@ struct Rejection {
 /// Writes still queued or running, with a condition to wait for none.
 pub(super) struct Outstanding {
     count: Mutex<usize>,
+    /// Jobs finished so far. It changes with the count locked.
+    finished: AtomicU64,
     chunks: AtomicUsize,
     pub(super) error: Mutex<Option<String>>,
     /// Per-record errors belong to the snapshot still in `pending`, not
@@ -90,6 +93,7 @@ impl Default for Outstanding {
     fn default() -> Self {
         Self {
             count: Mutex::new(0),
+            finished: AtomicU64::new(0),
             chunks: AtomicUsize::new(0),
             error: Mutex::new(None),
             rejected: Mutex::default(),
@@ -852,7 +856,6 @@ impl SaveDir {
             count = horizon_os::sync::wait(&self.outstanding.count, &self.outstanding.done, count)
                 .map_err(|_| "writer poisoned")?;
         }
-        drop(count);
         self.write_result()
     }
 
@@ -860,27 +863,47 @@ impl SaveDir {
     /// reported individually and stay pending; a store or sync error fails
     /// every barrier, including a later shutdown.
     pub fn flush(&self) -> Result<()> {
-        let count =
-            horizon_os::sync::lock(&self.outstanding.count).map_err(|_| "writer poisoned")?;
-        #[cfg(test)]
-        if *count > 0
-            && let Some(waiting) = self.outstanding.before_flush_wait.get()
-        {
-            let _ = waiting.send(());
-        }
-        drop(horizon_os::sync::wait_while(
-            &self.outstanding.count,
-            &self.outstanding.done,
-            count,
-            |count| *count > 0,
-        ));
-        if self.outstanding.count.is_poisoned() {
-            return Err("writer poisoned".into());
-        }
+        self.wait_for_jobs(u64::MAX)?;
         // The writes are on disk: their counters are final for this save.
         self.report_final_stats();
         self.write_result()?;
         self.sync_behind()
+    }
+
+    /// [`Self::flush`] for what is queued by now: all of it has been written or refused then. The regions of a level share
+    /// its writer and go on queueing, so there may always be something.
+    pub fn flush_queued(&self) -> Result<()> {
+        let last = {
+            let count =
+                horizon_os::sync::lock(&self.outstanding.count).map_err(|_| "writer poisoned")?;
+            self.outstanding.finished.load(Ordering::Relaxed) + *count as u64
+        };
+        self.wait_for_jobs(last)?;
+        self.write_result()?;
+        self.sync_behind()
+    }
+
+    /// Waits until `last` jobs are finished, or nothing is queued.
+    fn wait_for_jobs(&self, last: u64) -> Result<()> {
+        let count =
+            horizon_os::sync::lock(&self.outstanding.count).map_err(|_| "writer poisoned")?;
+        drop(horizon_os::sync::wait_while(
+            &self.outstanding.count,
+            &self.outstanding.done,
+            count,
+            |count| {
+                let waits = *count > 0 && self.outstanding.finished.load(Ordering::Relaxed) < last;
+                #[cfg(test)]
+                if waits && let Some(waiting) = self.outstanding.before_flush_wait.get() {
+                    let _ = waiting.send(());
+                }
+                waits
+            },
+        ));
+        if self.outstanding.count.is_poisoned() {
+            return Err("writer poisoned".into());
+        }
+        Ok(())
     }
 
     /// Put on the disk the chunks saved with `syncChunkWrites` off.
@@ -912,16 +935,45 @@ impl SaveDir {
         }
         section_nbt::report_final(&self.section_palettes);
     }
-    /// Wait until queued chunk writes drop below `limit` (or all writes finish).
-    pub(super) fn wait_for_chunk_writes_below(&self, limit: usize) -> Result<()> {
+    /// Wait until queued chunk writes drop below `unique_limit` (or until unique
+    /// pending region keys are below `unique_limit` while total queued submissions
+    /// remain below `total_limit`), or until all writes finish.
+    pub(super) fn wait_for_chunk_writes_below(
+        &self,
+        unique_limit: usize,
+        total_limit: usize,
+    ) -> Result<()> {
         let count =
             horizon_os::sync::lock(&self.outstanding.count).map_err(|_| "writer poisoned")?;
+        let mut pending_poisoned = false;
         drop(horizon_os::sync::wait_while(
             &self.outstanding.count,
             &self.outstanding.done,
             count,
-            |count| *count > 0 && self.outstanding.chunks.load(Ordering::Acquire) >= limit,
+            |count| {
+                let total = self.outstanding.chunks.load(Ordering::Acquire);
+                if *count == 0 || total < unique_limit {
+                    return false;
+                }
+                if total < total_limit {
+                    let Ok(pending) = horizon_os::sync::lock(&self.pending) else {
+                        pending_poisoned = true;
+                        return false;
+                    };
+                    let unique = pending
+                        .keys()
+                        .filter(|(folder, ..)| *folder == Folder::Region)
+                        .count();
+                    if unique < unique_limit {
+                        return false;
+                    }
+                }
+                true
+            },
         ));
+        if pending_poisoned {
+            return Err("pending writes poisoned".into());
+        }
         if self.outstanding.count.is_poisoned() {
             return Err("writer poisoned".into());
         }

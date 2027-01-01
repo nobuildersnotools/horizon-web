@@ -393,7 +393,7 @@ impl Present for Applying<'_> {
                 );
                 r.frame_gen.refused = configured.is_err();
                 configured?;
-                r.surface_unconfigured = false;
+                r.surface_configured();
             }
         }
         if output.encoding.is_none() {
@@ -456,6 +456,9 @@ impl Renderer {
                 &self.device_lost,
             )
             .is_err();
+            if !self.surface_unconfigured {
+                self.surface_configured();
+            }
         }
     }
 

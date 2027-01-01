@@ -208,12 +208,12 @@ impl Game<'_> {
     /// One opener more (`open`) or less at `key`: the count before and after
     /// (`ContainerOpenersCounter.incrementOpeners` / `decrementOpeners`).
     fn count_opener(&mut self, key: (i32, i32, i32), open: bool) -> (i32, i32) {
-        let count = self.lid_openers.entry(key).or_default();
+        let count = self.block_activity.lid_openers.entry(key).or_default();
         let before = *count;
         *count = (before + if open { 1 } else { -1 }).max(0);
         let after = *count;
         if after == 0 {
-            self.lid_openers.remove(&key);
+            self.block_activity.lid_openers.remove(&key);
         }
         // `ContainerOpenersCounter.incrementOpeners`: the first opener
         // schedules the five-tick recheck of who still has the container open
@@ -240,9 +240,11 @@ impl Game<'_> {
             ),
         );
         let mut out = Vec::new();
-        if self
-            .player_view()
-            .is_some_and(|p| p.bounds.intersects(area))
+        if !self.lan_acting_fake
+            && self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.bounds().intersects(area))
         {
             out.push(PLAYER);
         }
@@ -338,15 +340,16 @@ impl Game<'_> {
 
     /// `BellBlockEntity.tick` and `makeRaidersGlow`, using live entity/tag state.
     fn tick_bell(&mut self, pos: [i32; 3], raiders: &std::collections::HashSet<String>) {
-        let player = self.player_view().map(|p| BellEntity {
-            position: [p.position.x, p.position.y, p.position.z],
-            alive: p.alive,
-            raider: false,
-        });
         let mobs = &self.mobs;
         let entity = |h: u64| {
             if h == PLAYER {
-                return player;
+                // A full player_view would scan scoreboard allies for every loaded bell.
+                let p = self.player.as_ref().filter(|_| !self.lan_acting_fake)?;
+                return Some(BellEntity {
+                    position: [p.position.x, p.position.y, p.position.z],
+                    alive: !p.health.dead_or_dying(),
+                    raider: false,
+                });
             }
             let m = mobs.iter().find(|m| u64::from(m.id) == h)?;
             Some(BellEntity {
@@ -491,7 +494,7 @@ impl Game<'_> {
                     let target = self.conduit_target(pos);
                     let world = &self.world;
                     let facts = self.res.facts();
-                    let registry = self.pack.assets.registry;
+                    let registry = &self.pack.assets.registry;
                     let is_water = |p: [i32; 3]| {
                         facts.get(world.block(p[0], p[1], p[2])).fluid
                             == horizon_client::blocks::Fluid::Water
@@ -610,7 +613,7 @@ impl Game<'_> {
         let check = {
             let world = &self.world;
             let facts = self.res.facts();
-            let registry = self.pack.assets.registry;
+            let registry = &self.pack.assets.registry;
             let frames = self
                 .res
                 .items()
@@ -1617,7 +1620,7 @@ mod content_chest_tests {
                 .chunks
                 .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
             let level = game.level("minecraft:overworld").unwrap();
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let crate_state = registry.default_state(CRATE).unwrap();
             let copper_state = registry.default_state(COPPER).unwrap();
             for (pos, state) in [([1, 64, 1], crate_state), ([2, 64, 1], copper_state)] {
@@ -1634,7 +1637,7 @@ mod content_chest_tests {
             // The opener edge and the block event 1 go through the lid ticker.
             let chest = (1, 64, 1);
             assert!(game.container_openers_changed(chest, true));
-            assert_eq!(game.lid_openers.get(&chest), Some(&1));
+            assert_eq!(game.block_activity.lid_openers.get(&chest), Some(&1));
             assert_eq!(
                 game.be_anims
                     .chests
@@ -1646,10 +1649,10 @@ mod content_chest_tests {
                 !game.container_openers_changed(chest, true),
                 "a second opener does not cross zero"
             );
-            assert_eq!(game.lid_openers.get(&chest), Some(&2));
+            assert_eq!(game.block_activity.lid_openers.get(&chest), Some(&2));
             assert!(!game.container_openers_changed(chest, false));
             assert!(game.container_openers_changed(chest, false));
-            assert_eq!(game.lid_openers.get(&chest), None);
+            assert_eq!(game.block_activity.lid_openers.get(&chest), None);
             assert_eq!(
                 game.be_anims
                     .chests

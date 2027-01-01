@@ -79,7 +79,8 @@ fn validate_session_owner(launch: &LaunchArguments) -> Result<()> {
         || !original.is_absolute()
         || original == *game
         || env::var_os("HORIZON_HOME").as_deref() != Some(game.as_os_str())
-        || env::current_dir()?.canonicalize()? != game.canonicalize()?
+        || horizon_os::fs::canonicalize(horizon_os::env::current_dir()?)?
+            != horizon_os::fs::canonicalize(game)?
     {
         return Err(USAGE.into());
     }

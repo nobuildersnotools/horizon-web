@@ -85,7 +85,7 @@ pub(super) fn run(vanilla_root: &Path, options: &Options, convert: &ConvertOptio
 
     let assets = Assets::load(root)?;
     set_block_states(assets.registry.len());
-    let facts = BlockFacts::load(root, assets.registry)?;
+    let facts = BlockFacts::load(root, &assets.registry)?;
     trial_spawner::load_registry(root);
 
     let base_biomes = Arc::new(Biomes::load_for_server(&content_root)?);
@@ -138,7 +138,7 @@ pub(super) fn run(vanilla_root: &Path, options: &Options, convert: &ConvertOptio
     let mut request = WorldConvertRequest {
         world: &convert.world,
         into: convert.into,
-        registry: assets.registry,
+        registry: &assets.registry,
         biomes: &biomes,
         tables: &tables,
         shapes: &shapes,

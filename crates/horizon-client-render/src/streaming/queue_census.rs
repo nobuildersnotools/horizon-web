@@ -16,8 +16,12 @@ impl Streaming {
         use std::mem::size_of;
         let table = |capacity: usize, entry: usize| capacity * (entry + 1);
         let queued = {
-            let queue = self.shared.queue.lock().unwrap();
-            (queue.len(), queue.capacity() * size_of::<Queued>())
+            let queue = horizon_os::sync::lock(&self.shared.queue).unwrap();
+            (
+                queue.pending.len(),
+                queue.pending.capacity() * size_of::<Queued>()
+                    + table(queue.cancelled_meshes.capacity(), size_of::<u64>()),
+            )
         };
         QueueCensus {
             generation: (

@@ -18,8 +18,8 @@ fn screenshot_target(home: &Path, path: &Path) -> Result<()> {
         .unwrap_or_default();
     if file.contains(':')
         || !file.ends_with(".png")
-        || !dir.canonicalize()?.starts_with(home.canonicalize()?)
-        || !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        || !horizon_os::fs::canonicalize(dir)?.starts_with(horizon_os::fs::canonicalize(home)?)
+        || !matches!(horizon_os::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
         return Err("use a new .png file inside this session's home".into());
     }

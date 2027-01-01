@@ -7,14 +7,18 @@
 //! ([`Deref`]) first waits for that frame to be submitted, so writes, copies and
 //! submissions keep the order they had on one thread.
 use horizon_os::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use horizon_threads::message_wait::SetOnDrop;
+use horizon_threads::message_wait::Signal;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 /// Whether frames go to the submit thread, unless `HORIZON_SUBMIT_THREAD` says (`0` off, `1` on):
-/// on Linux, where it was measured faster (+32% FPS in a CPU-bound view on Vulkan, #5779). On
-/// macOS's Metal it stalled: offscreen at render distance 12, a tenth to a half of the frame rate
-/// with 20-180 ms p99 frames, against the same binary without it. Windows is not measured yet.
+/// on Linux and on Windows's Vulkan, where it was measured faster (+32% FPS in a CPU-bound view on
+/// Linux, #5779; +50% in a window on Windows, #32451). On macOS's Metal it stalled: offscreen at
+/// render distance 12, a tenth to a half of the frame rate with 20-180 ms p99 frames, against the
+/// same binary without it. Windows's Direct3D 12 is not measured yet.
 pub fn wanted() -> bool {
     wanted_for(wgpu::Backend::Vulkan)
 }
@@ -33,7 +37,8 @@ fn wanted_for_setting(backend: wgpu::Backend, setting: Option<&str>) -> bool {
     match setting {
         Some("0") => false,
         Some("1") => true,
-        _ => cfg!(target_os = "linux") && backend != wgpu::Backend::Gl,
+        _ if cfg!(target_os = "linux") => backend != wgpu::Backend::Gl,
+        _ => cfg!(windows) && backend == wgpu::Backend::Vulkan,
     }
 }
 
@@ -53,6 +58,16 @@ impl<T: Send> MaybeSend for T {}
 pub trait MaybeSend {}
 #[cfg(target_arch = "wasm32")]
 impl<T> MaybeSend for T {}
+
+/// `Sync` where GPU work can be shared between threads.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSync: Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Sync> MaybeSync for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T> MaybeSync for T {}
 
 /// A frame for the submit thread: its commands and, in a window, the surface to present.
 pub struct Job {
@@ -75,6 +90,9 @@ struct Sent {
 struct Thread {
     jobs: Option<mpsc::Sender<Sent>>,
     handle: Option<horizon_os::thread::JoinHandle<()>>,
+    /// The thread is done with the frame `Queue::pending` stands for: the window's thread answers
+    /// its present's messages until then.
+    landed: Arc<Signal>,
 }
 
 /// What the submit thread sent back, once it is taken in by [`Queue::wait`].
@@ -93,6 +111,8 @@ pub struct Queue {
     /// Nanoseconds the window's thread waited for the submit thread since the last
     /// [`take_waited`](Self::take_waited): the GPU or the display holding a frame back, not work.
     waited: AtomicU64,
+    /// Nanoseconds the submit thread took for its last frame.
+    worked: Arc<AtomicU64>,
     /// The submit thread gave a frame up (#13624) since the last [`take_lost`](Self::take_lost).
     lost: Arc<AtomicBool>,
     /// The section copies sent ahead of a frame did not land (#13624): see
@@ -109,85 +129,108 @@ impl Queue {
 
     /// `threaded`: frames may go to a submit thread (the renderer asks [`wanted`]).
     pub fn new(queue: wgpu::Queue, threaded: bool) -> Self {
-        #[allow(unused_mut)]
-        let mut this = Self {
+        let threaded = threaded && !cfg!(target_arch = "wasm32");
+        let landed = threaded.then(Signal::new).flatten();
+        if threaded && landed.is_none() {
+            log::warn!("Horizon renderer: no event to wait for frames with; submitting in place");
+        }
+        Self::with_signal(queue, landed)
+    }
+
+    /// The browser's GPU objects stay on the page's thread: frames are submitted in place.
+    #[cfg(target_arch = "wasm32")]
+    fn with_signal(queue: wgpu::Queue, _landed: Option<Signal>) -> Self {
+        Self::in_place(queue)
+    }
+
+    /// Without a submit thread.
+    fn in_place(queue: wgpu::Queue) -> Self {
+        Self {
             queue,
             thread: None,
             pending: AtomicBool::new(false),
             landing: Mutex::new(None),
             waited: AtomicU64::new(0),
+            worked: Arc::default(),
             lost: Arc::new(AtomicBool::new(false)),
             copies_lost: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// With a submit thread if there is a signal to wait for its frames with.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_signal(queue: wgpu::Queue, landed: Option<Signal>) -> Self {
+        let mut this = Self::in_place(queue);
+        let Some(landed) = landed.map(Arc::new) else {
+            return this;
         };
-        // The browser's GPU objects stay on the page's thread: frames are submitted in place.
-        #[cfg(target_arch = "wasm32")]
-        let _ = threaded;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if !threaded {
-                return this;
-            }
-            let (jobs, job_rx) = mpsc::channel::<Sent>();
-            let (done_tx, done) = mpsc::channel();
-            let queue = this.queue.clone();
-            let lost_frame = Arc::clone(&this.lost);
-            let lost_copies = Arc::clone(&this.copies_lost);
-            let spawned = horizon_os::thread::Builder::new()
-                .name("Render submit".into())
-                .spawn(move || {
-                    for Sent { job, first, device } in job_rx {
-                        let device = device.as_ref();
-                        // What goes ahead of the frame is submitted on its own, so the frame running
-                        // out of video memory does not take it along. Skip the error scope when no
-                        // copies were staged ahead of the frame (steady-state frames).
-                        let ahead = first.and_then(|first| {
-                            out_of_memory(device, || {
-                                queue.submit([first]);
-                            })
-                            .1
-                        });
-                        let (commands, lost) = out_of_memory(device, || job.encoder.finish());
-                        // Given up where finishing it ran out of video memory (#13624), as its
-                        // commands may hold what failed: its readbacks (`after`) still start, as one
-                        // never started would hold its slot for good, its image is presented as wgpu
-                        // clears an image nothing drew to, and the renderer is told (`take_lost`).
-                        let commands = lost.is_none().then(|| {
-                            let mut all = job.head;
-                            all.push(commands);
-                            all
-                        });
-                        let (submission, failed) =
-                            out_of_memory(device, || queue.submit(commands.into_iter().flatten()));
-                        if ahead.is_some() {
-                            lost_copies.store(true, Ordering::Release);
-                        }
-                        if let Some(error) = ahead.or(lost).or(failed) {
-                            super::frame_targets::warn_frame_lost(&error);
-                            lost_frame.store(true, Ordering::Release);
-                        }
-                        if let Some(after) = job.after {
-                            after();
-                        }
-                        if let Some(surface) = job.surface {
-                            queue.present(surface);
-                        }
-                        if done_tx.send(submission).is_err() {
-                            break;
-                        }
-                    }
-                });
-            match spawned {
-                Ok(handle) => {
-                    this.thread = Some(Thread {
-                        jobs: Some(jobs),
-                        handle: Some(handle),
+        let (jobs, job_rx) = mpsc::channel::<Sent>();
+        let (done_tx, done) = mpsc::channel();
+        let queue = this.queue.clone();
+        let lost_frame = Arc::clone(&this.lost);
+        let lost_copies = Arc::clone(&this.copies_lost);
+        let worked = Arc::clone(&this.worked);
+        let its_landed = Arc::clone(&landed);
+        let spawned = horizon_os::thread::Builder::new()
+            .name("Render submit".into())
+            .spawn(move || {
+                // However it ends, nobody waits for it any more.
+                let _ended = SetOnDrop(&its_landed);
+                for Sent { job, first, device } in job_rx {
+                    let started = Instant::now();
+                    let device = device.as_ref();
+                    // What goes ahead of the frame is submitted on its own, so the frame running
+                    // out of video memory does not take it along. Skip the error scope when no
+                    // copies were staged ahead of the frame (steady-state frames).
+                    let ahead = first.and_then(|first| {
+                        out_of_memory(device, || {
+                            queue.submit([first]);
+                        })
+                        .1
                     });
-                    *this.lock() = Some(Landing { done, landed: None });
+                    let (commands, lost) = out_of_memory(device, || job.encoder.finish());
+                    // Given up where finishing it ran out of video memory (#13624), as its
+                    // commands may hold what failed: its readbacks (`after`) still start, as one
+                    // never started would hold its slot for good, its image is presented as wgpu
+                    // clears an image nothing drew to, and the renderer is told (`take_lost`).
+                    let commands = lost.is_none().then(|| {
+                        let mut all = job.head;
+                        all.push(commands);
+                        all
+                    });
+                    let (submission, failed) =
+                        out_of_memory(device, || queue.submit(commands.into_iter().flatten()));
+                    if ahead.is_some() {
+                        lost_copies.store(true, Ordering::Release);
+                    }
+                    if let Some(error) = ahead.or(lost).or(failed) {
+                        super::frame_targets::warn_frame_lost(&error);
+                        lost_frame.store(true, Ordering::Release);
+                    }
+                    if let Some(after) = job.after {
+                        after();
+                    }
+                    if let Some(surface) = job.surface {
+                        queue.present(surface);
+                    }
+                    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    worked.store(nanos, Ordering::Relaxed);
+                    if done_tx.send(submission).is_err() {
+                        break;
+                    }
+                    its_landed.set();
                 }
-                Err(e) => {
-                    log::warn!("Horizon renderer: no submit thread ({e}); submitting in place")
-                }
+            });
+        match spawned {
+            Ok(handle) => {
+                this.thread = Some(Thread {
+                    jobs: Some(jobs),
+                    handle: Some(handle),
+                    landed,
+                });
+                *this.lock() = Some(Landing { done, landed: None });
             }
+            Err(e) => log::warn!("Horizon renderer: no submit thread ({e}); submitting in place"),
         }
         this
     }
@@ -212,7 +255,10 @@ impl Queue {
         first: Option<wgpu::CommandBuffer>,
         device: Option<&wgpu::Device>,
     ) -> Result<(), (Box<Job>, Option<wgpu::CommandBuffer>)> {
-        let Some(jobs) = self.thread.as_ref().and_then(|t| t.jobs.as_ref()) else {
+        let Some(thread) = &self.thread else {
+            return Err((Box::new(job), first));
+        };
+        let Some(jobs) = &thread.jobs else {
             return Err((Box::new(job), first));
         };
         self.wait();
@@ -221,12 +267,16 @@ impl Queue {
             first,
             device: device.cloned(),
         };
+        thread.landed.reset();
         match jobs.send(sent) {
             Ok(()) => {
                 self.pending.store(true, Ordering::Release);
                 Ok(())
             }
-            Err(mpsc::SendError(sent)) => Err((Box::new(sent.job), sent.first)),
+            Err(mpsc::SendError(sent)) => {
+                thread.landed.set();
+                Err((Box::new(sent.job), sent.first))
+            }
         }
     }
     /// Whether the submit thread gave a frame up since the last call (#13624): what it uploaded
@@ -245,12 +295,16 @@ impl Queue {
         if !self.pending.load(Ordering::Acquire) {
             return;
         }
+        let started = Instant::now();
+        // Before the lock: a message's answer may come back here.
+        if let Some(thread) = &self.thread {
+            thread.landed.answer_until_set();
+        }
         let mut landing = self.lock();
         if !self.pending.load(Ordering::Acquire) {
             return;
         }
         if let Some(l) = landing.as_mut() {
-            let started = Instant::now();
             // A thread that died (a wgpu panic on it) panics here, as it would have in place.
             // Clear `pending` first, so the `Drop` that follows this panic does not wait
             // (and panic) a second time.
@@ -272,6 +326,10 @@ impl Queue {
     /// queue (uploads in the frame's first half too), and that is waiting, not the frame's work.
     pub fn take_waited(&self) -> Duration {
         Duration::from_nanos(self.waited.swap(0, Ordering::Relaxed))
+    }
+    /// How long the submit thread took to finish, submit and present its last frame.
+    pub fn worked(&self) -> Duration {
+        Duration::from_nanos(self.worked.load(Ordering::Relaxed))
     }
     /// The submission of the frame [`submit_later`](Self::submit_later) took, once it is
     /// made; `None` if it was taken already.
@@ -340,8 +398,28 @@ mod tests {
         assert!(wanted_for_setting(wgpu::Backend::Gl, Some("1")));
         assert_eq!(
             wanted_for_setting(wgpu::Backend::Vulkan, None),
-            cfg!(target_os = "linux")
+            cfg!(any(target_os = "linux", windows))
         );
+        if cfg!(windows) {
+            assert!(!wanted_for_setting(wgpu::Backend::Dx12, None));
+        }
+    }
+
+    #[test]
+    fn without_a_signal_frames_are_given_back_to_submit_in_place() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let queue = Queue::with_signal(queue, None);
+        assert!(!queue.threaded());
+        let job = Job {
+            head: Vec::new(),
+            encoder: device.create_command_encoder(&Default::default()),
+            surface: None,
+            after: None,
+        };
+        assert!(queue.submit_later(job).is_err());
     }
 
     #[test]
@@ -374,6 +452,37 @@ mod tests {
             .map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert_eq!(*read.slice(..).get_mapped_range().unwrap(), [5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn a_device_lost_under_a_pending_frame_holds_nobody_up() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            device.on_uncaptured_error(Arc::new(|_| {}));
+            let queue = Queue::new(queue, true);
+            let frame = || Job {
+                head: Vec::new(),
+                encoder: device.create_command_encoder(&Default::default()),
+                surface: None,
+                after: None,
+            };
+            let lost = device.clone();
+            let mut losing = frame();
+            losing.after = Some(Box::new(move || lost.destroy()));
+            assert!(queue.submit_later(losing).is_ok());
+            queue.wait();
+            // The game may start another frame before it sees the loss, and quit with it pending.
+            assert!(queue.submit_frame(frame(), None, Some(&device)).is_ok());
+            drop(queue);
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the window's thread never came back");
     }
 
     #[test]

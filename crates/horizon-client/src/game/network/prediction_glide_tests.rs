@@ -145,7 +145,11 @@ fn an_honest_glide_is_not_flagged() {
             strict: true,
         };
         let dive = |i: usize| -> Step {
-            let pitch = if (i / 20).is_multiple_of(2) { 35.0 } else { -20.0 };
+            let pitch = if (i / 20).is_multiple_of(2) {
+                35.0
+            } else {
+                -20.0
+            };
             (FORWARD, circling(i), pitch, None, None, heard(i, bursts))
         };
         let glide_down =

@@ -102,6 +102,32 @@ fn a_predicate_reads_the_items_of_an_entity() {
     }
 }
 
+/// `minecraft:started_riding` reads the passengers of an item the player sits on.
+#[test]
+#[ignore = "daily"]
+fn a_criterion_reads_who_sits_on_an_item() {
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    game.build_registries();
+    game.set_allow_commands(true);
+    let at = Vec3::new(4.5, 200.0, 4.5);
+    game.player = Some(PlayerMotion::new(game.motion, at).unwrap());
+    bind_local_player(&mut game, 70, 70);
+    let Target::Item(item) = summon(&mut game, 1, "item", "Item:{id:\"stone\"}") else {
+        panic!("an item");
+    };
+    game.riding = Some(item);
+    let ridden = game.player_entity_looking(false, false).vehicle.unwrap();
+    for (kind, aboard) in [("player", true), ("pig", false)] {
+        let predicate = json!({"passenger": {"entity_type": format!("minecraft:{kind}")}});
+        assert_eq!(
+            adv::entity(&predicate, &ridden, &View(&game), ridden.position),
+            aboard,
+            "{kind}"
+        );
+    }
+}
+
 /// A player on a vehicle: the vehicle has its name, team and items, and the rider everything the
 /// player has.
 #[test]
@@ -183,5 +209,45 @@ fn a_predicate_reads_the_vehicle_and_the_passengers() {
                 assert_eq!(found, expected, "{rider} on {vehicle}: {predicate}");
             }
         }
+    }
+}
+
+/// A falling block and an ominous item spawner keep their saved compound on themselves: the
+/// predicate, `/data` and a write through the entity all see the one `Fire` (#31814).
+#[test]
+#[ignore = "daily"]
+fn a_predicate_reads_the_fire_an_entity_keeps_itself() {
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    game.build_registries();
+    game.set_allow_commands(true);
+    let burning = json!({"flags": {"is_on_fire": true}});
+    for (id, kind, data) in [
+        (1, "falling_block", "BlockState:{Name:\"minecraft:sand\"}"),
+        (2, "ominous_item_spawner", "item:{id:\"minecraft:stone\"}"),
+    ] {
+        for (n, fire, expected) in [
+            (0, "200s", true),
+            (10, "0s", false),
+            (20, "-1s", false),
+            // An int past a short wraps to -32768.
+            (30, "32768", false),
+        ] {
+            let data = format!("{data},Fire:{fire}");
+            let target = summon(&mut game, id + n, kind, &data);
+            assert_eq!(holds(&game, target, &burning), expected, "{kind} {fire}");
+        }
+        let target = game.target_with_uuid([id, 0, 0, 1]).unwrap();
+        assert!(game.update_entity_base(target, |base| {
+            base.fire_ticks = 23;
+            base.silent = true;
+            base.no_gravity = false;
+        }));
+        assert!(holds(&game, target, &burning), "{kind}");
+        let saved = game.command_target_nbt(target).unwrap();
+        let number = |key: &str| horizon_client::save::number(saved.get(key));
+        assert_eq!(number("Fire"), Some(23), "{kind}");
+        assert_eq!(number("Silent"), Some(1), "{kind}");
+        assert_eq!(number("NoGravity").unwrap_or(0), 0, "{kind}");
     }
 }

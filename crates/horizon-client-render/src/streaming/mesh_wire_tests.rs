@@ -35,6 +35,7 @@ fn settings() -> MeshSettings {
         cutout_leaves: true,
         better_grass_mode: Mode::Fancy,
         opaque_ice: true,
+        flat_light: true,
         translucent_layers: Arc::from([]),
         block_layers: Arc::default(),
         leaf_culling: LeafCullingMode::Hollow,
@@ -121,18 +122,18 @@ fn a_mesh_through_bytes_is_the_mesh() {
     let source = horizon_assets::resource_source::ResourceRoot::directory(root.clone());
     let assets = Arc::new(Assets::load(&root).unwrap());
     let render = Arc::new(assets.reload(&source).unwrap());
-    let facts = BlockFacts::load(&root, assets.registry).unwrap();
-    let visibility = models::load_visibility(&root, assets.registry).unwrap();
+    let facts = BlockFacts::load(&root, &assets.registry).unwrap();
+    let visibility = models::load_visibility(&root, &assets.registry).unwrap();
     let context = WorkerContext {
         tables: Arc::new(MeshTables::new(&assets, &render, &facts, visibility, None).unwrap()),
-        light: Arc::new(LightTables::load(&root, assets.registry, &facts).unwrap()),
+        light: Arc::new(LightTables::load(&root, &assets.registry, &facts).unwrap()),
         biomes: Arc::new(Biomes::load(&source).unwrap()),
         hidden_states: Arc::from([]),
         part_tables: Default::default(),
         assets,
         render,
     };
-    let registry = context.assets.registry;
+    let registry = &context.assets.registry;
     let states: Vec<u32> = (1..registry.len() as u32)
         .step_by(37)
         .filter(|&id| registry.state(BlockStateId(id)).is_some())
